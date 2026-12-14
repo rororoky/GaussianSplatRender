@@ -16,7 +16,7 @@ nonisolated public final class SplatNavigationState: @unchecked Sendable {
     /// Right stick input now turns the virtual heading instead of strafing.
     private var turnVelocity: Float = 0
     private var speed: Float = 4
-    private var height: Float = 0
+    private var height: Float = 1.9
     private var scale: Float = 1
     private var offset = SIMD3<Float>.zero
     /// Right-handed yaw of the scene about the wearer's head. Positive turns
@@ -84,6 +84,12 @@ nonisolated public final class SplatNavigationState: @unchecked Sendable {
         lock.unlock()
     }
 
+    public func currentHeight() -> Float {
+        lock.lock()
+        defer { lock.unlock() }
+        return height
+    }
+
     /// Queue a step in the wearer's current horizontal basis. The renderer
     /// applies it on the next frame, so "forward" follows where they look.
     public func nudge(forward: Float = 0, right: Float = 0, up: Float = 0) {
@@ -97,8 +103,8 @@ nonisolated public final class SplatNavigationState: @unchecked Sendable {
 
     public func reset() {
         lock.lock()
-        offset = .zero
-        height = 0
+        offset = SIMD3<Float>(0, 1.9, 0)
+        height = 1.9
         sceneYaw = 0
         forwardVelocity = 0
         turnVelocity = 0

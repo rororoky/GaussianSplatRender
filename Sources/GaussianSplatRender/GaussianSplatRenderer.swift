@@ -105,7 +105,7 @@ struct GaussianSplatUniforms {
     var splatCount: UInt32
     var indexedSplatCount: UInt32
     var chunkCount: UInt32
-    var padding: UInt32
+    var indexOffset: UInt32
 }
 
 // MARK: - Host
@@ -131,6 +131,7 @@ final class GaussianSplatRendererHost {
             reprojectionEnabled: model.reprojectionEnabled,
             navigation: model.navigation,
             settings: model.viewSettings,
+            effects: model.effects,
             onStatus: { [weak model] text in
                 Task { @MainActor in model?.report(text) }
             },
@@ -150,6 +151,12 @@ final class GaussianSplatRendererHost {
 
 // MARK: - Renderer
 
+private struct DepthSplitEntry {
+    let effect: any GaussianSplatEffect
+    let distance: Float
+    let order: Int
+}
+
 nonisolated final class GaussianSplatRenderer: @unchecked Sendable {
     private let layerRenderer: LayerRenderer
     private let radURL: URL?
@@ -158,6 +165,7 @@ nonisolated final class GaussianSplatRenderer: @unchecked Sendable {
     private let reprojectionEnabled: Bool
     private let navigation: SplatNavigationState
     private let settings: SplatViewSettings
+    private let effects: [any GaussianSplatEffect]
     private let onStatus: @MainActor @Sendable (String) -> Void
     private let onClosed: @MainActor @Sendable () -> Void
 
@@ -187,6 +195,7 @@ nonisolated final class GaussianSplatRenderer: @unchecked Sendable {
         reprojectionEnabled: Bool,
         navigation: SplatNavigationState,
         settings: SplatViewSettings,
+        effects: [any GaussianSplatEffect] = [],
         onStatus: @escaping @MainActor @Sendable (String) -> Void,
         onClosed: @escaping @MainActor @Sendable () -> Void
     ) {
@@ -197,6 +206,7 @@ nonisolated final class GaussianSplatRenderer: @unchecked Sendable {
         self.reprojectionEnabled = reprojectionEnabled
         self.navigation = navigation
         self.settings = settings
+        self.effects = effects
         self.onStatus = onStatus
         self.onClosed = onClosed
     }
@@ -423,6 +433,29 @@ nonisolated final class GaussianSplatRenderer: @unchecked Sendable {
             return
         }
 
+        var activeEffects: [any GaussianSplatEffect] = []
+        for effect in effects {
+            do {
+                try effect.makeResources(
+                    device: device,
+                    colorFormat: layerRenderer.configuration.colorFormat,
+                    depthFormat: layerRenderer.configuration.depthFormat,
+                    sampleCount: 1
+                )
+                activeEffects.append(effect)
+            } catch {
+                SplatLog.write(
+                    "effect setup failed name=\(String(describing: type(of: effect))) error=\(error.localizedDescription)"
+                )
+                effect.teardown()
+            }
+        }
+        defer {
+            for effect in activeEffects {
+                effect.teardown()
+            }
+        }
+
         report(plyURL == nil ? "Streaming scene. Waiting for the first cut…" : "Parsing PLY…")
 
         let disableAmplification = !CommandLine.arguments.contains("--amplification")
@@ -437,6 +470,9 @@ nonisolated final class GaussianSplatRenderer: @unchecked Sendable {
         var fpsFrames = 0
         var lastRenderMS: Double = 0
         var loggedDisplayInfo = false
+        var effectSessionStart: CFTimeInterval = 0
+        var lastEffectFrameTime: CFTimeInterval = 0
+        var loggedLayeredEffectSkip = false
 
         while layerRenderer.state != .invalidated && !shouldStop {
             autoreleasepool {
@@ -503,9 +539,8 @@ nonisolated final class GaussianSplatRenderer: @unchecked Sendable {
                     )
                     baseSceneModel = model
                     navigationPivot = SIMD3(head.columns.3.x, head.columns.3.y, head.columns.3.z)
-                    // The default walk-in capture size is 12 m (30 m base * 0.4);
-                    // the size slider in the controls panel can grow it to 60 m.
-                    navigation.setScale(walkIn ? 0.4 : 1.0)
+                    // Default walk-in capture size is 15 m (30 m base * 0.5).
+                    navigation.setScale(walkIn ? 0.5 : 1.0)
                     SplatLog.write("scene placement walkIn=\(walkIn) extent=\(extent) scale=\(simd_length(model.columns.0.xyz)) center=\(center) floorY=\(floorY)")
                 }
 
@@ -604,12 +639,45 @@ nonisolated final class GaussianSplatRenderer: @unchecked Sendable {
                     sceneModel = model
                     source.setSceneModel(model)
                 }
+                let modelNow = sceneModel ?? matrix_identity_float4x4
+                var depthSplitEntries: [DepthSplitEntry] = []
+                var unsplitDepthEffects: [any GaussianSplatEffect] = []
+                if !activeEffects.isEmpty {
+                    for (index, effect) in activeEffects.enumerated()
+                    where effect.placement == .sceneDepth {
+                        guard let local = effect.depthSplitLocalPoint else {
+                            unsplitDepthEffects.append(effect)
+                            continue
+                        }
+                        let world = modelNow * SIMD4<Float>(
+                            local.x, local.y, local.z, 1
+                        )
+                        let distance = simd_distance(
+                            camera.position,
+                            SIMD3<Float>(world.x, world.y, world.z)
+                        )
+                        depthSplitEntries.append(DepthSplitEntry(
+                            effect: effect,
+                            distance: distance,
+                            order: index
+                        ))
+                    }
+                    depthSplitEntries.sort {
+                        if abs($0.distance - $1.distance) > 1e-4 {
+                            return $0.distance > $1.distance
+                        }
+                        return $0.order < $1.order
+                    }
+                    source.setDepthSplits(
+                        distances: depthSplitEntries.map(\.distance)
+                    )
+                }
                 // The source coalesces and rate-limits rebuilds; calling it every
                 // frame is cheap and keeps the cut in sync with locomotion.
                 source.update(camera: camera)
 
                 let current = source.currentFrame()
-                let model = sceneModel ?? matrix_identity_float4x4
+                let model = modelNow
                 let renderStart = CACurrentMediaTime()
 
                 if !loggedDisplayInfo {
@@ -626,6 +694,8 @@ nonisolated final class GaussianSplatRenderer: @unchecked Sendable {
 
                 var uniforms: [GaussianSplatUniforms] = []
                 uniforms.reserveCapacity(views.count)
+                var eyeContexts: [GaussianSplatEyeContext] = []
+                eyeContexts.reserveCapacity(views.count)
                 var planeDepths: [Float] = []
                 planeDepths.reserveCapacity(views.count)
                 let focusWorld = model * SIMD4<Float>(
@@ -640,12 +710,14 @@ nonisolated final class GaussianSplatRenderer: @unchecked Sendable {
                         viewIndex: index
                     )
                     let viewMatrix = simd_inverse(head * view.transform)
+                    let viewProjection = projection * viewMatrix
                     let viewport = view.textureMap.viewport
                     let size = SIMD2<Float>(
                         max(Float(viewport.width), 1),
                         max(Float(viewport.height), 1)
                     )
                     let eyeWorld = (head * view.transform).columns.3
+                    let eyeWorld4 = SIMD4<Float>(eyeWorld.x, eyeWorld.y, eyeWorld.z, 1)
                     var clip = projection * viewMatrix * focusWorld
                     if clip.w <= 0 {
                         clip = SIMD4<Float>(0, 0, 0.99, 1)
@@ -653,10 +725,10 @@ nonisolated final class GaussianSplatRenderer: @unchecked Sendable {
                     let depth = max(0.001, min(0.999, clip.z / clip.w))
                     planeDepths.append(depth)
                     uniforms.append(GaussianSplatUniforms(
-                        viewProjection: projection * viewMatrix,
+                        viewProjection: viewProjection,
                         viewMatrix: viewMatrix,
                         model: model,
-                        cameraWorld: SIMD4(eyeWorld.x, eyeWorld.y, eyeWorld.z, 1),
+                        cameraWorld: eyeWorld4,
                         renderSizeFocal: SIMD4(
                             size.x,
                             size.y,
@@ -673,7 +745,21 @@ nonisolated final class GaussianSplatRenderer: @unchecked Sendable {
                         splatCount: UInt32(current?.count ?? 0),
                         indexedSplatCount: UInt32(current?.indexedSplatCount ?? 0),
                         chunkCount: UInt32(current?.chunkTableCount ?? 0),
-                        padding: 0
+                        indexOffset: 0
+                    ))
+                    eyeContexts.append(GaussianSplatEyeContext(
+                        viewProjection: viewProjection,
+                        viewMatrix: viewMatrix,
+                        cameraWorld: eyeWorld4,
+                        viewport: GaussianSplatEffectViewport(
+                            originX: Float(viewport.originX),
+                            originY: Float(viewport.originY),
+                            width: Float(viewport.width),
+                            height: Float(viewport.height)
+                        ),
+                        logicalScreenSize: size,
+                        eyeIndex: index,
+                        eyeCount: views.count
                     ))
                 }
 
@@ -706,7 +792,41 @@ nonisolated final class GaussianSplatRenderer: @unchecked Sendable {
                     && constantDepthPipeline != nil
                 let splatDepthState = drawDepthPlane ? depthState : depthWriteState
 
+                let effectNow = CACurrentMediaTime()
+                if effectSessionStart == 0 {
+                    effectSessionStart = effectNow
+                }
+                let effectDt = lastEffectFrameTime == 0
+                    ? 0
+                    : Float(min(max(effectNow - lastEffectFrameTime, 0), 1.0 / 15.0))
+                lastEffectFrameTime = effectNow
+                let effectTime = Float(effectNow - effectSessionStart)
+                let frameContext = GaussianSplatFrameContext(
+                    time: effectTime,
+                    dt: effectDt,
+                    model: model,
+                    cameraWorld: SIMD4(cameraWorld.x, cameraWorld.y, cameraWorld.z, 1),
+                    qualityScale: settings.currentRenderQuality(),
+                    thermalState: ProcessInfo.processInfo.thermalState,
+                    constantDepthProxyEnabled: drawDepthPlane,
+                    sceneCenter: source.placementCenter,
+                    sceneExtent: source.placementExtent,
+                    sceneFloorY: source.placementFloorY
+                )
+                if !activeEffects.isEmpty {
+                    for effect in activeEffects {
+                        effect.encodeUpdate(
+                            commandBuffer: commandBuffer,
+                            frame: frameContext
+                        )
+                    }
+                }
+
                 if usesLayered {
+                    if !activeEffects.isEmpty, !loggedLayeredEffectSkip {
+                        loggedLayeredEffectSkip = true
+                        SplatLog.write("effects skipped: layered layout is not supported")
+                    }
                     let pass = MTLRenderPassDescriptor()
                     pass.colorAttachments[0].texture = firstColor
                     pass.colorAttachments[0].loadAction = .clear
@@ -818,16 +938,100 @@ nonisolated final class GaussianSplatRenderer: @unchecked Sendable {
                                 depths: [depthValue, depthValue]
                             )
                         }
-                        encodeSplats(
-                            encoder: encoder,
-                            frame: current,
-                            // A dedicated pass has no amplification, so the
-                            // shader always reads uniform slot 0.
-                            uniformValues: [uniforms[index]],
-                            pipeline: pipeline,
-                            depthState: splatDepthState,
-                            quadIndexBuffer: quadIndexBuffer
-                        )
+                        let eyeContext = eyeContexts.indices.contains(index)
+                            ? eyeContexts[index]
+                            : nil
+                        let totalSplats = current?.count ?? 0
+                        let splitCounts = current?.splitCounts ?? []
+                        let splitsMatch = eyeContext != nil
+                            && !depthSplitEntries.isEmpty
+                            && totalSplats > 0
+                            && splitCounts.count == depthSplitEntries.count
+                        if let eyeContext {
+                            encodeEffects(
+                                encoder: encoder,
+                                placement: .background,
+                                effects: activeEffects,
+                                eye: eyeContext
+                            )
+                            for effect in unsplitDepthEffects {
+                                effect.encodeDraw(encoder: encoder, eye: eyeContext)
+                            }
+                        }
+                        let uniformValues = [uniforms[index]]
+                        if let eyeContext, splitsMatch {
+                            // Interleave sorted splats and scene-depth effects
+                            // from far to near. Each split boundary is a
+                            // cumulative far-entry count for that plane.
+                            var cursor = 0
+                            for (splitIndex, entry) in depthSplitEntries.enumerated() {
+                                let boundary = min(
+                                    max(splitCounts[splitIndex], cursor),
+                                    totalSplats
+                                )
+                                if boundary > cursor {
+                                    encodeSplats(
+                                        encoder: encoder,
+                                        frame: current,
+                                        // A dedicated pass has no amplification, so the
+                                        // shader always reads uniform slot 0.
+                                        uniformValues: uniformValues,
+                                        pipeline: pipeline,
+                                        depthState: splatDepthState,
+                                        quadIndexBuffer: quadIndexBuffer,
+                                        indexRange: cursor..<boundary
+                                    )
+                                }
+                                entry.effect.encodeDraw(
+                                    encoder: encoder,
+                                    eye: eyeContext
+                                )
+                                cursor = boundary
+                            }
+                            if cursor < totalSplats {
+                                encodeSplats(
+                                    encoder: encoder,
+                                    frame: current,
+                                    // A dedicated pass has no amplification, so the
+                                    // shader always reads uniform slot 0.
+                                    uniformValues: uniformValues,
+                                    pipeline: pipeline,
+                                    depthState: splatDepthState,
+                                    quadIndexBuffer: quadIndexBuffer,
+                                    indexRange: cursor..<totalSplats
+                                )
+                            }
+                        } else {
+                            // No usable split data (e.g. direct PLY or a frame
+                            // still being rebuilt): keep scene-depth effects in
+                            // front of far splats as the original fallback did.
+                            if let eyeContext {
+                                for entry in depthSplitEntries {
+                                    entry.effect.encodeDraw(
+                                        encoder: encoder,
+                                        eye: eyeContext
+                                    )
+                                }
+                            }
+                            encodeSplats(
+                                encoder: encoder,
+                                frame: current,
+                                // A dedicated pass has no amplification, so the
+                                // shader always reads uniform slot 0.
+                                uniformValues: uniformValues,
+                                pipeline: pipeline,
+                                depthState: splatDepthState,
+                                quadIndexBuffer: quadIndexBuffer
+                            )
+                        }
+                        if let eyeContext {
+                            encodeEffects(
+                                encoder: encoder,
+                                placement: .foreground,
+                                effects: activeEffects,
+                                eye: eyeContext
+                            )
+                        }
                         encodeHUD(
                             encoder: encoder,
                             views: [view],
@@ -916,24 +1120,52 @@ nonisolated final class GaussianSplatRenderer: @unchecked Sendable {
         )
     }
 
+    private func encodeEffects(
+        encoder: MTLRenderCommandEncoder,
+        placement: GaussianSplatEffectPlacement,
+        effects: [any GaussianSplatEffect],
+        eye: GaussianSplatEyeContext
+    ) {
+        for effect in effects where effect.placement == placement {
+            effect.encodeDraw(encoder: encoder, eye: eye)
+        }
+    }
+
     private func encodeSplats(
         encoder: MTLRenderCommandEncoder,
         frame: SplatFrame?,
         uniformValues: [GaussianSplatUniforms],
         pipeline: MTLRenderPipelineState,
         depthState: MTLDepthStencilState,
-        quadIndexBuffer: MTLBuffer
+        quadIndexBuffer: MTLBuffer,
+        indexRange: Range<Int>? = nil
     ) {
         guard let frame,
               frame.count > 0,
               frame.indexedSplatCount > 0,
               !uniformValues.isEmpty else { return }
+        let start = max(0, indexRange?.lowerBound ?? 0)
+        let end = min(indexRange?.upperBound ?? frame.count, frame.count)
+        guard start < end else { return }
+
+        let drawUniforms: [GaussianSplatUniforms]
+        if let indexRange {
+            _ = indexRange
+            var adjusted = uniformValues
+            for i in adjusted.indices {
+                adjusted[i].splatCount = UInt32(end)
+                adjusted[i].indexOffset = UInt32(start)
+            }
+            drawUniforms = adjusted
+        } else {
+            drawUniforms = uniformValues
+        }
 
         encoder.setRenderPipelineState(pipeline)
         encoder.setDepthStencilState(depthState)
         encoder.setCullMode(.none)
         encoder.setVertexBuffer(frame.chunkTable, offset: 0, index: 0)
-        uniformValues.withUnsafeBufferPointer { buffer in
+        drawUniforms.withUnsafeBufferPointer { buffer in
             guard let base = buffer.baseAddress else { return }
             encoder.setVertexBytes(
                 base,
@@ -954,8 +1186,9 @@ nonisolated final class GaussianSplatRenderer: @unchecked Sendable {
                 encoder.useResource(sh, usage: .read, stages: .vertex)
             }
         }
+        let drawCount = end - start
         let instanceCount =
-            (frame.count + frame.indexedSplatCount - 1) / frame.indexedSplatCount
+            (drawCount + frame.indexedSplatCount - 1) / frame.indexedSplatCount
         encoder.drawIndexedPrimitives(
             type: .triangle,
             indexCount: frame.indexedSplatCount * 6,

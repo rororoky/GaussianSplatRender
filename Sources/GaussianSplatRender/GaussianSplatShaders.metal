@@ -39,7 +39,7 @@ struct Uniforms {
     uint splatCount;
     uint indexedSplatCount;
     uint chunkCount;
-    uint padding;
+    uint indexOffset;
 };
 
 struct UniformsArray {
@@ -154,7 +154,7 @@ vertex Varyings splatVertex(
     Uniforms u = uniformsArray.values[min(int(amplificationID), 1)];
 
     // The shared index pattern draws 1024 quads per instance.
-    uint splatID = instanceID * u.indexedSplatCount + (vertexID >> 2);
+    uint splatID = u.indexOffset + instanceID * u.indexedSplatCount + (vertexID >> 2);
     if (splatID >= u.splatCount) { return culledSplat(); }
 
     ChunkedSplatIndex index = indices[splatID];

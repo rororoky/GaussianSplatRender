@@ -19,6 +19,11 @@ public final class GaussianSplatViewerModel: ObservableObject {
     public let navigation = SplatNavigationState()
     public let viewSettings = SplatViewSettings()
 
+    /// Effects injected into the next renderer session. The renderer takes a
+    /// snapshot when the immersive space opens; changing this while the space
+    /// is open takes effect on the next session.
+    public private(set) var effects: [any GaussianSplatEffect] = []
+
     public private(set) var radURL: URL?
     public private(set) var rootURL: URL?
     public private(set) var plyURL: URL?
@@ -72,6 +77,13 @@ public final class GaussianSplatViewerModel: ObservableObject {
         error = nil
         scopedURL?.stopAccessingSecurityScopedResource()
         scopedURL = nil
+    }
+
+    /// Set the effects for the next renderer session. Call before opening the
+    /// immersive space; changes made while the space is open are picked up
+    /// the next time the space opens.
+    public func setEffects(_ effects: [any GaussianSplatEffect]) {
+        self.effects = effects
     }
 
     public func report(_ message: String) {
