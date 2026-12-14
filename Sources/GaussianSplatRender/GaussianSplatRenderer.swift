@@ -1,0 +1,1053 @@
+/*
+ Gaussian Splat viewer — Compositor Services render loop.
+
+ This is the non-RealityKit path: LayerRenderer supplies the stereo drawables
+ and timing, ARKit supplies the device anchor through the drawable, and Metal
+ draws sorted instanced Gaussian quads.
+
+ The stereo path follows the MetalSplatter model:
+   - one layered render pass covers both eyes;
+   - vertex amplification selects per-eye uniforms/viewports/slices;
+   - the drawable's rasterization rate map drives foveation;
+   - a shared 1024-quad index pattern is instanced over the sorted index list.
+
+ Splat payloads live in persistent per-chunk buffers. The frame source only
+ publishes a small chunk table plus a sorted index list, so camera motion no
+ longer rebuilds or reallocates the splat data.
+*/
+
+import ARKit
+import CompositorServices
+import Foundation
+import Metal
+import QuartzCore
+import simd
+import SwiftUI
+
+// MARK: - Layer configuration
+
+@MainActor
+struct GaussianSplatLayerConfiguration: CompositorLayerConfiguration {
+    func makeConfiguration(
+        capabilities: LayerRenderer.Capabilities,
+        configuration: inout LayerRenderer.Configuration
+    ) {
+        configuration.colorFormat = .bgra8Unorm_srgb
+        configuration.depthFormat = .depth32Float
+
+        // Foveation is the single largest fill-rate lever for alpha-blended
+        // splats. It also enables the layered layout used for stereo
+        // amplification. Both are queried from the layer capabilities so the
+        // configuration stays valid on every device. The launch flags exist
+        // as a device-debugging fallback if a layer configuration is rejected.
+        let allowed = !CommandLine.arguments.contains("--no-foveation")
+        let foveationEnabled = capabilities.supportsFoveation && allowed
+        configuration.isFoveationEnabled = foveationEnabled
+        let options: LayerRenderer.Capabilities.SupportedLayoutsOptions =
+            foveationEnabled ? [.foveationEnabled] : []
+        let supportedLayouts = capabilities.supportedLayouts(options: options)
+        // A two-pass renderer must use one texture per eye: rendering a
+        // single array slice at a time with a per-layer rasterization rate
+        // map gives the second eye the wrong foveation mapping. Layered is
+        // only used with the amplified single-pass path, which is opt-in.
+        let allowAmplification = CommandLine.arguments.contains("--amplification")
+            && !CommandLine.arguments.contains("--no-amplification")
+        if !allowAmplification, supportedLayouts.contains(.dedicated) {
+            configuration.layout = .dedicated
+        } else {
+            configuration.layout = supportedLayouts.contains(.layered) ? .layered : .dedicated
+        }
+
+        // This renderer encodes Metal 3 command buffers and calls
+        // drawable.encodePresent(commandBuffer:). The Metal 4 path uses a
+        // layer-owned MTL4 queue and a different present call.
+        if #available(visionOS 26.0, *) {
+            configuration.supportsMTL4 = false
+            // Opt-in render-scale trade-off for fill-rate-bound captures.
+            // This is the layer's max quality (texture allocation), not the
+            // runtime cp_layer_renderer_set_render_quality call. Never raise
+            // it above the platform default; the flag is a reduction only.
+            let defaultQuality = capabilities.defaultRenderQuality.rawValue
+            if let quality = Self.launchRenderQuality() {
+                configuration.maxRenderQuality = LayerRenderer.RenderQuality(
+                    rawValue: min(quality, defaultQuality)
+                )
+            }
+        }
+    }
+
+    private static func launchRenderQuality() -> Float? {
+        let arguments = CommandLine.arguments
+        var raw: String?
+        if let index = arguments.firstIndex(of: "--render-quality"),
+           index + 1 < arguments.count {
+            raw = arguments[index + 1]
+        }
+        if let value = arguments.first(where: { $0.hasPrefix("--render-quality=") }) {
+            raw = String(value.dropFirst("--render-quality=".count))
+        }
+        guard let raw, let value = Float(raw) else { return nil }
+        return min(max(value, 0.3), 1.0)
+    }
+}
+
+// MARK: - Uniforms
+
+/// Keep in sync with `Uniforms` in GaussianSplatShaders.metal.
+struct GaussianSplatUniforms {
+    var viewProjection: simd_float4x4
+    var viewMatrix: simd_float4x4
+    var model: simd_float4x4
+    var cameraWorld: SIMD4<Float>
+    var renderSizeFocal: SIMD4<Float>
+    var params0: SIMD4<Float>
+    var params1: SIMD4<Float>
+    var splatCount: UInt32
+    var indexedSplatCount: UInt32
+    var chunkCount: UInt32
+    var padding: UInt32
+}
+
+// MARK: - Host
+
+@MainActor
+final class GaussianSplatRendererHost {
+    static let shared = GaussianSplatRendererHost()
+
+    private var renderer: GaussianSplatRenderer?
+
+    func start(layerRenderer: LayerRenderer, model: GaussianSplatViewerModel) {
+        guard model.hasScene else {
+            model.fail("No scene selected.")
+            return
+        }
+
+        renderer?.stop()
+        let renderer = GaussianSplatRenderer(
+            layerRenderer: layerRenderer,
+            radURL: model.radURL,
+            rootURL: model.rootURL,
+            plyURL: model.plyURL,
+            reprojectionEnabled: model.reprojectionEnabled,
+            navigation: model.navigation,
+            settings: model.viewSettings,
+            onStatus: { [weak model] text in
+                Task { @MainActor in model?.report(text) }
+            },
+            onClosed: { [weak model] in
+                Task { @MainActor in model?.isSpaceOpen = false }
+            }
+        )
+        self.renderer = renderer
+        renderer.start()
+    }
+
+    func stop() {
+        renderer?.stop()
+        renderer = nil
+    }
+}
+
+// MARK: - Renderer
+
+nonisolated final class GaussianSplatRenderer: @unchecked Sendable {
+    private let layerRenderer: LayerRenderer
+    private let radURL: URL?
+    private let rootURL: URL?
+    private let plyURL: URL?
+    private let reprojectionEnabled: Bool
+    private let navigation: SplatNavigationState
+    private let settings: SplatViewSettings
+    private let onStatus: @MainActor @Sendable (String) -> Void
+    private let onClosed: @MainActor @Sendable () -> Void
+
+    private var thread: Thread?
+    private var shouldStop = false
+    private let arSession = ARKitSession()
+    private let worldTracking = WorldTrackingProvider()
+    private var source: (any SplatFrameSource)?
+    private var sceneModel: simd_float4x4?
+    private var baseSceneModel: simd_float4x4?
+    /// Fixed world-space pivot for virtual yaw. Using the live head position
+    /// makes the scene drift when the wearer physically moves, and the turn
+    /// axis slides with them. The pivot is reset on placement/recenter.
+    private var navigationPivot: SIMD3<Float>?
+    private var lastNavigationTime: CFTimeInterval = 0
+
+    /// Shared quad index pattern: 1024 quads as two triangles each. Instancing
+    /// this pattern keeps the per-draw instance count low while the vertex
+    /// shader looks up one sorted index per quad.
+    private static let indexedSplatCount = 1024
+
+    init(
+        layerRenderer: LayerRenderer,
+        radURL: URL?,
+        rootURL: URL?,
+        plyURL: URL?,
+        reprojectionEnabled: Bool,
+        navigation: SplatNavigationState,
+        settings: SplatViewSettings,
+        onStatus: @escaping @MainActor @Sendable (String) -> Void,
+        onClosed: @escaping @MainActor @Sendable () -> Void
+    ) {
+        self.layerRenderer = layerRenderer
+        self.radURL = radURL
+        self.rootURL = rootURL
+        self.plyURL = plyURL
+        self.reprojectionEnabled = reprojectionEnabled
+        self.navigation = navigation
+        self.settings = settings
+        self.onStatus = onStatus
+        self.onClosed = onClosed
+    }
+
+    private func report(_ text: String) {
+        SplatLog.write("status: \(text)")
+        let status = onStatus
+        Task { @MainActor in status(text) }
+    }
+
+    private func closed() {
+        SplatLog.write("renderer closed")
+        let handler = onClosed
+        Task { @MainActor in handler() }
+    }
+
+    func start() {
+        let thread = Thread { [weak self] in self?.run() }
+        thread.name = "GaussianSplatRenderer"
+        thread.qualityOfService = .userInteractive
+        thread.stackSize = 1 << 20
+        self.thread = thread
+        thread.start()
+    }
+
+    func stop() {
+        shouldStop = true
+    }
+
+    // MARK: Render loop
+
+    private func run() {
+        SplatLog.write("renderer run scene=\(plyURL?.path ?? radURL?.path ?? "none") root=\(rootURL?.path ?? "none") reprojection=\(reprojectionEnabled) build=stereo-two-pass-foveated-2026-12-14 lib=\(GaussianSplatRenderVersion.current)")
+        if WorldTrackingProvider.isSupported {
+            Task {
+                do {
+                    try await self.arSession.run([self.worldTracking])
+                    SplatLog.write("ARKit world tracking running")
+                } catch {
+                    SplatLog.write("ARKit world tracking failed: \(error.localizedDescription)")
+                }
+            }
+        } else {
+            SplatLog.write("ARKit world tracking unsupported")
+        }
+        report("Opening \(plyURL?.lastPathComponent ?? radURL?.lastPathComponent ?? "scene")…")
+
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            report("Metal device unavailable.")
+            closed()
+            return
+        }
+        guard let queue = device.makeCommandQueue() else {
+            report("Metal command queue unavailable.")
+            closed()
+            return
+        }
+
+        let source: any SplatFrameSource
+        if let plyURL {
+            source = SplatPLYSource(url: plyURL, device: device) { [weak self] text in
+                self?.report(text)
+            }
+        } else if let radURL, let rootURL {
+            let archive: SplatArchive
+            do {
+                archive = try SplatArchive.load(radURL: radURL, root: rootURL)
+            } catch {
+                report("RAD load failed: \(error.localizedDescription)")
+                closed()
+                return
+            }
+            source = SplatStreamer(
+                archive: archive,
+                device: device,
+                budget: settings.currentBudget()
+            )
+        } else {
+            report("No scene selected.")
+            closed()
+            return
+        }
+        self.source = source
+        source.start()
+
+        report("Loaded \(plyURL?.lastPathComponent ?? radURL?.lastPathComponent ?? "scene"). Preparing Metal…")
+
+        let library: MTLLibrary
+        let pipeline: MTLRenderPipelineState
+        let depthState: MTLDepthStencilState
+        let depthWriteState: MTLDepthStencilState
+        let constantDepthState: MTLDepthStencilState
+        let constantDepthPipeline: MTLRenderPipelineState?
+        let hudPipeline: MTLRenderPipelineState?
+        let quadIndexBuffer: MTLBuffer
+        var amplificationAvailable = true
+        do {
+            library = try device.makeDefaultLibrary(bundle: Bundle.module)
+            guard let vertex = library.makeFunction(name: "splatVertex"),
+                  let fragment = library.makeFunction(name: "splatFragment") else {
+                throw NSError(domain: "GaussianSplat", code: 1, userInfo: [
+                    NSLocalizedDescriptionKey: "splat shader functions not found"
+                ])
+            }
+
+            let descriptor = MTLRenderPipelineDescriptor()
+            descriptor.vertexFunction = vertex
+            descriptor.fragmentFunction = fragment
+            descriptor.inputPrimitiveTopology = .triangle
+            descriptor.colorAttachments[0].pixelFormat = layerRenderer.configuration.colorFormat
+            descriptor.depthAttachmentPixelFormat = layerRenderer.configuration.depthFormat
+            descriptor.maxVertexAmplificationCount = 2
+
+            let attachment = descriptor.colorAttachments[0]!
+            attachment.isBlendingEnabled = true
+            attachment.rgbBlendOperation = .add
+            attachment.alphaBlendOperation = .add
+            attachment.sourceRGBBlendFactor = .one
+            attachment.destinationRGBBlendFactor = .oneMinusSourceAlpha
+            attachment.sourceAlphaBlendFactor = .one
+            attachment.destinationAlphaBlendFactor = .oneMinusSourceAlpha
+
+            do {
+                pipeline = try device.makeRenderPipelineState(descriptor: descriptor)
+            } catch {
+                // Devices/layers without stereo amplification fall back to
+                // one pass per eye rather than failing the whole viewer.
+                descriptor.maxVertexAmplificationCount = 1
+                pipeline = try device.makeRenderPipelineState(descriptor: descriptor)
+                amplificationAvailable = false
+            }
+
+            if let constantVertex = library.makeFunction(name: "constantDepthVertex"),
+               let constantFragment = library.makeFunction(name: "constantDepthFragment") {
+                let constantDescriptor = MTLRenderPipelineDescriptor()
+                constantDescriptor.vertexFunction = constantVertex
+                constantDescriptor.fragmentFunction = constantFragment
+                constantDescriptor.inputPrimitiveTopology = .triangle
+                constantDescriptor.colorAttachments[0].pixelFormat =
+                    layerRenderer.configuration.colorFormat
+                constantDescriptor.colorAttachments[0].writeMask = []
+                constantDescriptor.depthAttachmentPixelFormat =
+                    layerRenderer.configuration.depthFormat
+                constantDescriptor.maxVertexAmplificationCount =
+                    amplificationAvailable ? 2 : 1
+                constantDepthPipeline = try? device.makeRenderPipelineState(
+                    descriptor: constantDescriptor
+                )
+            } else {
+                constantDepthPipeline = nil
+            }
+
+            if let hudVertex = library.makeFunction(name: "gaussianSplatHUDVertex"),
+               let hudFragment = library.makeFunction(name: "gaussianSplatHUDFragment") {
+                let hudDescriptor = MTLRenderPipelineDescriptor()
+                hudDescriptor.vertexFunction = hudVertex
+                hudDescriptor.fragmentFunction = hudFragment
+                hudDescriptor.inputPrimitiveTopology = .triangle
+                hudDescriptor.colorAttachments[0].pixelFormat =
+                    layerRenderer.configuration.colorFormat
+                hudDescriptor.depthAttachmentPixelFormat =
+                    layerRenderer.configuration.depthFormat
+                hudDescriptor.maxVertexAmplificationCount =
+                    amplificationAvailable ? 2 : 1
+                let hudAttachment = hudDescriptor.colorAttachments[0]!
+                hudAttachment.isBlendingEnabled = true
+                hudAttachment.rgbBlendOperation = .add
+                hudAttachment.alphaBlendOperation = .add
+                hudAttachment.sourceRGBBlendFactor = .sourceAlpha
+                hudAttachment.destinationRGBBlendFactor = .oneMinusSourceAlpha
+                hudAttachment.sourceAlphaBlendFactor = .one
+                hudAttachment.destinationAlphaBlendFactor = .oneMinusSourceAlpha
+                hudPipeline = try? device.makeRenderPipelineState(
+                    descriptor: hudDescriptor
+                )
+            } else {
+                hudPipeline = nil
+            }
+
+            let colorDepth = MTLDepthStencilDescriptor()
+            // Color splats never occlude each other; the depth plane owns depth.
+            colorDepth.depthCompareFunction = .always
+            colorDepth.isDepthWriteEnabled = false
+            depthState = device.makeDepthStencilState(descriptor: colorDepth)!
+
+            let fallbackDepth = MTLDepthStencilDescriptor()
+            fallbackDepth.depthCompareFunction = .always
+            fallbackDepth.isDepthWriteEnabled = true
+            depthWriteState = device.makeDepthStencilState(descriptor: fallbackDepth)!
+
+            let constantDepth = MTLDepthStencilDescriptor()
+            constantDepth.depthCompareFunction = .greater
+            constantDepth.isDepthWriteEnabled = true
+            constantDepthState = device.makeDepthStencilState(descriptor: constantDepth)!
+
+            // Corner order: 0=(-1,-1), 1=(-1,+1), 2=(+1,-1), 3=(+1,+1).
+            var quadIndices = [UInt32](
+                repeating: 0,
+                count: Self.indexedSplatCount * 6
+            )
+            for quad in 0..<Self.indexedSplatCount {
+                let vertex = UInt32(quad * 4)
+                let base = quad * 6
+                quadIndices[base + 0] = vertex + 0
+                quadIndices[base + 1] = vertex + 1
+                quadIndices[base + 2] = vertex + 2
+                quadIndices[base + 3] = vertex + 1
+                quadIndices[base + 4] = vertex + 2
+                quadIndices[base + 5] = vertex + 3
+            }
+            guard let indexBuffer = device.makeBuffer(
+                bytes: quadIndices,
+                length: quadIndices.count * MemoryLayout<UInt32>.stride,
+                options: .storageModeShared
+            ) else {
+                throw NSError(domain: "GaussianSplat", code: 2, userInfo: [
+                    NSLocalizedDescriptionKey: "quad index buffer allocation failed"
+                ])
+            }
+            quadIndexBuffer = indexBuffer
+        } catch {
+            report("Metal pipeline failed: \(error.localizedDescription)")
+            closed()
+            return
+        }
+
+        report(plyURL == nil ? "Streaming scene. Waiting for the first cut…" : "Parsing PLY…")
+
+        let disableAmplification = !CommandLine.arguments.contains("--amplification")
+            || CommandLine.arguments.contains("--no-amplification")
+            || !amplificationAvailable
+        SplatLog.write("stereo path layered-capable=\(amplificationAvailable) disabled=\(disableAmplification) foveation=\(layerRenderer.configuration.isFoveationEnabled) layout=\(layerRenderer.configuration.layout)")
+        var lastStatusTime: CFTimeInterval = 0
+        var lastBudget = settings.currentBudget()
+        var appliedBudget = lastBudget
+        var budgetChangedAt = CACurrentMediaTime()
+        var fpsWindowStart = CACurrentMediaTime()
+        var fpsFrames = 0
+        var lastRenderMS: Double = 0
+        var loggedDisplayInfo = false
+
+        while layerRenderer.state != .invalidated && !shouldStop {
+            autoreleasepool {
+                guard let frame = layerRenderer.queryNextFrame() else { return }
+                frame.startUpdate()
+                frame.endUpdate()
+
+                if let timing = frame.predictTiming() {
+                    LayerRenderer.Clock().wait(until: timing.optimalInputTime)
+                }
+
+                frame.startSubmission()
+                let drawables: [LayerRenderer.Drawable]
+                if #available(visionOS 26.0, *) {
+                    drawables = frame.queryDrawables()
+                } else {
+                    drawables = frame.queryDrawable().map { [$0] } ?? []
+                }
+                guard let drawable = drawables.first(where: { $0.target == .builtIn }) ?? drawables.first else {
+                    // The frame is invalid when the layer is paused/invalidated.
+                    SplatLog.write("frame has no drawables; state=\(String(describing: layerRenderer.state))")
+                    return
+                }
+
+                guard let commandBuffer = queue.makeCommandBuffer() else {
+                    frame.endSubmission()
+                    return
+                }
+
+                // Compositor Services expects the predicted ARKit device anchor
+                // for this frame's presentation time, not the current time.
+                let hostNow = CACurrentMediaTime()
+                let untilPresentation = LayerRenderer.Clock().now
+                    .duration(to: drawable.frameTiming.presentationTime)
+                let presentationTimestamp = hostNow
+                    + Double(untilPresentation.components.seconds)
+                    + Double(untilPresentation.components.attoseconds) * 1e-18
+                var head = matrix_identity_float4x4
+                if worldTracking.state == .running,
+                   let anchor = worldTracking.queryDeviceAnchor(atTimestamp: presentationTimestamp) {
+                    head = anchor.originFromAnchorTransform
+                    drawable.deviceAnchor = reprojectionEnabled ? anchor : nil
+                } else if let anchor = drawable.deviceAnchor {
+                    head = anchor.originFromAnchorTransform
+                }
+                let views = drawable.views
+                guard let firstView = views.first else {
+                    SplatLog.write("frame has no views")
+                    frame.endSubmission()
+                    return
+                }
+
+                if baseSceneModel == nil, source.isReady {
+                    let center = source.placementCenter
+                    let extent = source.placementExtent
+                    let floorY = source.placementFloorY
+                    let walkIn = extent > 4
+                    let model = SplatStreamer.placementModel(
+                        head: head,
+                        center: center,
+                        extent: extent,
+                        floorY: floorY,
+                        walkIn: walkIn
+                    )
+                    baseSceneModel = model
+                    navigationPivot = SIMD3(head.columns.3.x, head.columns.3.y, head.columns.3.z)
+                    // The default walk-in capture size is 12 m (30 m base * 0.4);
+                    // the size slider in the controls panel can grow it to 60 m.
+                    navigation.setScale(walkIn ? 0.4 : 1.0)
+                    SplatLog.write("scene placement walkIn=\(walkIn) extent=\(extent) scale=\(simd_length(model.columns.0.xyz)) center=\(center) floorY=\(floorY)")
+                }
+
+                let centerView = simd_inverse(head * firstView.transform)
+                let centerProjection = drawable.computeProjection(
+                    convention: .rightUpBack,
+                    viewIndex: 0
+                )
+                let viewport = firstView.textureMap.viewport
+                let viewportSize = SIMD2<Float>(
+                    max(Float(viewport.width), 1),
+                    max(Float(viewport.height), 1)
+                )
+                let cameraWorld4 = centerView.columns.3
+                let cameraWorld = SIMD3(
+                    cameraWorld4.x, cameraWorld4.y, cameraWorld4.z
+                )
+                let forward = -simd_normalize(centerView.columns.2.xyz)
+                let pixelScale = 0.5 * viewportSize.y * abs(centerProjection[1][1])
+                let camera = SplatCamera(
+                    position: cameraWorld,
+                    forward: forward,
+                    viewMatrix: centerView,
+                    projectionMatrix: centerProjection,
+                    pixelScale: pixelScale,
+                    viewportSize: viewportSize
+                )
+
+                let requestedBudget = settings.currentBudget()
+                if requestedBudget != lastBudget {
+                    lastBudget = requestedBudget
+                    budgetChangedAt = CACurrentMediaTime()
+                }
+                // Sliding the budget emits many values; wait for it to settle so
+                // only one cut is built for the final value.
+                if requestedBudget != appliedBudget,
+                   CACurrentMediaTime() - budgetChangedAt > 0.25 {
+                    appliedBudget = requestedBudget
+                    source.setBudget(requestedBudget)
+                    source.update(camera: camera)
+                    report("detail budget: \(requestedBudget)")
+                }
+
+                // Virtual locomotion: integrate joystick velocity in the current
+                // head basis and move the scene relative to the wearer.
+                let now = CACurrentMediaTime()
+                let dt = lastNavigationTime == 0 ? 0 : now - lastNavigationTime
+                lastNavigationTime = now
+                let horizontalForward = simd_normalize(SIMD3(
+                    -centerView.columns.2.x, 0, -centerView.columns.2.z
+                ))
+                var navigationOffset = navigation.advance(
+                    dt: Float(dt),
+                    forwardDirection: horizontalForward
+                )
+                if navigation.consumeRecenter(), source.isReady {
+                    let center = source.placementCenter
+                    let extent = source.placementExtent
+                    let floorY = source.placementFloorY
+                    let recentered = SplatStreamer.placementModel(
+                        head: head,
+                        center: center,
+                        extent: extent,
+                        floorY: floorY,
+                        walkIn: extent > 4
+                    )
+                    baseSceneModel = recentered
+                    navigationPivot = SIMD3(
+                        head.columns.3.x,
+                        head.columns.3.y,
+                        head.columns.3.z
+                    )
+                    navigation.reset()
+                    navigationOffset = .zero
+                    SplatLog.write("recentered scene in front of the current head")
+                }
+
+                if let baseSceneModel {
+                    let scale = navigation.currentScale()
+                    // Forward/back translates the scene opposite the virtual
+                    // heading. Left/right yaws it about the fixed placement
+                    // pivot. Apply the translation first, so the yaw pivot is
+                    // the wearer's standing position, not a point that slides
+                    // with the accumulated movement.
+                    let sceneYaw = navigation.currentSceneYaw()
+                    let pivot = navigationPivot ?? SIMD3(
+                        head.columns.3.x,
+                        head.columns.3.y,
+                        head.columns.3.z
+                    )
+                    let model = simd_float4x4(translation: pivot)
+                        * simd_float4x4(rotationY: sceneYaw)
+                        * simd_float4x4(translation: -pivot - navigationOffset)
+                        * simd_float4x4(scale: scale)
+                        * baseSceneModel
+                    sceneModel = model
+                    source.setSceneModel(model)
+                }
+                // The source coalesces and rate-limits rebuilds; calling it every
+                // frame is cheap and keeps the cut in sync with locomotion.
+                source.update(camera: camera)
+
+                let current = source.currentFrame()
+                let model = sceneModel ?? matrix_identity_float4x4
+                let renderStart = CACurrentMediaTime()
+
+                if !loggedDisplayInfo {
+                    loggedDisplayInfo = true
+                    let color = drawable.colorTextures.first
+                    let viewport = firstView.textureMap.viewport
+                    if let rateMap = drawable.rasterizationRateMaps.first {
+                        let physical = rateMap.physicalSize(layer: 0)
+                        SplatLog.write("display color=\(color?.width ?? 0)x\(color?.height ?? 0) array=\(color?.arrayLength ?? 0) viewport=\(Int(viewport.width))x\(Int(viewport.height)) rateMaps=\(drawable.rasterizationRateMaps.count) layout=\(layerRenderer.configuration.layout) foveation=\(layerRenderer.configuration.isFoveationEnabled) screen=\(rateMap.screenSize.width)x\(rateMap.screenSize.height) physical=\(physical.width)x\(physical.height)")
+                    } else {
+                        SplatLog.write("display color=\(color?.width ?? 0)x\(color?.height ?? 0) array=\(color?.arrayLength ?? 0) viewport=\(Int(viewport.width))x\(Int(viewport.height)) rateMaps=0 layout=\(layerRenderer.configuration.layout) foveation=\(layerRenderer.configuration.isFoveationEnabled)")
+                    }
+                }
+
+                var uniforms: [GaussianSplatUniforms] = []
+                uniforms.reserveCapacity(views.count)
+                var planeDepths: [Float] = []
+                planeDepths.reserveCapacity(views.count)
+                let focusWorld = model * SIMD4<Float>(
+                    source.placementCenter.x,
+                    source.placementCenter.y,
+                    source.placementCenter.z,
+                    1
+                )
+                for (index, view) in views.enumerated() {
+                    let projection = drawable.computeProjection(
+                        convention: .rightUpBack,
+                        viewIndex: index
+                    )
+                    let viewMatrix = simd_inverse(head * view.transform)
+                    let viewport = view.textureMap.viewport
+                    let size = SIMD2<Float>(
+                        max(Float(viewport.width), 1),
+                        max(Float(viewport.height), 1)
+                    )
+                    let eyeWorld = (head * view.transform).columns.3
+                    var clip = projection * viewMatrix * focusWorld
+                    if clip.w <= 0 {
+                        clip = SIMD4<Float>(0, 0, 0.99, 1)
+                    }
+                    let depth = max(0.001, min(0.999, clip.z / clip.w))
+                    planeDepths.append(depth)
+                    uniforms.append(GaussianSplatUniforms(
+                        viewProjection: projection * viewMatrix,
+                        viewMatrix: viewMatrix,
+                        model: model,
+                        cameraWorld: SIMD4(eyeWorld.x, eyeWorld.y, eyeWorld.z, 1),
+                        renderSizeFocal: SIMD4(
+                            size.x,
+                            size.y,
+                            size.x * abs(projection[0][0]),
+                            size.y * abs(projection[1][1])
+                        ),
+                        params0: SIMD4(
+                            2.0,
+                            settings.currentMaxStdDev(),
+                            0.5 / 255.0,
+                            1.0
+                        ),
+                        params1: SIMD4(0.3, 0, 0, 0),
+                        splatCount: UInt32(current?.count ?? 0),
+                        indexedSplatCount: UInt32(current?.indexedSplatCount ?? 0),
+                        chunkCount: UInt32(current?.chunkTableCount ?? 0),
+                        padding: 0
+                    ))
+                }
+
+                let rateMap = drawable.rasterizationRateMaps.first
+                let firstTextureIndex = Int(firstView.textureMap.textureIndex)
+                guard firstTextureIndex >= 0,
+                      firstTextureIndex < drawable.colorTextures.count else {
+                    SplatLog.write("frame has no usable color texture")
+                    commandBuffer.commit()
+                    frame.endSubmission()
+                    return
+                }
+                let firstColor = drawable.colorTextures[firstTextureIndex]
+                let sharedTexture = views.allSatisfy {
+                    Int($0.textureMap.textureIndex) == firstTextureIndex
+                }
+                let depthTexture: MTLTexture? = firstTextureIndex < drawable.depthTextures.count
+                    ? drawable.depthTextures[firstTextureIndex]
+                    : nil
+                let depthCoversViews = depthTexture == nil
+                    || (depthTexture?.arrayLength ?? 1) >= views.count
+                let usesLayered = layerRenderer.configuration.layout == .layered
+                    && !disableAmplification
+                    && views.count == 2
+                    && sharedTexture
+                    && firstColor.arrayLength >= views.count
+                    && depthCoversViews
+                let drawDepthPlane = settings.constantDepthEnabled()
+                    && depthTexture != nil
+                    && constantDepthPipeline != nil
+                let splatDepthState = drawDepthPlane ? depthState : depthWriteState
+
+                if usesLayered {
+                    let pass = MTLRenderPassDescriptor()
+                    pass.colorAttachments[0].texture = firstColor
+                    pass.colorAttachments[0].loadAction = .clear
+                    pass.colorAttachments[0].storeAction = .store
+                    pass.colorAttachments[0].clearColor = MTLClearColor(
+                        red: 0.0, green: 0.0, blue: 0.0, alpha: 1
+                    )
+                    if let depthTexture {
+                        pass.depthAttachment.texture = depthTexture
+                        pass.depthAttachment.loadAction = .clear
+                        pass.depthAttachment.storeAction = .store
+                        pass.depthAttachment.clearDepth = 0.0
+                    }
+                    pass.rasterizationRateMap = rateMap
+                    pass.renderTargetArrayLength = views.count
+
+                    if let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: pass) {
+                        encoder.setViewports(views.map(\.textureMap.viewport))
+                        // The vertex shaders emit [[viewport_array_index]] and
+                        // [[render_target_array_index]] directly from
+                        // amplification_id, so the mapping offsets stay zero.
+                        var mappings = views.map { _ in
+                            MTLVertexAmplificationViewMapping(
+                                viewportArrayIndexOffset: 0,
+                                renderTargetArrayIndexOffset: 0
+                            )
+                        }
+                        encoder.setVertexAmplificationCount(
+                            views.count,
+                            viewMappings: &mappings
+                        )
+
+                        if drawDepthPlane, let constantDepthPipeline {
+                            encodeDepthPlane(
+                                encoder: encoder,
+                                pipeline: constantDepthPipeline,
+                                state: constantDepthState,
+                                depths: planeDepths
+                            )
+                        }
+
+                        encodeSplats(
+                            encoder: encoder,
+                            frame: current,
+                            uniformValues: uniforms,
+                            pipeline: pipeline,
+                            depthState: splatDepthState,
+                            quadIndexBuffer: quadIndexBuffer
+                        )
+
+                        encodeHUD(
+                            encoder: encoder,
+                            views: views,
+                            pipeline: hudPipeline,
+                            depthState: depthWriteState,
+                            device: device
+                        )
+                        encoder.endEncoding()
+                    }
+                } else {
+                    for (index, view) in views.enumerated() {
+                        let textureIndex = min(
+                            max(Int(view.textureMap.textureIndex), 0),
+                            drawable.colorTextures.count - 1
+                        )
+                        let sliceIndex = Int(view.textureMap.sliceIndex)
+                        let color = drawable.colorTextures[textureIndex]
+                        let depth: MTLTexture? = textureIndex < drawable.depthTextures.count
+                            ? drawable.depthTextures[textureIndex]
+                            : nil
+
+                        let pass = MTLRenderPassDescriptor()
+                        pass.colorAttachments[0].texture = color
+                        pass.colorAttachments[0].slice = sliceIndex
+                        pass.colorAttachments[0].loadAction = .clear
+                        pass.colorAttachments[0].storeAction = .store
+                        pass.colorAttachments[0].clearColor = MTLClearColor(
+                            red: 0.0, green: 0.0, blue: 0.0, alpha: 1
+                        )
+                        if let depth {
+                            pass.depthAttachment.texture = depth
+                            pass.depthAttachment.slice = min(
+                                sliceIndex,
+                                max(0, depth.arrayLength - 1)
+                            )
+                            pass.depthAttachment.loadAction = .clear
+                            pass.depthAttachment.storeAction = .store
+                            pass.depthAttachment.clearDepth = 0.0
+                        }
+                        pass.rasterizationRateMap = drawable.rasterizationRateMaps.count > index
+                            ? drawable.rasterizationRateMaps[index]
+                            : rateMap
+
+                        guard let encoder = commandBuffer.makeRenderCommandEncoder(
+                            descriptor: pass
+                        ) else {
+                            SplatLog.write("makeRenderCommandEncoder FAILED view=\(index) fmt=\(color.pixelFormat.rawValue) type=\(color.textureType.rawValue) depth=\(depth.map { "\($0.pixelFormat.rawValue)/\($0.textureType.rawValue)" } ?? "nil")")
+                            continue
+                        }
+                        encoder.setViewport(view.textureMap.viewport)
+                        if drawDepthPlane, let constantDepthPipeline {
+                            let depthValue = planeDepths.indices.contains(index)
+                                ? planeDepths[index]
+                                : 0.01
+                            encodeDepthPlane(
+                                encoder: encoder,
+                                pipeline: constantDepthPipeline,
+                                state: constantDepthState,
+                                depths: [depthValue, depthValue]
+                            )
+                        }
+                        encodeSplats(
+                            encoder: encoder,
+                            frame: current,
+                            // A dedicated pass has no amplification, so the
+                            // shader always reads uniform slot 0.
+                            uniformValues: [uniforms[index]],
+                            pipeline: pipeline,
+                            depthState: splatDepthState,
+                            quadIndexBuffer: quadIndexBuffer
+                        )
+                        encodeHUD(
+                            encoder: encoder,
+                            views: [view],
+                            pipeline: hudPipeline,
+                            depthState: depthWriteState,
+                            device: device
+                        )
+                        encoder.endEncoding()
+                    }
+                }
+
+                // Keep the chunk buffers alive until the GPU is done with this
+                // frame, even if the source evicts and releases them first.
+                // The frame lease keeps the sorted-index slot from being
+                // rewritten while the GPU still reads it; the frame also
+                // retains every referenced chunk buffer.
+                let retainedFrame = current
+                commandBuffer.addCompletedHandler { completed in
+                    SplatStats.shared.recordGPU(
+                        ms: max(0, completed.gpuEndTime - completed.gpuStartTime) * 1000
+                    )
+                    _ = retainedFrame
+                }
+
+                // Compositor Services requires a present event for the drawable
+                // immediately before the command buffer is committed.
+                drawable.encodePresent(commandBuffer: commandBuffer)
+                commandBuffer.commit()
+                frame.endSubmission()
+                lastRenderMS = (CACurrentMediaTime() - renderStart) * 1000
+                fpsFrames += 1
+
+                if let current, now - lastStatusTime > 1.0 {
+                    lastStatusTime = now
+                    let statusNow = CACurrentMediaTime()
+                    let elapsed = statusNow - fpsWindowStart
+                    let fps = elapsed > 0 ? Double(fpsFrames) / elapsed : 0
+                    SplatStats.shared.recordFrame(fps: fps, renderMS: lastRenderMS)
+                    SplatStats.shared.recordReprojection(reprojectionEnabled)
+                    fpsFrames = 0
+                    fpsWindowStart = statusNow
+                    let stats = SplatStats.shared.current()
+                    SplatLog.write(String(
+                        format: "stats fps=%.1f gpu=%.1f render=%.1f build=%.0f cut=%.0f sort=%.0f buffer=%.0f splats=%d coarse=%d budget=%d chunks=%d/%d thermal=%d std=%.2f mem=%dMB",
+                        stats.fps, stats.gpuMS, stats.renderMS,
+                        stats.buildTotalMS, stats.cutMS, stats.sortMS,
+                        stats.bufferMS, stats.splats, stats.coarse,
+                        stats.budget, stats.residentChunks, stats.totalChunks,
+                        ProcessInfo.processInfo.thermalState.rawValue,
+                        settings.currentMaxStdDev(),
+                        device.currentAllocatedSize / 1_048_576
+                    ))
+                    report("Metal viewer: \(current.count) splats (\(current.coarseCount) coarse / \(current.leafCount) leaves), SH\(current.shDegree), \(source.statusDetail)")
+                }
+            }
+        }
+
+        report("Metal viewer closed.")
+        closed()
+    }
+
+    // MARK: - Encoding helpers
+
+    private func encodeDepthPlane(
+        encoder: MTLRenderCommandEncoder,
+        pipeline: MTLRenderPipelineState,
+        state: MTLDepthStencilState,
+        depths: [Float]
+    ) {
+        var values = SIMD2<Float>(
+            depths.indices.contains(0) ? depths[0] : 0.01,
+            depths.indices.contains(1) ? depths[1] : 0.01
+        )
+        encoder.setRenderPipelineState(pipeline)
+        encoder.setDepthStencilState(state)
+        encoder.setVertexBytes(
+            &values,
+            length: MemoryLayout<SIMD2<Float>>.size,
+            index: 0
+        )
+        encoder.drawPrimitives(
+            type: .triangle,
+            vertexStart: 0,
+            vertexCount: 3,
+            instanceCount: 1
+        )
+    }
+
+    private func encodeSplats(
+        encoder: MTLRenderCommandEncoder,
+        frame: SplatFrame?,
+        uniformValues: [GaussianSplatUniforms],
+        pipeline: MTLRenderPipelineState,
+        depthState: MTLDepthStencilState,
+        quadIndexBuffer: MTLBuffer
+    ) {
+        guard let frame,
+              frame.count > 0,
+              frame.indexedSplatCount > 0,
+              !uniformValues.isEmpty else { return }
+
+        encoder.setRenderPipelineState(pipeline)
+        encoder.setDepthStencilState(depthState)
+        encoder.setCullMode(.none)
+        encoder.setVertexBuffer(frame.chunkTable, offset: 0, index: 0)
+        uniformValues.withUnsafeBufferPointer { buffer in
+            guard let base = buffer.baseAddress else { return }
+            encoder.setVertexBytes(
+                base,
+                length: buffer.count * MemoryLayout<GaussianSplatUniforms>.stride,
+                index: 1
+            )
+        }
+        encoder.setVertexBuffer(frame.indexBuffer, offset: 0, index: 2)
+        var minAlpha = Float(0.5 / 255.0)
+        encoder.setFragmentBytes(
+            &minAlpha,
+            length: MemoryLayout<Float>.size,
+            index: 0
+        )
+        for chunk in frame.chunks {
+            encoder.useResource(chunk.splatBuffer, usage: .read, stages: .vertex)
+            if let sh = chunk.shBuffer {
+                encoder.useResource(sh, usage: .read, stages: .vertex)
+            }
+        }
+        let instanceCount =
+            (frame.count + frame.indexedSplatCount - 1) / frame.indexedSplatCount
+        encoder.drawIndexedPrimitives(
+            type: .triangle,
+            indexCount: frame.indexedSplatCount * 6,
+            indexType: .uint32,
+            indexBuffer: quadIndexBuffer,
+            indexBufferOffset: 0,
+            instanceCount: instanceCount
+        )
+    }
+
+    private func encodeHUD(
+        encoder: MTLRenderCommandEncoder,
+        views: [LayerRenderer.Drawable.View],
+        pipeline: MTLRenderPipelineState?,
+        depthState: MTLDepthStencilState,
+        device: MTLDevice
+    ) {
+        guard let pipeline,
+              let hudTexture = GaussianSplatHUDOverlay.shared.snapshot(),
+              hudTexture.device === device,
+              let view = views.first else { return }
+        let hudLayout = GaussianSplatHUDOverlay.shared.layoutSnapshot()
+        let viewport = view.textureMap.viewport
+        let viewportWidth = Float(max(viewport.width, 1))
+        let viewportHeight = Float(max(viewport.height, 1))
+        let widthPixels = viewportWidth * hudLayout.widthFraction
+        let heightPixels = widthPixels
+            * Float(hudTexture.height)
+            / Float(max(hudTexture.width, 1))
+        var rect = SIMD4<Float>(
+            0.0,
+            hudLayout.centerY,
+            widthPixels / viewportWidth,
+            heightPixels / viewportHeight
+        )
+        var depth = hudLayout.depth
+        encoder.setRenderPipelineState(pipeline)
+        // Write the requested HUD depth so compositor late-latching
+        // reprojects it at that distance.
+        encoder.setDepthStencilState(depthState)
+        encoder.setFragmentTexture(hudTexture, index: 0)
+        encoder.setVertexBytes(
+            &rect,
+            length: MemoryLayout<SIMD4<Float>>.size,
+            index: 0
+        )
+        encoder.setVertexBytes(
+            &depth,
+            length: MemoryLayout<Float>.size,
+            index: 1
+        )
+        encoder.drawPrimitives(
+            type: .triangleStrip,
+            vertexStart: 0,
+            vertexCount: 4
+        )
+    }
+}
+
+// MARK: - SIMD helpers
+
+private extension SIMD4 where Scalar == Float {
+    nonisolated var xyz: SIMD3<Float> { SIMD3(x, y, z) }
+}
+
+private extension simd_float4x4 {
+    nonisolated init(scale: Float) {
+        self.init(
+            SIMD4(scale, 0, 0, 0),
+            SIMD4(0, scale, 0, 0),
+            SIMD4(0, 0, scale, 0),
+            SIMD4(0, 0, 0, 1)
+        )
+    }
+
+    nonisolated init(translation: SIMD3<Float>) {
+        self.init(
+            SIMD4(1, 0, 0, 0),
+            SIMD4(0, 1, 0, 0),
+            SIMD4(0, 0, 1, 0),
+            SIMD4(translation.x, translation.y, translation.z, 1)
+        )
+    }
+
+    nonisolated init(rotationY angle: Float) {
+        let c = cos(angle)
+        let s = sin(angle)
+        self.init(
+            SIMD4(c, 0, -s, 0),
+            SIMD4(0, 1, 0, 0),
+            SIMD4(s, 0, c, 0),
+            SIMD4(0, 0, 0, 1)
+        )
+    }
+}

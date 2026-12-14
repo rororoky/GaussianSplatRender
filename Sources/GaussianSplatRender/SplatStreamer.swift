@@ -1,0 +1,930 @@
+/*
+ Gaussian Splat viewer — streaming page selection and frame publication.
+
+ The renderer calls `update(camera:)` every frame. The streamer coalesces and
+ rate-limits those updates, selects a gaussian-splat-lite style LoD frontier
+ under a splat budget, and publishes an immutable sorted index list plus a
+ small chunk table. Splat payloads are decoded once into per-chunk Metal
+ buffers and reused until evicted; camera motion never repacks or reallocates
+ the splat arrays.
+*/
+
+import Foundation
+import Metal
+import QuartzCore
+import simd
+
+nonisolated struct SplatCamera: Sendable {
+    /// World-space camera position.
+    var position: SIMD3<Float>
+    /// World-space forward direction (unit).
+    var forward: SIMD3<Float>
+    /// World -> view for the centre of the two eyes.
+    var viewMatrix: simd_float4x4
+    /// View -> clip for the centre of the two eyes.
+    var projectionMatrix: simd_float4x4
+    /// Approximate pixels per unit at one metre.
+    var pixelScale: Float
+    var viewportSize: SIMD2<Float>
+}
+
+nonisolated final class SplatStreamer: @unchecked Sendable {
+    /// Constant-time priority buckets keyed by floor(log2(projected size)).
+    /// A comparison heap costs O(log n) over millions of refinements and was
+    /// the dominant build cost at high budgets. Buckets keep the same
+    /// largest-first refinement within a 2x size band at O(1) push/pop.
+    private final class NodeHeap {
+        private struct Bucket {
+            var nodes: [Int] = []
+            var sizes: [Float] = []
+        }
+
+        private var buckets = [Bucket](repeating: Bucket(), count: 96)
+        private var total = 0
+        private var highest = -1
+
+        var isEmpty: Bool { total == 0 }
+        var count: Int { total }
+
+        func push(_ node: Int, sizeSquared: Float) {
+            let bucket: Int
+            if sizeSquared.isFinite, sizeSquared > 1 {
+                // floor(log2(size)) from the squared size's exponent. The
+                // bucket only needs to be within a 2x band.
+                let exponent = Int((sizeSquared.bitPattern >> 23) & 0xff) - 127
+                bucket = min(95, max(0, exponent >= 0 ? exponent / 2 : (exponent - 1) / 2))
+            } else {
+                bucket = 0
+            }
+            buckets[bucket].nodes.append(node)
+            buckets[bucket].sizes.append(sizeSquared)
+            total += 1
+            if bucket > highest { highest = bucket }
+        }
+
+        func pop() -> (node: Int, sizeSquared: Float)? {
+            while highest >= 0, buckets[highest].nodes.isEmpty {
+                highest -= 1
+            }
+            guard highest >= 0 else { return nil }
+            let node = buckets[highest].nodes.removeLast()
+            let sizeSquared = buckets[highest].sizes.removeLast()
+            total -= 1
+            return (node, sizeSquared)
+        }
+    }
+
+    let archive: SplatArchive
+    private let device: MTLDevice
+    private var budget: Int
+    private let sortThreshold: Float = 1.0
+    private let buildQueue = DispatchQueue(
+        label: "GaussianSplat.streamer",
+        qos: .userInitiated
+    )
+    private let decodeQueue = DispatchQueue(
+        label: "GaussianSplat.decode",
+        qos: .userInitiated,
+        attributes: .concurrent
+    )
+    private let prefetchQueue = DispatchQueue(
+        label: "GaussianSplat.prefetch",
+        qos: .utility
+    )
+    private let lock = NSLock()
+    private var frame: SplatFrame?
+    private var pendingCamera: SplatCamera?
+    private var lastRequestedCamera: SplatCamera?
+    private var lastBuildPosition = SIMD3<Float>(repeating: .greatestFiniteMagnitude)
+    private var lastBuildForward = SIMD3<Float>(0, 0, -1)
+    private var lastBuildTime: CFTimeInterval = 0
+    private var forceRebuild = true
+    private var deferredRebuild = false
+    private var isBuilding = false
+    private var chunks: [Int: SplatChunkGPU] = [:]
+    private var resident: Set<Int> = []
+    private var activeChunks: Set<Int> = []
+    private var lastUsed: [Int: Int] = [:]
+    private var tick = 0
+    private let cacheLimit: Int
+    private var decoding: Set<Int> = []
+    private var prefetchStarted = false
+    private let maxConcurrentDecodes = 2
+    private let indexRing: SplatIndexBufferRing
+    private let sorter = SplatIndexSorter()
+    private var cutEntries = [ChunkedSplatIndex]()
+    private var cutDepths = [Float]()
+    private var cutNodeScratch: [Int] = []
+    private var leafDepths = [Float]()
+    private var lastBuiltCount = 0
+
+    /// A moving camera does not need a new cut and sort every display frame.
+    /// 12 Hz is responsive for walk-in scenes and leaves the render thread and
+    /// GPU the memory bandwidth they need.
+    private let minimumBuildInterval: CFTimeInterval = 0.083
+    private let moveThresholdSquared: Float = 0.05 * 0.05
+    /// Radial distance is stable but not the true rasterization order.
+    /// View-depth matches the perspective camera's back-to-front order.
+    private let sortByViewDepth = CommandLine.arguments.contains("--sort-view-depth")
+
+    init(archive: SplatArchive, device: MTLDevice, budget: Int = 220_000) {
+        self.archive = archive
+        self.device = device
+        self.budget = max(1, budget)
+        self.cacheLimit = min(archive.chunks.count, archive.maxSh == 0 ? 64 : 12)
+        self.indexRing = SplatIndexBufferRing(device: device)
+    }
+
+    func currentFrame() -> SplatFrame? {
+        lock.lock()
+        defer { lock.unlock() }
+        return frame
+    }
+
+    func setBudget(_ value: Int) {
+        lock.lock()
+        budget = max(1, min(2_000_000, value))
+        forceRebuild = true
+        let camera = lastRequestedCamera
+        lock.unlock()
+        if let camera { update(camera: camera) }
+    }
+
+    private func currentBudget() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return budget
+    }
+
+    func residentChunkCount() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return resident.count
+    }
+
+    /// Load the coarse root before the first frame is requested, then start
+    /// the background prefetch pass.
+    func start() {
+        buildQueue.async { [weak self] in
+            guard let self else { return }
+            _ = self.loadChunk(0)
+            self.startPrefetch()
+            self.lock.lock()
+            self.forceRebuild = true
+            let camera = self.lastRequestedCamera
+            self.lock.unlock()
+            if let camera { self.update(camera: camera) }
+        }
+    }
+
+    /// Decode every chunk in the background for SH0 captures. Those chunks
+    /// all fit in the cache, and prefetching removes the black holes that
+    /// appear when the viewer turns toward a not-yet-decoded part of a scene.
+    private func startPrefetch() {
+        lock.lock()
+        let canPrefetch = archive.maxSh == 0
+            && !prefetchStarted
+            && cacheLimit >= archive.chunks.count
+        if canPrefetch { prefetchStarted = true }
+        lock.unlock()
+        guard canPrefetch else { return }
+
+        prefetchQueue.async { [weak self] in
+            guard let self else { return }
+            var order: [(index: Int, distance: Float)] = []
+            order.reserveCapacity(self.archive.chunks.count)
+            for (index, chunk) in self.archive.chunks.enumerated() {
+                let start = max(0, chunk.base)
+                let end = min(self.archive.nodes.count, chunk.base + chunk.count)
+                var center = SIMD3<Float>.zero
+                if start < end {
+                    let step = max(1, (end - start) / 16)
+                    var count = 0
+                    var i = start
+                    while i < end {
+                        center += self.archive.nodes[i].center
+                        count += 1
+                        i += step
+                    }
+                    if count > 0 { center /= Float(count) }
+                }
+                order.append((index, simd_distance(center, self.archive.center)))
+            }
+            order.sort { $0.distance < $1.distance }
+            for entry in order {
+                if self.loadChunk(entry.index) != nil {
+                    self.noteChunkLoaded()
+                }
+            }
+            SplatLog.write("prefetch finished: \(self.residentChunkCount()) chunks resident")
+        }
+    }
+
+    /// Called from the render thread; coalesces camera updates and limits how
+    /// often the cut/sort pipeline runs.
+    func update(camera: SplatCamera) {
+        lock.lock()
+        lastRequestedCamera = camera
+        let moved = simd_distance_squared(camera.position, lastBuildPosition)
+            > moveThresholdSquared
+        // View-depth order changes with head rotation. Only the all-leaves
+        // fast path can afford to re-sort on turns; mid-budget tree cuts stay
+        // on the rotation-invariant radial order.
+        let leafCapable = lastBuiltCount >= archive.leafEntries.count
+            && chunks.count >= archive.chunks.count
+        let turned = sortByViewDepth
+            && leafCapable
+            && simd_dot(camera.forward, lastBuildForward) < 0.9995
+        guard forceRebuild || deferredRebuild || moved || turned else {
+            lock.unlock()
+            return
+        }
+        // The all-leaves fast path makes even a 2M rebuild cheap enough to
+        // run at the normal cadence. Frequent re-sorting matters more than
+        // the cut itself when the head is moving through dense splats.
+        let now = CACurrentMediaTime()
+        guard now - lastBuildTime >= minimumBuildInterval else {
+            lock.unlock()
+            return
+        }
+        pendingCamera = camera
+        if isBuilding {
+            lock.unlock()
+            return
+        }
+        isBuilding = true
+        lock.unlock()
+
+        buildQueue.async { [weak self] in
+            guard let self else { return }
+            self.drain()
+        }
+    }
+
+    private func drain() {
+        while true {
+            lock.lock()
+            let camera = pendingCamera
+            pendingCamera = nil
+            if camera == nil {
+                isBuilding = false
+                lock.unlock()
+                return
+            }
+            lock.unlock()
+
+            guard let camera else { return }
+            build(camera: camera)
+        }
+    }
+
+    private func noteChunkLoaded() {
+        lock.lock()
+        deferredRebuild = true
+        let camera = lastRequestedCamera
+        lock.unlock()
+        if let camera { update(camera: camera) }
+    }
+
+    private func build(camera: SplatCamera) {
+        lock.lock()
+        tick &+= 1
+        let buildTick = tick
+        // Clear the triggers at the start of a build: anything that changes
+        // while this build runs leaves its trigger set for the next pass.
+        forceRebuild = false
+        deferredRebuild = false
+        let cache = chunks
+        let budgetCap = Int(Float(budget) * 1.1)
+        lock.unlock()
+
+        let buildStart = CACurrentMediaTime()
+        let model = sceneModel(camera: camera)
+
+        // Fast path for a budget that covers every leaf, with everything
+        // resident: the frontier is the complete leaf list, so tree traversal
+        // and entry packing can be skipped. This is the common 2M preset on a
+        // large SH0 capture, where the tree cut dominated frame construction.
+        if cache.count >= archive.chunks.count,
+           !archive.leafEntries.isEmpty,
+           budgetCap >= archive.leafEntries.count {
+            let count = archive.leafEntries.count
+            if leafDepths.count != count {
+                leafDepths = [Float](repeating: 0, count: count)
+            }
+            fillLeafDepths(
+                count: count,
+                model: model,
+                camera: camera.position,
+                forward: camera.forward
+            )
+            let usedChunks = Array(cache.keys)
+            archive.leafEntries.withUnsafeBufferPointer { entries in
+                leafDepths.withUnsafeBufferPointer { depths in
+                    publish(
+                        entries: entries.baseAddress!,
+                        depths: depths.baseAddress!,
+                        count: count,
+                        cache: cache,
+                        usedChunks: usedChunks,
+                        coarseCount: 0,
+                        leafCount: count,
+                        camera: camera,
+                        buildStart: buildStart,
+                        cutMS: 0,
+                        buildTick: buildTick
+                    )
+                }
+            }
+            return
+        }
+
+        let cut = selectCut(camera: camera)
+        let cutMS = (CACurrentMediaTime() - buildStart) * 1000
+
+        if !cut.missing.isEmpty {
+            scheduleDecodes(for: cut.missing)
+        }
+
+        cutEntries.removeAll(keepingCapacity: true)
+        cutDepths.removeAll(keepingCapacity: true)
+        cutEntries.reserveCapacity(cut.nodes.count)
+        cutDepths.reserveCapacity(cut.nodes.count)
+
+        // A Bool flag per chunk is far cheaper than a Set insert per visible
+        // splat (the cut can be hundreds of thousands of entries).
+        var usedFlags = [Bool](repeating: false, count: archive.chunks.count)
+        var usedChunks: [Int] = []
+        usedChunks.reserveCapacity(min(archive.chunks.count, 64))
+        var coarseCount = 0
+        var leafCount = 0
+
+        let column0 = model.columns.0
+        let column1 = model.columns.1
+        let column2 = model.columns.2
+        let column3 = model.columns.3
+        let cameraX = camera.position.x
+        let cameraY = camera.position.y
+        let cameraZ = camera.position.z
+
+        for nodeIndex in cut.nodes {
+            let node = archive.nodes[nodeIndex]
+            let chunkIndex = Int(node.chunkIndex)
+            guard chunkIndex < archive.chunks.count,
+                  let chunk = cache[chunkIndex] else { continue }
+            let base = archive.chunks[chunkIndex].base
+            guard nodeIndex >= base else { continue }
+            let local = nodeIndex - base
+            guard local >= 0, local < chunk.count else { continue }
+
+            let p = node.center
+            let worldX = column0.x * p.x + column1.x * p.y + column2.x * p.z + column3.x
+            let worldY = column0.y * p.x + column1.y * p.y + column2.y * p.z + column3.y
+            let worldZ = column0.z * p.x + column1.z * p.y + column2.z * p.z + column3.z
+            let dx = worldX - cameraX
+            let dy = worldY - cameraY
+            let dz = worldZ - cameraZ
+            cutEntries.append(ChunkedSplatIndex(
+                chunkIndex: UInt16(chunkIndex),
+                splatIndex: UInt32(local)
+            ))
+            // Radial order is rotation-invariant, which keeps a mid-budget
+            // tree cut stable while the head turns. The all-leaves path uses
+            // view-depth order instead.
+            cutDepths.append(dx * dx + dy * dy + dz * dz)
+            if !usedFlags[chunkIndex] {
+                usedFlags[chunkIndex] = true
+                usedChunks.append(chunkIndex)
+            }
+            if node.childCount > 0 { coarseCount += 1 } else { leafCount += 1 }
+        }
+
+        guard !cutEntries.isEmpty else {
+            lock.lock()
+            lastBuildTime = CACurrentMediaTime()
+            lock.unlock()
+            return
+        }
+
+        cutEntries.withUnsafeBufferPointer { entries in
+            cutDepths.withUnsafeBufferPointer { depths in
+                publish(
+                    entries: entries.baseAddress!,
+                    depths: depths.baseAddress!,
+                    count: cutEntries.count,
+                    cache: cache,
+                    usedChunks: usedChunks,
+                    coarseCount: coarseCount,
+                    leafCount: leafCount,
+                    camera: camera,
+                    buildStart: buildStart,
+                    cutMS: cutMS,
+                    buildTick: buildTick
+                )
+            }
+        }
+    }
+
+    private func fillLeafDepths(
+        count: Int,
+        model: simd_float4x4,
+        camera: SIMD3<Float>,
+        forward: SIMD3<Float>
+    ) {
+        let column0 = model.columns.0
+        let column1 = model.columns.1
+        let column2 = model.columns.2
+        let column3 = model.columns.3
+        let cameraX = camera.x
+        let cameraY = camera.y
+        let cameraZ = camera.z
+        archive.nodes.withUnsafeBufferPointer { nodes in
+            archive.leafNodes.withUnsafeBufferPointer { indices in
+                leafDepths.withUnsafeMutableBufferPointer { depths in
+                    let nodeBase = nodes.baseAddress!
+                    let indexBase = indices.baseAddress!
+                    let depthBase = depths.baseAddress!
+                    for i in 0..<count {
+                        let p = nodeBase[Int(indexBase[i])].center
+                        let dx = column0.x * p.x + column1.x * p.y + column2.x * p.z
+                            + column3.x - cameraX
+                        let dy = column0.y * p.x + column1.y * p.y + column2.y * p.z
+                            + column3.y - cameraY
+                        let dz = column0.z * p.x + column1.z * p.y + column2.z * p.z
+                            + column3.z - cameraZ
+                        if sortByViewDepth {
+                            depthBase[i] = max(
+                                0,
+                                dx * forward.x + dy * forward.y + dz * forward.z
+                            )
+                        } else {
+                            depthBase[i] = dx * dx + dy * dy + dz * dz
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func publish(
+        entries: UnsafePointer<ChunkedSplatIndex>,
+        depths: UnsafePointer<Float>,
+        count: Int,
+        cache: [Int: SplatChunkGPU],
+        usedChunks: [Int],
+        coarseCount: Int,
+        leafCount: Int,
+        camera: SplatCamera,
+        buildStart: CFTimeInterval,
+        cutMS: Double,
+        buildTick: Int
+    ) {
+        guard count > 0 else { return }
+        guard let acquired = indexRing.acquire(minimumCount: count) else {
+            return
+        }
+        let indexBuffer = acquired.buffer
+        let indexPointer = acquired.pointer
+        let lease = acquired.lease
+
+        let sortStart = CACurrentMediaTime()
+        sorter.sort(
+            entries: entries,
+            depths: depths,
+            count: count,
+            into: indexPointer
+        )
+        let sortMS = (CACurrentMediaTime() - sortStart) * 1000
+
+        let bufferStart = CACurrentMediaTime()
+        let chunkInfos = buildChunkTable(cache: cache)
+        guard let chunkTable = device.makeBuffer(
+            bytes: chunkInfos,
+            length: chunkInfos.count * MemoryLayout<GPUChunkInfo>.stride,
+            options: .storageModeShared
+        ) else { return }
+
+        let usedChunkObjects = usedChunks.compactMap { cache[$0] }
+        let next = SplatFrame(
+            chunkTable: chunkTable,
+            chunkTableCount: chunkInfos.count,
+            indexBuffer: indexBuffer,
+            lease: lease,
+            chunks: usedChunkObjects,
+            count: count,
+            indexedSplatCount: min(count, 1024),
+            coarseCount: coarseCount,
+            leafCount: leafCount,
+            shDegree: archive.maxSh,
+            builtAt: CACurrentMediaTime()
+        )
+
+        let now = CACurrentMediaTime()
+        lock.lock()
+        frame = next
+        activeChunks = Set(usedChunks)
+        lastBuildPosition = camera.position
+        lastBuildForward = camera.forward
+        lastBuildTime = now
+        lastBuiltCount = count
+        // Touch the LRU line for every chunk used by this cut, then trim
+        // anything the new cut no longer references.
+        for chunk in usedChunks { lastUsed[chunk] = buildTick }
+        evictIfNeededLocked()
+        lock.unlock()
+
+        let bufferMS = (CACurrentMediaTime() - bufferStart) * 1000
+        let totalMS = (CACurrentMediaTime() - buildStart) * 1000
+        SplatStats.shared.recordBuild(
+            totalMS: totalMS,
+            cutMS: cutMS,
+            sortMS: sortMS,
+            bufferMS: bufferMS,
+            splats: count,
+            coarse: coarseCount,
+            leaves: leafCount,
+            budget: currentBudget()
+        )
+        SplatStats.shared.recordChunks(
+            resident: residentChunkCount(),
+            total: archive.chunks.count
+        )
+    }
+
+    private func buildChunkTable(cache: [Int: SplatChunkGPU]) -> [GPUChunkInfo] {
+        var infos = [GPUChunkInfo]()
+        infos.reserveCapacity(archive.chunks.count)
+        for index in 0..<archive.chunks.count {
+            if let chunk = cache[index] {
+                infos.append(chunk.chunkInfo())
+            } else {
+                infos.append(GPUChunkInfo(
+                    splatsAddress: 0,
+                    shAddress: 0,
+                    splatCount: 0,
+                    shTriplets: 0,
+                    shDegree: 0,
+                    padding: 0
+                ))
+            }
+        }
+        return infos
+    }
+
+    // MARK: - Decoding
+
+    /// Decode a chunk into a persistent GPU buffer. Safe to call from the
+    /// build, prefetch and demand decode queues.
+    @discardableResult
+    private func loadChunk(_ index: Int) -> SplatChunkGPU? {
+        lock.lock()
+        if let existing = chunks[index] {
+            lastUsed[index] = tick
+            lock.unlock()
+            return existing
+        }
+        if decoding.contains(index) {
+            lock.unlock()
+            return nil
+        }
+        decoding.insert(index)
+        lock.unlock()
+
+        do {
+            let chunk = try archive.decodeChunkGPU(at: index, device: device)
+            lock.lock()
+            chunks[index] = chunk
+            resident.insert(index)
+            lastUsed[index] = tick
+            decoding.remove(index)
+            evictIfNeededLocked()
+            lock.unlock()
+            return chunk
+        } catch {
+            lock.lock()
+            decoding.remove(index)
+            lock.unlock()
+            SplatLog.write("RAD chunk \(index) decode failed: \(error)")
+            return nil
+        }
+    }
+
+    /// Start demand decodes for chunks the current cut is waiting on. The
+    /// decode itself runs off the build queue, so a large chunk never stalls
+    /// cut/sort work.
+    private func scheduleDecodes(for missing: Set<Int>) {
+        lock.lock()
+        let inFlight = decoding.count
+        let slots = max(0, maxConcurrentDecodes - inFlight)
+        var batch: [Int] = []
+        if slots > 0 {
+            for index in missing where chunks[index] == nil
+                && !decoding.contains(index) {
+                batch.append(index)
+                if batch.count == slots { break }
+            }
+        }
+        lock.unlock()
+
+        for index in batch {
+            decodeQueue.async { [weak self] in
+                guard let self else { return }
+                if self.loadChunk(index) != nil {
+                    self.noteChunkLoaded()
+                }
+            }
+        }
+    }
+
+    private func evictIfNeededLocked() {
+        while chunks.count > cacheLimit {
+            var victim: Int?
+            var oldest = Int.max
+            for (index, used) in lastUsed {
+                // Never evict the root, and keep everything the published cut
+                // still references stable.
+                if index == 0 || activeChunks.contains(index) { continue }
+                if used < oldest {
+                    oldest = used
+                    victim = index
+                }
+            }
+            guard let victim else { break }
+            chunks.removeValue(forKey: victim)
+            resident.remove(victim)
+            lastUsed.removeValue(forKey: victim)
+        }
+    }
+
+    // MARK: - Cut selection
+
+    private struct Cut {
+        var nodes: [Int]
+        var missing: Set<Int>
+    }
+
+    private func selectCut(camera: SplatCamera) -> Cut {
+        guard archive.hasLOD else {
+            return selectFlat(camera: camera)
+        }
+
+        lock.lock()
+        let residentSnapshot = resident
+        lock.unlock()
+        let allResident = residentSnapshot.count >= archive.chunks.count
+        var residentFlags = [Bool](repeating: false, count: archive.chunks.count)
+        if !allResident {
+            for chunk in residentSnapshot where chunk < residentFlags.count {
+                residentFlags[chunk] = true
+            }
+        }
+        let model = sceneModel(camera: camera)
+        let modelScale = simd_length(model.columns.0.xyz)
+        let radiusScale = modelScale * camera.pixelScale
+        let thresholdSquared = sortThreshold * sortThreshold
+        let heap = NodeHeap()
+        heap.push(0, sizeSquared: sizeSquared(
+            node: 0, camera: camera, model: model, radiusScale: radiusScale
+        ))
+
+        let budgetCap = Int(Float(currentBudget()) * 1.1)
+        cutNodeScratch.removeAll(keepingCapacity: true)
+        cutNodeScratch.reserveCapacity(budgetCap)
+        var output = cutNodeScratch
+        cutNodeScratch = []
+        var missing = Set<Int>()
+
+        while let item = heap.pop() {
+            let node = archive.nodes[item.node]
+            let childCount = Int(node.childCount)
+            let childStart = Int(node.childStart)
+            let hasChildren = childCount > 0
+                && childStart >= 0
+                && childStart + childCount <= archive.nodes.count
+
+            if !hasChildren || item.sizeSquared <= thresholdSquared {
+                output.append(item.node)
+                continue
+            }
+
+            // output.count alone ignores the frontier still in the heap, so a
+            // deep traversal could emit several times the budget. Count the
+            // whole frontier: refining replaces one node with childCount.
+            let frontier = output.count + heap.count
+            let extra = childCount - 1
+            if frontier + extra > budgetCap {
+                output.append(item.node)
+                continue
+            }
+
+            if allResident {
+                // All chunks are prefetched (SH0): skip the per-parent Set.
+                for child in childStart..<(childStart + childCount) {
+                    heap.push(
+                        child,
+                        sizeSquared: sizeSquared(
+                            node: child, camera: camera, model: model,
+                            radiusScale: radiusScale
+                        )
+                    )
+                }
+            } else {
+                // Most parents have a handful of children. Checking a Bool
+                // flag avoids a per-parent Set allocation on the cut hot path.
+                var allChildrenResident = true
+                for child in childStart..<(childStart + childCount) {
+                    let chunk = Int(archive.nodes[child].chunkIndex)
+                    if chunk < residentFlags.count, residentFlags[chunk] { continue }
+                    allChildrenResident = false
+                    missing.insert(chunk)
+                }
+                if allChildrenResident {
+                    for child in childStart..<(childStart + childCount) {
+                        heap.push(
+                            child,
+                            sizeSquared: sizeSquared(
+                                node: child, camera: camera, model: model,
+                                radiusScale: radiusScale
+                            )
+                        )
+                    }
+                } else {
+                    // Keep the coarse parent visible until every child chunk
+                    // is decoded, then refine on a later pass.
+                    output.append(item.node)
+                }
+            }
+        }
+
+        cutNodeScratch = output
+        return Cut(nodes: output, missing: missing)
+    }
+
+    private func selectFlat(camera: SplatCamera) -> Cut {
+        lock.lock()
+        let residentNow = resident
+        let budgetNow = budget
+        lock.unlock()
+        let model = sceneModel(camera: camera)
+        var order: [(index: Int, distance: Float)] = []
+        order.reserveCapacity(archive.chunks.count)
+        for (index, chunk) in archive.chunks.enumerated() {
+            var center = SIMD3<Float>.zero
+            let base = chunk.base
+            let end = min(base + chunk.count, archive.nodes.count)
+            if base < end {
+                for i in base..<end { center += archive.nodes[i].center }
+                center /= Float(end - base)
+            }
+            let world = model * SIMD4(center, 1)
+            order.append((index, simd_distance(world.xyz, camera.position)))
+        }
+        order.sort { $0.distance < $1.distance }
+
+        var selected: [Int] = []
+        var missing = Set<Int>()
+        for entry in order {
+            if selected.count >= budgetNow { break }
+            let chunk = archive.chunks[entry.index]
+            if !residentNow.contains(entry.index) {
+                missing.insert(entry.index)
+                continue
+            }
+            let end = min(chunk.base + chunk.count, archive.nodes.count)
+            guard chunk.base < end else { continue }
+            for node in chunk.base..<end {
+                if selected.count >= budgetNow { break }
+                selected.append(node)
+            }
+        }
+        return Cut(nodes: selected, missing: missing)
+    }
+
+    /// Squared projected pixel size. Sorting on the squared value avoids a
+    /// sqrt per frontier node; node.radius is gaussian-splat-lite's LOD size
+    /// (already 2 * max scale), so it is the projected-size metric directly.
+    /// Do not down-weight the periphery: those nodes still render, and a
+    /// coarse parent left unrefined there becomes a large visible blob.
+    private func sizeSquared(
+        node index: Int,
+        camera: SplatCamera,
+        model: simd_float4x4,
+        radiusScale: Float
+    ) -> Float {
+        let node = archive.nodes[index]
+        let world = model * SIMD4(node.center, 1)
+        let delta = world.xyz - camera.position
+        let distanceSquared = max(simd_dot(delta, delta), 1e-8)
+        let projected = node.radius * radiusScale
+        return (projected * projected) / distanceSquared
+    }
+
+    // MARK: - Scene model
+
+    /// The renderer owns placement; the streamer mirrors it for cut/sort.
+    private var fixedModel: simd_float4x4?
+
+    func setSceneModel(_ model: simd_float4x4) {
+        lock.lock()
+        let changed = fixedModel == nil || !Self.sameMatrix(fixedModel!, model)
+        if changed {
+            fixedModel = model
+            forceRebuild = true
+        }
+        let camera = lastRequestedCamera
+        lock.unlock()
+        if changed, let camera { update(camera: camera) }
+    }
+
+    private static func sameMatrix(_ a: simd_float4x4, _ b: simd_float4x4) -> Bool {
+        for column in 0..<4 {
+            for row in 0..<4 where abs(a[column][row] - b[column][row]) > 1e-5 {
+                return false
+            }
+        }
+        return true
+    }
+
+    private func sceneModel(camera: SplatCamera) -> simd_float4x4 {
+        lock.lock()
+        let model = fixedModel
+        lock.unlock()
+        if let model { return model }
+        return Self.placementModel(
+            head: simd_inverse(camera.viewMatrix),
+            center: archive.center,
+            extent: archive.extent,
+            floorY: archive.placementMin.y,
+            walkIn: archive.extent > 20
+        )
+    }
+
+    /// Small assets are shown as objects 2 m ahead. Large captures are scaled
+    /// to ~30 m and anchored with the floor at y = 0 so the wearer stands
+    /// inside the scene instead of looking at a tiny exterior blob.
+    static func placementModel(
+        head: simd_float4x4,
+        center: SIMD3<Float>,
+        extent: Float,
+        floorY: Float,
+        walkIn: Bool
+    ) -> simd_float4x4 {
+        if walkIn {
+            let scale = 30.0 / max(extent, 0.001)
+            // Start outside the capture looking at its centre. Mapping the
+            // centre onto the head puts the densest part of the scene at the
+            // wearer's face, where a few leaf splats fill the whole view.
+            let rawForward = SIMD3<Float>(-head.columns.2.x, 0, -head.columns.2.z)
+            let forward = simd_length(rawForward) > 1e-4
+                ? simd_normalize(rawForward)
+                : SIMD3<Float>(0, 0, -1)
+            let distance: Float = 40 // base units: 16 m at the default 0.4 size
+            let anchor = forward * distance
+            return simd_float4x4(translation: anchor)
+                * simd_float4x4(scale: scale)
+                * simd_float4x4(translation: SIMD3(-center.x, -floorY, -center.z))
+        }
+        let scale = 2.0 / max(extent, 0.001)
+        return head
+            * simd_float4x4(translation: SIMD3(0, 0, -2))
+            * simd_float4x4(scale: scale)
+            * simd_float4x4(translation: -center)
+    }
+}
+
+private extension SIMD4 where Scalar == Float {
+    nonisolated var xyz: SIMD3<Float> { SIMD3(x, y, z) }
+}
+
+private extension simd_float4x4 {
+    nonisolated init(translation: SIMD3<Float>) {
+        self.init(
+            SIMD4(1, 0, 0, 0),
+            SIMD4(0, 1, 0, 0),
+            SIMD4(0, 0, 1, 0),
+            SIMD4(translation.x, translation.y, translation.z, 1)
+        )
+    }
+
+    nonisolated init(scale: Float) {
+        self.init(
+            SIMD4(scale, 0, 0, 0),
+            SIMD4(0, scale, 0, 0),
+            SIMD4(0, 0, scale, 0),
+            SIMD4(0, 0, 0, 1)
+        )
+    }
+}
+
+// MARK: - Frame source
+
+extension SplatStreamer: SplatFrameSource {
+    var isReady: Bool { true }
+    var placementCenter: SIMD3<Float> { archive.center }
+    var placementExtent: Float { archive.extent }
+    var placementFloorY: Float { archive.placementMin.y }
+    var chunkCount: Int { archive.chunks.count }
+    var statusDetail: String {
+        "\(residentChunkCount())/\(archive.chunks.count) chunks"
+    }
+}

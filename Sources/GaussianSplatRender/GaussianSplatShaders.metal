@@ -1,0 +1,441 @@
+#include <metal_stdlib>
+using namespace metal;
+
+// MARK: - GPU data layout
+// Keep in sync with SplatGPU in SplatGPUData.swift.
+struct SplatGPU {
+    packed_float3 position;
+    packed_half4 colorOpacity;  // base sRGB rgb, linear opacity
+    packed_half3 covA;          // c00, c01, c02 (scene-local)
+    packed_half4 covBShape;     // c11, c12, c22, merged-LOD shape
+};
+
+// Keep in sync with GPUChunkInfo in SplatGPUData.swift.
+struct ChunkInfo {
+    device const SplatGPU *splats;
+    device const half *sh;
+    uint splatCount;
+    uint shTriplets;            // coefficient triplets per splat: 0, 3, 8, 15
+    uint shDegree;              // cumulative SH degree 0...3
+    uint padding;
+};
+
+// Keep in sync with ChunkedSplatIndex in SplatGPUData.swift.
+struct ChunkedSplatIndex {
+    ushort chunkIndex;
+    ushort padding;
+    uint splatIndex;
+};
+
+// Keep in sync with GaussianSplatUniforms in GaussianSplatRenderer.swift.
+struct Uniforms {
+    float4x4 viewProjection;
+    float4x4 viewMatrix;
+    float4x4 model;
+    float4 cameraWorld;
+    float4 renderSizeFocal;     // width, height, focalX, focalY
+    float4 params0;             // focalAdjustment, maxStdDev, minAlpha, minPixelRadius
+    float4 params1;             // preBlur, 0, 0, 0
+    uint splatCount;
+    uint indexedSplatCount;
+    uint chunkCount;
+    uint padding;
+};
+
+struct UniformsArray {
+    Uniforms values[2];
+};
+
+// MARK: - Constants
+
+constant const float kSHC1 = 0.4886025119029199;
+constant const float kSHC2_0 = 1.0925484305920792;
+constant const float kSHC2_1 = -1.0925484305920792;
+constant const float kSHC2_2 = 0.31539156525252005;
+constant const float kSHC2_3 = -1.0925484305920792;
+constant const float kSHC2_4 = 0.5462742152960396;
+constant const float kSHC3_0 = -0.5900435899266435;
+constant const float kSHC3_1 = 2.890611442640554;
+constant const float kSHC3_2 = -0.4570457994644658;
+constant const float kSHC3_3 = 0.3731763325901154;
+constant const float kSHC3_4 = -0.4570457994644658;
+constant const float kSHC3_5 = 1.445305721320277;
+constant const float kSHC3_6 = -0.5900435899266435;
+
+// MARK: - Helpers
+
+static float3 srgbToLinear(float3 rgb) {
+    float3 high = pow(rgb * 0.9478672986 + 0.055, float3(2.4));
+    float3 low = rgb * 0.0773993808;
+    return select(high, low, rgb <= float3(0.04045));
+}
+
+static float3 evalSH(
+    device const half *sh,
+    uint base,
+    uint degree,
+    float3 dir
+) {
+    float3 result = float3(0.0);
+    if (degree == 0u) { return result; }
+    device const packed_half3 *coeffs = (device const packed_half3 *)(sh + base);
+
+    // Degree 1: 3 coefficients.
+    result -= kSHC1 * dir.y * float3(coeffs[0]);
+    result += kSHC1 * dir.z * float3(coeffs[1]);
+    result -= kSHC1 * dir.x * float3(coeffs[2]);
+
+    if (degree >= 2u) {
+        float xx = dir.x * dir.x;
+        float yy = dir.y * dir.y;
+        float zz = dir.z * dir.z;
+        float xy = dir.x * dir.y;
+        float yz = dir.y * dir.z;
+        float xz = dir.x * dir.z;
+        float xxMinusYy = xx - yy;
+        float xxPlusYy = xx + yy;
+
+        result += kSHC2_0 * xy * float3(coeffs[3]);
+        result += kSHC2_1 * yz * float3(coeffs[4]);
+        result += kSHC2_2 * (2.0 * zz - xxPlusYy) * float3(coeffs[5]);
+        result += kSHC2_3 * xz * float3(coeffs[6]);
+        result += kSHC2_4 * xxMinusYy * float3(coeffs[7]);
+
+        if (degree >= 3u) {
+            float zz4MinusXxYy = 4.0 * zz - xxPlusYy;
+            result += kSHC3_0 * dir.y * (3.0 * xx - yy) * float3(coeffs[8]);
+            result += kSHC3_1 * xy * dir.z * float3(coeffs[9]);
+            result += kSHC3_2 * dir.y * zz4MinusXxYy * float3(coeffs[10]);
+            result += kSHC3_3 * dir.z * (2.0 * zz - 3.0 * xxPlusYy) * float3(coeffs[11]);
+            result += kSHC3_4 * dir.x * zz4MinusXxYy * float3(coeffs[12]);
+            result += kSHC3_5 * dir.z * xxMinusYy * float3(coeffs[13]);
+            result += kSHC3_6 * dir.x * (xx - 3.0 * yy) * float3(coeffs[14]);
+        }
+    }
+    return result;
+}
+
+struct Varyings {
+    float4 position [[position]];
+    // Layer/viewport routing is explicit: the amplification view mapping
+    // offsets are added to these base indices by the rasterizer.
+    ushort renderTargetIndex [[render_target_array_index]];
+    ushort viewportIndex [[viewport_array_index]];
+    half2 uv;
+    half4 color;            // linear rgb, alpha
+    half supportSquared;
+    half kernelPower;
+    half edgeFade;
+};
+
+static Varyings culledSplat() {
+    Varyings out;
+    out.position = float4(0.0, 0.0, 2.0, 1.0);
+    out.renderTargetIndex = 0;
+    out.viewportIndex = 0;
+    out.uv = half2(0.0);
+    out.color = half4(0.0);
+    out.supportSquared = 0.0;
+    out.kernelPower = 0.0;
+    out.edgeFade = 0.0;
+    return out;
+}
+
+// MARK: - Splat vertex
+
+vertex Varyings splatVertex(
+    uint vertexID [[vertex_id]],
+    uint instanceID [[instance_id]],
+    ushort amplificationID [[amplification_id]],
+    device const ChunkInfo *chunkTable [[buffer(0)]],
+    constant UniformsArray &uniformsArray [[buffer(1)]],
+    constant ChunkedSplatIndex *indices [[buffer(2)]]
+) {
+    Uniforms u = uniformsArray.values[min(int(amplificationID), 1)];
+
+    // The shared index pattern draws 1024 quads per instance.
+    uint splatID = instanceID * u.indexedSplatCount + (vertexID >> 2);
+    if (splatID >= u.splatCount) { return culledSplat(); }
+
+    ChunkedSplatIndex index = indices[splatID];
+    if (index.chunkIndex >= u.chunkCount) { return culledSplat(); }
+    ChunkInfo chunk = chunkTable[index.chunkIndex];
+    if (index.splatIndex >= chunk.splatCount) { return culledSplat(); }
+
+    SplatGPU splat = chunk.splats[index.splatIndex];
+    half alpha = splat.colorOpacity.w;
+    float minAlpha = u.params0.z;
+    if (!(alpha > 0.0h) || float(alpha) < minAlpha) { return culledSplat(); }
+
+    float4 world = u.model * float4(float3(splat.position), 1.0);
+    float4 view4 = u.viewMatrix * world;
+    float3 viewCenter = view4.xyz;
+    if (viewCenter.z >= -0.0001) { return culledSplat(); }
+
+    float4 clip = u.viewProjection * world;
+    if (clip.w <= 0.0 || abs(clip.z) >= clip.w) { return culledSplat(); }
+    // Early reject for splat centres well outside the view. The margin leaves
+    // room for the Gaussian's projected extent; this removes a large share of
+    // the radial LOD cut from quad expansion and fragment work.
+    float clipMargin = 1.3 * clip.w;
+    if (abs(clip.x) > clipMargin || abs(clip.y) > clipMargin) {
+        return culledSplat();
+    }
+
+    float2 renderSize = u.renderSizeFocal.xy;
+    float2 focal = u.renderSizeFocal.zw;
+    float focalAdjustment = u.params0.x;
+    float maxStdDev = u.params0.y;
+    float minPixelRadius = u.params0.w;
+
+    // Clamp the projected centre to keep the Jacobian bounded for splats near
+    // the screen plane (matches the reference rasterizer's 1.3 * tan(fov/2)).
+    float invZ = 1.0 / viewCenter.z;
+    float2 tanHalfFov = renderSize / max(focal, float2(1e-6));
+    float2 limit = 1.3 * tanHalfFov;
+    float2 clampedXY = clamp(viewCenter.xy * invZ, -limit, limit) * viewCenter.z;
+
+    // Jacobian rows of the perspective projection.
+    float invZ2 = invZ * invZ;
+    float3 j0 = float3(focal.x * invZ, 0.0, -focal.x * clampedXY.x * invZ2);
+    float3 j1 = float3(0.0, focal.y * invZ, -focal.y * clampedXY.y * invZ2);
+
+    // Scene-local covariance, then view-space transform: A = view * model.
+    float3x3 covariance = float3x3(
+        float3(splat.covA.x, splat.covA.y, splat.covA.z),
+        float3(splat.covA.y, splat.covBShape.x, splat.covBShape.y),
+        float3(splat.covA.z, splat.covBShape.y, splat.covBShape.z)
+    );
+    float3x3 modelLinear = float3x3(
+        u.model[0].xyz, u.model[1].xyz, u.model[2].xyz
+    );
+    float3x3 viewLinear = float3x3(
+        u.viewMatrix[0].xyz, u.viewMatrix[1].xyz, u.viewMatrix[2].xyz
+    );
+    float3x3 A = viewLinear * modelLinear;
+
+    // Project the covariance: cov2D = (J A) C (J A)^T.
+    float3 r0 = transpose(A) * j0;
+    float3 r1 = transpose(A) * j1;
+    float3 cr0 = covariance * r0;
+    float3 cr1 = covariance * r1;
+    float a = dot(r0, cr0);
+    float b = dot(r0, cr1);
+    float d = dot(r1, cr1);
+
+    // Pre-blur to match the anti-aliasing of the reference renderer.
+    float preBlur = u.params1.x;
+    a += preBlur;
+    d += preBlur;
+
+    float det = a * d - b * b;
+    if (det <= 0.0) { return culledSplat(); }
+
+    // Merged-LOD wide coverage kernel.
+    float shape = clamp(float(splat.covBShape.w), 0.0, 1.0);
+    float kernelShape = 1.0 + 4.0 * shape;
+    float kernelPower = shape > 0.0
+        ? exp((kernelShape * kernelShape - 1.0) / 2.718281828459045)
+        : 0.0;
+    float maximumSupportRadius = maxStdDev + 0.7 * max(kernelShape - 1.0, 0.0);
+
+    float supportRadius = maximumSupportRadius;
+    if (minAlpha > 0.0) {
+        if (kernelPower > 0.0) {
+            supportRadius = min(
+                maximumSupportRadius,
+                sqrt(max(0.0, 2.0 * log(float(alpha) * kernelPower / minAlpha)))
+            );
+        } else {
+            supportRadius = min(
+                maximumSupportRadius,
+                sqrt(max(0.0, 2.0 * log(float(alpha) / minAlpha)))
+            );
+        }
+    }
+
+    // Eigenvalues of the 2D covariance.
+    float eigenAvg = 0.5 * (a + d);
+    float halfDiff = 0.5 * (a - d);
+    float eigenDelta = length(float2(halfDiff, b));
+    float eigen1 = eigenAvg + eigenDelta;
+    float eigen2 = det / max(eigen1, 1e-12);
+
+    float maxProjectedRadius = min(renderSize.x, renderSize.y) * focalAdjustment;
+    float scale1 = min(maxProjectedRadius, maximumSupportRadius * sqrt(max(eigen1, 0.0)));
+    float scale2 = min(maxProjectedRadius, maximumSupportRadius * sqrt(max(eigen2, 0.0)));
+    float supportScale = maximumSupportRadius > 0.0
+        ? supportRadius / maximumSupportRadius
+        : 0.0;
+    float minProjectedRadius = minPixelRadius * focalAdjustment;
+    if (scale1 * supportScale < minProjectedRadius &&
+        scale2 * supportScale < minProjectedRadius) {
+        return culledSplat();
+    }
+
+    // Eigenvector basis, avoiding cancellation near either axis.
+    float2 v1 = (halfDiff >= 0.0)
+        ? float2(eigenDelta + halfDiff, b)
+        : float2(b, eigenDelta - halfDiff);
+    float v1Length = length(v1);
+    v1 = v1Length > 0.0 ? v1 / v1Length : float2(1.0, 0.0);
+    float2 v2 = float2(v1.y, -v1.x);
+    scale1 *= supportScale;
+    scale2 *= supportScale;
+
+    // Corner order matches the shared index pattern:
+    // 0=(-1,-1), 1=(-1,+1), 2=(+1,-1), 3=(+1,+1).
+    const float2 corners[4] = {
+        float2(-1.0, -1.0),
+        float2(-1.0,  1.0),
+        float2( 1.0, -1.0),
+        float2( 1.0,  1.0)
+    };
+    float2 corner = corners[vertexID & 3u];
+    float supportSquared = supportRadius * supportRadius;
+    // Edge fade for a wide kernel is constant across the quad, so evaluate it
+    // here instead of in the fragment shader (two pow() calls per pixel).
+    float edgeFade = 0.0;
+    if (kernelPower > 0.0) {
+        float edgeKernel = 1.0 - pow(1.0 - exp(-0.5 * supportSquared), kernelPower);
+        edgeFade = max(0.0, float(alpha) * edgeKernel - minAlpha)
+            / max(1.0 - edgeKernel, 0.001);
+    }
+
+    Varyings out;
+    out.renderTargetIndex = amplificationID;
+    out.viewportIndex = amplificationID;
+    out.uv = half2(corner * supportRadius);
+    out.supportSquared = half(supportSquared);
+    out.kernelPower = half(kernelPower);
+    out.edgeFade = half(edgeFade);
+    out.color.a = alpha;
+
+    float3 rgb = float3(splat.colorOpacity.rgb);
+    if (chunk.shTriplets > 0u && chunk.sh != nullptr) {
+        float3 dir = normalize(world.xyz - u.cameraWorld.xyz);
+        rgb += evalSH(
+            chunk.sh,
+            index.splatIndex * chunk.shTriplets * 3u,
+            chunk.shDegree,
+            dir
+        );
+    }
+    rgb = max(rgb, float3(0.0));
+    out.color.rgb = half3(srgbToLinear(rgb));
+
+    float2 pixelOffset = corner.x * v1 * scale1 + corner.y * v2 * scale2;
+    float2 ndcOffset = (2.0 / (renderSize * focalAdjustment)) * pixelOffset;
+    float3 ndcCenter = clip.xyz / clip.w;
+    float3 ndc = float3(ndcCenter.xy + ndcOffset, ndcCenter.z);
+    out.position = float4(ndc.xy * clip.w, clip.z, clip.w);
+    return out;
+}
+
+// MARK: - Splat fragment
+
+fragment float4 splatFragment(
+    Varyings in [[stage_in]],
+    constant float &minAlpha [[buffer(0)]]
+) {
+    half z2 = dot(in.uv, in.uv);
+    if (z2 > in.supportSquared) { discard_fragment(); }
+
+    half kernelAlpha = exp(-0.5h * z2);
+    half alpha = in.color.a;
+    if (in.kernelPower > 0.0h) {
+        // Wider merged coverage: 1 - (1 - G)^power, with the vertex-side
+        // edge fade applied about the peak.
+        kernelAlpha = 1.0h - pow(1.0h - kernelAlpha, in.kernelPower);
+        alpha = (in.color.a + in.edgeFade) * kernelAlpha - in.edgeFade;
+    } else {
+        alpha = in.color.a * kernelAlpha;
+    }
+    if (float(alpha) < minAlpha) { discard_fragment(); }
+
+    return float4(float3(in.color.rgb) * float(alpha), float(alpha));
+}
+
+// MARK: - Constant depth proxy
+
+struct ConstantDepthVaryings {
+    float4 position [[position]];
+    ushort renderTargetIndex [[render_target_array_index]];
+    ushort viewportIndex [[viewport_array_index]];
+};
+
+vertex ConstantDepthVaryings constantDepthVertex(
+    uint vertexID [[vertex_id]],
+    constant float2 &depths [[buffer(0)]],
+    ushort amplificationID [[amplification_id]]
+) {
+    const float2 positions[3] = {
+        float2(-1.0, -1.0),
+        float2( 3.0, -1.0),
+        float2(-1.0,  3.0)
+    };
+    ConstantDepthVaryings out;
+    out.position = float4(
+        positions[vertexID],
+        depths[min(int(amplificationID), 1)],
+        1.0
+    );
+    out.renderTargetIndex = amplificationID;
+    out.viewportIndex = amplificationID;
+    return out;
+}
+
+fragment float4 constantDepthFragment() {
+    return float4(0.0);
+}
+
+// MARK: - Head-following HUD
+
+struct GaussianSplatHUDVertexOut {
+    float4 position [[position]];
+    ushort renderTargetIndex [[render_target_array_index]];
+    ushort viewportIndex [[viewport_array_index]];
+    float2 uv;
+};
+
+vertex GaussianSplatHUDVertexOut gaussianSplatHUDVertex(
+    uint vertexID [[vertex_id]],
+    constant float4 &rect [[buffer(0)]],
+    constant float &depth [[buffer(1)]],
+    ushort amplificationID [[amplification_id]]
+) {
+    const float2 corners[4] = {
+        float2(-1.0, -1.0),
+        float2( 1.0, -1.0),
+        float2(-1.0,  1.0),
+        float2( 1.0,  1.0)
+    };
+    float2 corner = corners[vertexID];
+    GaussianSplatHUDVertexOut out;
+    // Reverse-Z: values close to 1 are near. The compositor reprojects the
+    // HUD using this depth, so a near-plane HUD stays locked to the head.
+    out.position = float4(
+        rect.x + corner.x * rect.z,
+        rect.y + corner.y * rect.w,
+        depth,
+        1.0
+    );
+    out.renderTargetIndex = amplificationID;
+    out.viewportIndex = amplificationID;
+    out.uv = float2(corner.x * 0.5 + 0.5, 0.5 - corner.y * 0.5);
+    return out;
+}
+
+fragment float4 gaussianSplatHUDFragment(
+    GaussianSplatHUDVertexOut in [[stage_in]],
+    texture2d<float> hudTexture [[texture(0)]]
+) {
+    constexpr sampler hudSampler(
+        coord::normalized,
+        filter::linear,
+        address::clamp_to_edge
+    );
+    float4 color = hudTexture.sample(hudSampler, in.uv);
+    if (color.a < 0.01) { discard_fragment(); }
+    return color;
+}
