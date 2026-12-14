@@ -1,0 +1,200 @@
+/*
+ Public effect injection interface for GaussianSplatRender.
+
+ An effect is an app-owned object that receives a narrow hook into the
+ Compositor/Metal render loop. The renderer keeps ownership of drawables,
+ command buffers, render passes, depth and color formats, and presentation;
+ effects only create their own Metal resources and encode draws into the
+ encoder they are given.
+
+ Effects run on the renderer's background thread. `makeResources`, its
+ matching `teardown`, and every `encodeUpdate` / `encodeDraw` call are
+ serialized on that thread; effects must not touch SwiftUI or main-actor
+ state without their own synchronization.
+*/
+
+import Foundation
+import Metal
+import simd
+
+/// Viewport in the layer's logical screen coordinates.
+public struct GaussianSplatEffectViewport: Sendable, Equatable {
+    public let originX: Float
+    public let originY: Float
+    public let width: Float
+    public let height: Float
+
+    public init(originX: Float, originY: Float, width: Float, height: Float) {
+        self.originX = originX
+        self.originY = originY
+        self.width = width
+        self.height = height
+    }
+}
+
+/// Frame-wide, view-independent context. Built once per rendered frame.
+public struct GaussianSplatFrameContext: Sendable {
+    /// Seconds since the first rendered frame of this renderer session.
+    public let time: Float
+    /// Clamped delta since the previous rendered frame; zero on the first frame.
+    public let dt: Float
+    /// Scene-local to world transform, including navigation and placement.
+    public let model: simd_float4x4
+    /// Centre-eye camera position in world space (w = 1).
+    public let cameraWorld: SIMD4<Float>
+    /// Current render quality setting in 0.5...1.0. Effects may use it to
+    /// reduce particle counts or visual complexity under load.
+    public let qualityScale: Float
+    /// Process thermal state at the time the frame context was built.
+    public let thermalState: ProcessInfo.ThermalState
+    /// True when the constant depth proxy plane was written this frame.
+    public let constantDepthProxyEnabled: Bool
+    /// Placement center of the scene in scene-local coordinates.
+    public let sceneCenter: SIMD3<Float>
+    /// Placement extent of the scene (largest placement-bounds axis).
+    public let sceneExtent: Float
+    /// Placement floor height in scene-local coordinates.
+    public let sceneFloorY: Float
+
+    public init(
+        time: Float,
+        dt: Float,
+        model: simd_float4x4,
+        cameraWorld: SIMD4<Float>,
+        qualityScale: Float,
+        thermalState: ProcessInfo.ThermalState,
+        constantDepthProxyEnabled: Bool,
+        sceneCenter: SIMD3<Float>,
+        sceneExtent: Float,
+        sceneFloorY: Float
+    ) {
+        self.time = time
+        self.dt = dt
+        self.model = model
+        self.cameraWorld = cameraWorld
+        self.qualityScale = qualityScale
+        self.thermalState = thermalState
+        self.constantDepthProxyEnabled = constantDepthProxyEnabled
+        self.sceneCenter = sceneCenter
+        self.sceneExtent = sceneExtent
+        self.sceneFloorY = sceneFloorY
+    }
+}
+
+/// Per-eye context for drawing into a dedicated per-eye render pass.
+public struct GaussianSplatEyeContext: Sendable {
+    /// Projection * view for this eye.
+    public let viewProjection: simd_float4x4
+    /// World-to-view transform for this eye.
+    public let viewMatrix: simd_float4x4
+    /// Eye camera position in world space (w = 1).
+    public let cameraWorld: SIMD4<Float>
+    /// Logical viewport for this eye. Foveation is handled by the render
+    /// pass's rasterization rate map; use NDC or this logical size rather
+    /// than the physical texture size for projection math.
+    public let viewport: GaussianSplatEffectViewport
+    /// Logical screen size (viewport width and height) for this eye.
+    public let logicalScreenSize: SIMD2<Float>
+    /// Zero-based eye index.
+    public let eyeIndex: Int
+    /// Number of eyes in the frame (normally 2).
+    public let eyeCount: Int
+
+    public init(
+        viewProjection: simd_float4x4,
+        viewMatrix: simd_float4x4,
+        cameraWorld: SIMD4<Float>,
+        viewport: GaussianSplatEffectViewport,
+        logicalScreenSize: SIMD2<Float>,
+        eyeIndex: Int,
+        eyeCount: Int
+    ) {
+        self.viewProjection = viewProjection
+        self.viewMatrix = viewMatrix
+        self.cameraWorld = cameraWorld
+        self.viewport = viewport
+        self.logicalScreenSize = logicalScreenSize
+        self.eyeIndex = eyeIndex
+        self.eyeCount = eyeCount
+    }
+}
+
+/// Where an effect is inserted relative to the splat pass.
+///
+/// - `.background`: drawn after the depth plane and before all splats; splats
+///   blend over the effect.
+/// - `.foreground`: drawn after all splats and before the HUD; the effect
+///   blends over the scene.
+/// - `.sceneDepth`: the renderer splits the sorted splat stream at the
+///   distance of `depthSplitLocalPoint` (transformed to world space). Splats
+///   farther than the split draw first, then the effect, then nearer splats.
+///   This places an effect inside the scene without a per-splat depth buffer.
+///   Multiple `.sceneDepth` effects each get their own split plane; the
+///   renderer interleaves them far to near (effects at the same distance draw
+///   in registration order).
+public enum GaussianSplatEffectPlacement: Sendable {
+    case background
+    case foreground
+    case sceneDepth
+}
+
+/// An app-owned effect injected into the renderer session.
+///
+/// The renderer is the only owner of drawables, command buffers, render
+/// passes and presentation. An effect must not create its own render pass,
+/// present a drawable, or change the viewport.
+public protocol GaussianSplatEffect: AnyObject {
+    /// Background, foreground or scene-depth insertion relative to the splat pass.
+    var placement: GaussianSplatEffectPlacement { get }
+
+    /// Scene-local point used to split the sorted splat stream when
+    /// `placement == .sceneDepth`. The renderer transforms it by the current
+    /// scene model and splits at its distance from the centre eye. Each
+    /// `.sceneDepth` effect with a non-nil point contributes one split plane.
+    var depthSplitLocalPoint: SIMD3<Float>? { get }
+
+    /// Called once when a render session starts and before the first frame.
+    /// Create pipelines, buffers and textures here. May be called again on a
+    /// later session after `teardown()`; implementations must be able to
+    /// rebuild their resources.
+    func makeResources(
+        device: MTLDevice,
+        colorFormat: MTLPixelFormat,
+        depthFormat: MTLPixelFormat,
+        sampleCount: Int
+    ) throws
+
+    /// Called once per rendered frame, before any render encoder is created.
+    /// Use it to encode compute updates into the shared command buffer.
+    func encodeUpdate(
+        commandBuffer: MTLCommandBuffer,
+        frame: GaussianSplatFrameContext
+    )
+
+    /// Called once per eye inside a dedicated render encoder, after the
+    /// renderer has set the pass and viewport. Set your own pipeline, depth
+    /// state, resources and buffers; do not call `endEncoding`.
+    ///
+    /// Effects are currently drawn only in the dedicated two-pass layout. In
+    /// the opt-in layered amplification layout they are skipped.
+    func encodeDraw(
+        encoder: MTLRenderCommandEncoder,
+        eye: GaussianSplatEyeContext
+    )
+
+    /// Called on the renderer thread after the render loop exits, or after a
+    /// failed `makeResources` call. Release heavy resources here.
+    func teardown()
+}
+
+public extension GaussianSplatEffect {
+    var placement: GaussianSplatEffectPlacement { .foreground }
+    var depthSplitLocalPoint: SIMD3<Float>? { nil }
+
+    func encodeUpdate(
+        commandBuffer: MTLCommandBuffer,
+        frame: GaussianSplatFrameContext
+    ) {}
+
+    func teardown() {}
+}

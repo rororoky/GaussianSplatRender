@@ -97,6 +97,9 @@ nonisolated final class SplatStreamer: @unchecked Sendable {
     private var lastRequestedCamera: SplatCamera?
     private var lastBuildPosition = SIMD3<Float>(repeating: .greatestFiniteMagnitude)
     private var lastBuildForward = SIMD3<Float>(0, 0, -1)
+    /// Distances from the camera (far to near) at which `.sceneDepth` effects
+    /// split the sorted splat list. Empty disables splitting.
+    private var depthSplitDistances: [Float] = []
     private var lastBuildTime: CFTimeInterval = 0
     private var forceRebuild = true
     private var deferredRebuild = false
@@ -296,6 +299,7 @@ nonisolated final class SplatStreamer: @unchecked Sendable {
         deferredRebuild = false
         let cache = chunks
         let budgetCap = Int(Float(budget) * 1.1)
+        let splitDistances = depthSplitDistances
         lock.unlock()
 
         let buildStart = CACurrentMediaTime()
@@ -332,7 +336,8 @@ nonisolated final class SplatStreamer: @unchecked Sendable {
                         camera: camera,
                         buildStart: buildStart,
                         cutMS: 0,
-                        buildTick: buildTick
+                        buildTick: buildTick,
+                        splitDistances: splitDistances
                     )
                 }
             }
@@ -419,7 +424,8 @@ nonisolated final class SplatStreamer: @unchecked Sendable {
                     camera: camera,
                     buildStart: buildStart,
                     cutMS: cutMS,
-                    buildTick: buildTick
+                    buildTick: buildTick,
+                    splitDistances: splitDistances
                 )
             }
         }
@@ -477,7 +483,8 @@ nonisolated final class SplatStreamer: @unchecked Sendable {
         camera: SplatCamera,
         buildStart: CFTimeInterval,
         cutMS: Double,
-        buildTick: Int
+        buildTick: Int,
+        splitDistances: [Float]
     ) {
         guard count > 0 else { return }
         guard let acquired = indexRing.acquire(minimumCount: count) else {
@@ -497,6 +504,18 @@ nonisolated final class SplatStreamer: @unchecked Sendable {
         let sortMS = (CACurrentMediaTime() - sortStart) * 1000
 
         let bufferStart = CACurrentMediaTime()
+        var splitCounts: [Int] = []
+        if !splitDistances.isEmpty, count > 0 {
+            splitCounts.reserveCapacity(splitDistances.count)
+            for distance in splitDistances {
+                let threshold = sortByViewDepth ? distance : distance * distance
+                var far = 0
+                for i in 0..<count where depths[i] > threshold {
+                    far += 1
+                }
+                splitCounts.append(far)
+            }
+        }
         let chunkInfos = buildChunkTable(cache: cache)
         guard let chunkTable = device.makeBuffer(
             bytes: chunkInfos,
@@ -513,6 +532,7 @@ nonisolated final class SplatStreamer: @unchecked Sendable {
             chunks: usedChunkObjects,
             count: count,
             indexedSplatCount: min(count, 1024),
+            splitCounts: splitCounts,
             coarseCount: coarseCount,
             leafCount: leafCount,
             shDegree: archive.maxSh,
@@ -824,6 +844,26 @@ nonisolated final class SplatStreamer: @unchecked Sendable {
     /// The renderer owns placement; the streamer mirrors it for cut/sort.
     private var fixedModel: simd_float4x4?
 
+    func setDepthSplits(distances: [Float]) {
+        let sorted = distances
+            .filter { $0.isFinite && $0 > 0 }
+            .sorted(by: >)
+        lock.lock()
+        var changed = depthSplitDistances.count != sorted.count
+        if !changed {
+            for index in sorted.indices
+            where abs(depthSplitDistances[index] - sorted[index]) > 0.05 {
+                changed = true
+                break
+            }
+        }
+        if changed {
+            depthSplitDistances = sorted
+            forceRebuild = true
+        }
+        lock.unlock()
+    }
+
     func setSceneModel(_ model: simd_float4x4) {
         lock.lock()
         let changed = fixedModel == nil || !Self.sameMatrix(fixedModel!, model)
@@ -878,7 +918,7 @@ nonisolated final class SplatStreamer: @unchecked Sendable {
             let forward = simd_length(rawForward) > 1e-4
                 ? simd_normalize(rawForward)
                 : SIMD3<Float>(0, 0, -1)
-            let distance: Float = 40 // base units: 16 m at the default 0.4 size
+            let distance: Float = 40 // base units: 20 m at the default 0.5 size
             let anchor = forward * distance
             return simd_float4x4(translation: anchor)
                 * simd_float4x4(scale: scale)

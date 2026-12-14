@@ -348,6 +348,7 @@ nonisolated final class SplatPLYSource: SplatFrameSource, @unchecked Sendable {
             chunks: chunkObject.map { [$0] } ?? [],
             count: count,
             indexedSplatCount: min(count, 1024),
+            splitCounts: [],
             coarseCount: 0,
             leafCount: count,
             shDegree: shDegree,

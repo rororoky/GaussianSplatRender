@@ -23,8 +23,17 @@ protocol SplatFrameSource: AnyObject {
     func update(camera: SplatCamera)
     func setSceneModel(_ model: simd_float4x4)
     func setBudget(_ value: Int)
+    /// Split distances (metres from the camera) for the active `.sceneDepth`
+    /// effects, ordered far to near. Sources that can split their sorted stream
+    /// report one cumulative far-entry count per distance in
+    /// `SplatFrame.splitCounts`; sources that cannot may ignore this call.
+    func setDepthSplits(distances: [Float])
     func currentFrame() -> SplatFrame?
     func residentChunkCount() -> Int
+}
+
+extension SplatFrameSource {
+    func setDepthSplits(distances: [Float]) {}
 }
 
 nonisolated struct SplatFrame: @unchecked Sendable {
@@ -41,6 +50,10 @@ nonisolated struct SplatFrame: @unchecked Sendable {
     let count: Int
     /// Number of quads covered by the shared index pattern (min(count, 1024)).
     let indexedSplatCount: Int
+    /// Cumulative far entry counts for each requested scene-depth split, in the
+    /// same far-to-near order as the distances passed to `setDepthSplits`.
+    /// Empty when no split is active.
+    let splitCounts: [Int]
     let coarseCount: Int
     let leafCount: Int
     let shDegree: Int
