@@ -81,6 +81,63 @@ public struct GaussianSplatFrameContext: Sendable {
     }
 }
 
+/// A world-space spherical glow shell applied to individual splats while they
+/// are rasterized.
+///
+/// For each splat the renderer evaluates
+/// `falloff = exp(-((distance - radius) / width)^2) * intensity`
+/// using the splat's world-space position, adds
+/// `color * falloff * bands` to its linear RGB, and adds
+/// `alphaBoost * falloff` to its alpha. `bands` is
+/// `1 - bandStrength + bandStrength * sin(distance * bandFrequency + bandPhase)`.
+///
+/// Highlights are evaluated per splat in the vertex stage, so they work in
+/// both dedicated and layered layouts, automatically include streamed chunks,
+/// and are shared by both eyes. Non-finite or degenerate fields are ignored by
+/// the renderer.
+public struct GaussianSplatHighlight: Sendable, Equatable {
+    /// Sphere centre in world space.
+    public var center: SIMD3<Float>
+    /// Shell radius in world units (metres); must be positive.
+    public var radius: Float
+    /// Gaussian shell thickness in world units; must be positive.
+    public var width: Float
+    /// Overall strength multiplying the shell falloff; must be positive.
+    public var intensity: Float
+    /// Linear RGB added at the shell peak, before premultiplied blending.
+    public var color: SIMD3<Float>
+    /// Extra splat opacity at the shell peak, clamped to 0...1.
+    public var alphaBoost: Float
+    /// Spatial stripe frequency in radians per world unit. Zero removes stripes.
+    public var bandFrequency: Float
+    /// Stripe phase offset in radians.
+    public var bandPhase: Float
+    /// Stripe modulation depth, clamped to 0...1. Zero gives a uniform shell.
+    public var bandStrength: Float
+
+    public init(
+        center: SIMD3<Float>,
+        radius: Float,
+        width: Float,
+        intensity: Float,
+        color: SIMD3<Float>,
+        alphaBoost: Float = 0,
+        bandFrequency: Float = 0,
+        bandPhase: Float = 0,
+        bandStrength: Float = 0
+    ) {
+        self.center = center
+        self.radius = radius
+        self.width = width
+        self.intensity = intensity
+        self.color = color
+        self.alphaBoost = alphaBoost
+        self.bandFrequency = bandFrequency
+        self.bandPhase = bandPhase
+        self.bandStrength = bandStrength
+    }
+}
+
 /// Per-eye context for drawing into a dedicated per-eye render pass.
 public struct GaussianSplatEyeContext: Sendable {
     /// Projection * view for this eye.
@@ -171,6 +228,15 @@ public protocol GaussianSplatEffect: AnyObject {
         frame: GaussianSplatFrameContext
     )
 
+    /// Called once per rendered frame on the renderer thread before splat
+    /// uniforms are built. Return world-space highlight shells to modulate
+    /// splat colour and alpha for this frame. The renderer applies at most two
+    /// highlights per frame, in effect registration order, and ignores
+    /// non-finite or degenerate entries. Highlights are applied in both
+    /// dedicated and layered layouts and do not require a render pass, so a
+    /// highlight-only effect can implement just this method.
+    func splatHighlights(frame: GaussianSplatFrameContext) -> [GaussianSplatHighlight]
+
     /// Called once per eye inside a dedicated render encoder, after the
     /// renderer has set the pass and viewport. Set your own pipeline, depth
     /// state, resources and buffers; do not call `endEncoding`.
@@ -191,10 +257,26 @@ public extension GaussianSplatEffect {
     var placement: GaussianSplatEffectPlacement { .foreground }
     var depthSplitLocalPoint: SIMD3<Float>? { nil }
 
+    func makeResources(
+        device: MTLDevice,
+        colorFormat: MTLPixelFormat,
+        depthFormat: MTLPixelFormat,
+        sampleCount: Int
+    ) throws {}
+
+    func encodeDraw(
+        encoder: MTLRenderCommandEncoder,
+        eye: GaussianSplatEyeContext
+    ) {}
+
     func encodeUpdate(
         commandBuffer: MTLCommandBuffer,
         frame: GaussianSplatFrameContext
     ) {}
+
+    func splatHighlights(frame: GaussianSplatFrameContext) -> [GaussianSplatHighlight] {
+        []
+    }
 
     func teardown() {}
 }

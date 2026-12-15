@@ -93,6 +93,18 @@ struct GaussianSplatLayerConfiguration: CompositorLayerConfiguration {
 
 // MARK: - Uniforms
 
+/// Keep in sync with `SplatHighlightUniform` in GaussianSplatShaders.metal.
+struct GaussianSplatHighlightUniform {
+    /// xyz: world-space center, w: shell radius.
+    var centerRadius = SIMD4<Float>(repeating: 0)
+    /// x: width, y: intensity, z: band frequency, w: band phase.
+    var shape = SIMD4<Float>(repeating: 0)
+    /// xyz: linear additive color, w: alpha boost.
+    var colorAlpha = SIMD4<Float>(repeating: 0)
+    /// x: band strength.
+    var band = SIMD4<Float>(repeating: 0)
+}
+
 /// Keep in sync with `Uniforms` in GaussianSplatShaders.metal.
 struct GaussianSplatUniforms {
     var viewProjection: simd_float4x4
@@ -113,6 +125,16 @@ struct GaussianSplatUniforms {
     var indexedSplatCount: UInt32
     var chunkCount: UInt32
     var indexOffset: UInt32
+    /// x: active highlight count (0...2).
+    var highlightMeta: SIMD4<Float>
+    var highlight0: GaussianSplatHighlightUniform
+    var highlight1: GaussianSplatHighlightUniform
+}
+
+private struct ResolvedSplatHighlights {
+    var meta = SIMD4<Float>(repeating: 0)
+    var first = GaussianSplatHighlightUniform()
+    var second = GaussianSplatHighlightUniform()
 }
 
 // MARK: - Host
@@ -232,6 +254,83 @@ nonisolated final class GaussianSplatRenderer: @unchecked Sendable {
         self.effects = effects
         self.onStatus = onStatus
         self.onClosed = onClosed
+    }
+
+    private static let maxHighlights = 2
+
+    /// Converts app-supplied highlights into fixed uniform values. Values are
+    /// sanitized and capped so a misbehaving effect cannot feed NaNs or
+    /// unbounded loops into the splat shader.
+    private static func resolveHighlights(
+        effects: [any GaussianSplatEffect],
+        frame: GaussianSplatFrameContext
+    ) -> ResolvedSplatHighlights {
+        var resolved = ResolvedSplatHighlights()
+        guard !effects.isEmpty else { return resolved }
+        var count = 0
+        for effect in effects {
+            for highlight in effect.splatHighlights(frame: frame) {
+                guard let uniform = sanitizeHighlight(highlight) else { continue }
+                if count == 0 {
+                    resolved.first = uniform
+                } else if count == 1 {
+                    resolved.second = uniform
+                } else {
+                    resolved.meta.x = Float(count)
+                    return resolved
+                }
+                count += 1
+                if count >= maxHighlights { break }
+            }
+            if count >= maxHighlights { break }
+        }
+        resolved.meta.x = Float(count)
+        return resolved
+    }
+
+    private static func sanitizeHighlight(
+        _ highlight: GaussianSplatHighlight
+    ) -> GaussianSplatHighlightUniform? {
+        let center = highlight.center
+        guard center.x.isFinite, center.y.isFinite, center.z.isFinite,
+              highlight.radius.isFinite, highlight.radius > 0,
+              highlight.width.isFinite, highlight.width > 0,
+              highlight.intensity.isFinite, highlight.intensity > 0 else {
+            return nil
+        }
+        let color = highlight.color
+        guard color.x.isFinite, color.y.isFinite, color.z.isFinite,
+              highlight.alphaBoost.isFinite,
+              highlight.bandFrequency.isFinite,
+              highlight.bandPhase.isFinite,
+              highlight.bandStrength.isFinite else {
+            return nil
+        }
+        let red = min(max(color.x, 0), 16)
+        let green = min(max(color.y, 0), 16)
+        let blue = min(max(color.z, 0), 16)
+        let alphaBoost = min(max(highlight.alphaBoost, 0), 1)
+        if red <= 0 && green <= 0 && blue <= 0 && alphaBoost <= 0 {
+            return nil
+        }
+        var uniform = GaussianSplatHighlightUniform()
+        uniform.centerRadius = SIMD4<Float>(
+            center.x, center.y, center.z, highlight.radius
+        )
+        uniform.shape = SIMD4<Float>(
+            max(highlight.width, 1e-4),
+            min(highlight.intensity, 1024),
+            highlight.bandFrequency,
+            highlight.bandPhase
+        )
+        uniform.colorAlpha = SIMD4<Float>(red, green, blue, alphaBoost)
+        uniform.band = SIMD4<Float>(
+            min(max(highlight.bandStrength, 0), 1),
+            0,
+            0,
+            0
+        )
+        return uniform
     }
 
     private func report(_ text: String) {
@@ -755,6 +854,76 @@ nonisolated final class GaussianSplatRenderer: @unchecked Sendable {
                     }
                 }
 
+                let rateMap = drawable.rasterizationRateMaps.first
+                let firstTextureIndex = Int(firstView.textureMap.textureIndex)
+                guard firstTextureIndex >= 0,
+                      firstTextureIndex < drawable.colorTextures.count else {
+                    SplatLog.write("frame has no usable color texture")
+                    commandBuffer.commit()
+                    frame.endSubmission()
+                    return
+                }
+                let firstColor = drawable.colorTextures[firstTextureIndex]
+                let sharedTexture = views.allSatisfy {
+                    Int($0.textureMap.textureIndex) == firstTextureIndex
+                }
+                let depthTexture: MTLTexture? = firstTextureIndex < drawable.depthTextures.count
+                    ? drawable.depthTextures[firstTextureIndex]
+                    : nil
+                let depthCoversViews = depthTexture == nil
+                    || (depthTexture?.arrayLength ?? 1) >= views.count
+                let usesLayered = layerRenderer.configuration.layout == .layered
+                    && !disableAmplification
+                    && views.count == 2
+                    && sharedTexture
+                    && firstColor.arrayLength >= views.count
+                    && depthCoversViews
+                let drawDepthPlane = settings.constantDepthEnabled()
+                    && depthTexture != nil
+                    && constantDepthPipeline != nil
+                let splatDepthState = drawDepthPlane ? depthState : depthWriteState
+
+                let thermalState = ProcessInfo.processInfo.thermalState
+                effectiveQuality = governor.effective(
+                    userMaxStdDev: settings.currentMaxStdDev(),
+                    thermal: thermalState
+                )
+                let effectNow = CACurrentMediaTime()
+                if effectSessionStart == 0 {
+                    effectSessionStart = effectNow
+                }
+                let effectDt = lastEffectFrameTime == 0
+                    ? 0
+                    : Float(min(max(effectNow - lastEffectFrameTime, 0), 1.0 / 15.0))
+                lastEffectFrameTime = effectNow
+                let effectTime = Float(effectNow - effectSessionStart)
+                let frameContext = GaussianSplatFrameContext(
+                    time: effectTime,
+                    dt: effectDt,
+                    model: model,
+                    cameraWorld: SIMD4(cameraWorld.x, cameraWorld.y, cameraWorld.z, 1),
+                    qualityScale: effectiveQuality.scale,
+                    thermalState: thermalState,
+                    constantDepthProxyEnabled: drawDepthPlane,
+                    sceneCenter: source.placementCenter,
+                    sceneExtent: source.placementExtent,
+                    sceneFloorY: source.placementFloorY
+                )
+                if !activeEffects.isEmpty {
+                    for effect in activeEffects {
+                        effect.encodeUpdate(
+                            commandBuffer: commandBuffer,
+                            frame: frameContext
+                        )
+                    }
+                }
+                // App effects may provide generic per-splat highlight shells.
+                // Resolve once per frame so both eyes share the same values.
+                let splatHighlights = Self.resolveHighlights(
+                    effects: activeEffects,
+                    frame: frameContext
+                )
+
                 var uniforms: [GaussianSplatUniforms] = []
                 uniforms.reserveCapacity(views.count)
                 var eyeContexts: [GaussianSplatEyeContext] = []
@@ -766,11 +935,6 @@ nonisolated final class GaussianSplatRenderer: @unchecked Sendable {
                     source.placementCenter.y,
                     source.placementCenter.z,
                     1
-                )
-                let thermalState = ProcessInfo.processInfo.thermalState
-                effectiveQuality = governor.effective(
-                    userMaxStdDev: settings.currentMaxStdDev(),
-                    thermal: thermalState
                 )
                 let modelLinear = model.linear3x3
                 for (index, view) in views.enumerated() {
@@ -822,7 +986,10 @@ nonisolated final class GaussianSplatRenderer: @unchecked Sendable {
                         splatCount: UInt32(current?.count ?? 0),
                         indexedSplatCount: UInt32(current?.indexedSplatCount ?? 0),
                         chunkCount: UInt32(current?.chunkTableCount ?? 0),
-                        indexOffset: 0
+                        indexOffset: 0,
+                        highlightMeta: splatHighlights.meta,
+                        highlight0: splatHighlights.first,
+                        highlight1: splatHighlights.second
                     ))
                     eyeContexts.append(GaussianSplatEyeContext(
                         viewProjection: viewProjection,
@@ -840,69 +1007,10 @@ nonisolated final class GaussianSplatRenderer: @unchecked Sendable {
                     ))
                 }
 
-                let rateMap = drawable.rasterizationRateMaps.first
-                let firstTextureIndex = Int(firstView.textureMap.textureIndex)
-                guard firstTextureIndex >= 0,
-                      firstTextureIndex < drawable.colorTextures.count else {
-                    SplatLog.write("frame has no usable color texture")
-                    commandBuffer.commit()
-                    frame.endSubmission()
-                    return
-                }
-                let firstColor = drawable.colorTextures[firstTextureIndex]
-                let sharedTexture = views.allSatisfy {
-                    Int($0.textureMap.textureIndex) == firstTextureIndex
-                }
-                let depthTexture: MTLTexture? = firstTextureIndex < drawable.depthTextures.count
-                    ? drawable.depthTextures[firstTextureIndex]
-                    : nil
-                let depthCoversViews = depthTexture == nil
-                    || (depthTexture?.arrayLength ?? 1) >= views.count
-                let usesLayered = layerRenderer.configuration.layout == .layered
-                    && !disableAmplification
-                    && views.count == 2
-                    && sharedTexture
-                    && firstColor.arrayLength >= views.count
-                    && depthCoversViews
-                let drawDepthPlane = settings.constantDepthEnabled()
-                    && depthTexture != nil
-                    && constantDepthPipeline != nil
-                let splatDepthState = drawDepthPlane ? depthState : depthWriteState
-
-                let effectNow = CACurrentMediaTime()
-                if effectSessionStart == 0 {
-                    effectSessionStart = effectNow
-                }
-                let effectDt = lastEffectFrameTime == 0
-                    ? 0
-                    : Float(min(max(effectNow - lastEffectFrameTime, 0), 1.0 / 15.0))
-                lastEffectFrameTime = effectNow
-                let effectTime = Float(effectNow - effectSessionStart)
-                let frameContext = GaussianSplatFrameContext(
-                    time: effectTime,
-                    dt: effectDt,
-                    model: model,
-                    cameraWorld: SIMD4(cameraWorld.x, cameraWorld.y, cameraWorld.z, 1),
-                    qualityScale: effectiveQuality.scale,
-                    thermalState: thermalState,
-                    constantDepthProxyEnabled: drawDepthPlane,
-                    sceneCenter: source.placementCenter,
-                    sceneExtent: source.placementExtent,
-                    sceneFloorY: source.placementFloorY
-                )
-                if !activeEffects.isEmpty {
-                    for effect in activeEffects {
-                        effect.encodeUpdate(
-                            commandBuffer: commandBuffer,
-                            frame: frameContext
-                        )
-                    }
-                }
-
                 if usesLayered {
                     if !activeEffects.isEmpty, !loggedLayeredEffectSkip {
                         loggedLayeredEffectSkip = true
-                        SplatLog.write("effects skipped: layered layout is not supported")
+                        SplatLog.write("effect draw passes skipped: layered layout is not supported")
                     }
                     let pass = MTLRenderPassDescriptor()
                     pass.colorAttachments[0].texture = firstColor

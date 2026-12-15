@@ -15,7 +15,7 @@ import Foundation
 
 /// Semantic version of the renderer package, independent of the app version.
 public enum GaussianSplatRenderVersion {
-    public static let current = "0.2.0"
+    public static let current = "0.3.0"
 }
 
 /// A scene file accepted by the Metal renderer.

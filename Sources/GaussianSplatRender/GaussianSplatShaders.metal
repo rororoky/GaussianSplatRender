@@ -27,6 +27,14 @@ struct ChunkedSplatIndex {
     uint splatIndex;
 };
 
+// Keep in sync with GaussianSplatHighlightUniform in GaussianSplatRenderer.swift.
+struct SplatHighlightUniform {
+    float4 centerRadius;        // xyz world-space center, w radius
+    float4 shape;               // x width, y intensity, z bandFrequency, w bandPhase
+    float4 colorAlpha;          // rgb linear additive color, w alpha boost
+    float4 band;                // x band strength (0...1)
+};
+
 // Keep in sync with GaussianSplatUniforms in GaussianSplatRenderer.swift.
 struct Uniforms {
     float4x4 viewProjection;
@@ -43,6 +51,9 @@ struct Uniforms {
     uint indexedSplatCount;
     uint chunkCount;
     uint indexOffset;
+    float4 highlightMeta;       // x = active highlight count (0...2)
+    SplatHighlightUniform highlight0;
+    SplatHighlightUniform highlight1;
 };
 
 struct UniformsArray {
@@ -183,6 +194,34 @@ vertex Varyings splatVertex(
     float clipMargin = 1.3 * clip.w;
     if (abs(clip.x) > clipMargin || abs(clip.y) > clipMargin) {
         return culledSplat();
+    }
+
+    // Optional world-space spherical highlights supplied by app effects.
+    // Evaluate in world space once per splat vertex; zero-count path is free.
+    float highlightAlpha = 0.0;
+    float3 highlightColor = float3(0.0);
+    uint highlightCount = uint(u.highlightMeta.x);
+    if (highlightCount > 0u) {
+        float4 world = u.model * float4(localPosition, 1.0);
+        for (uint i = 0u; i < highlightCount && i < 2u; ++i) {
+            SplatHighlightUniform h = (i == 0u) ? u.highlight0 : u.highlight1;
+            float radius = h.centerRadius.w;
+            float width = max(h.shape.x, 1e-3);
+            float intensity = h.shape.y;
+            if (!(radius > 0.0) || !(intensity > 0.0)) { continue; }
+            float d = distance(world.xyz, h.centerRadius.xyz);
+            float rd = (d - radius) / width;
+            float shell = exp(-rd * rd) * intensity;
+            if (!(shell > 0.0)) { continue; }
+            float bandStrength = clamp(h.band.x, 0.0, 1.0);
+            float bands = 1.0 - bandStrength
+                + bandStrength * sin(d * h.shape.z + h.shape.w);
+            highlightColor += h.colorAlpha.rgb * (shell * bands);
+            highlightAlpha += h.colorAlpha.w * shell;
+        }
+        // Raise alpha before support/edge-fade math so merged-LOD wide
+        // kernels stay consistent with the brighter highlight.
+        alpha = half(min(float(alpha) + min(highlightAlpha, 1.0), 1.0));
     }
 
     float2 renderSize = u.renderSizeFocal.xy;
@@ -327,6 +366,9 @@ vertex Varyings splatVertex(
         rgb = max(rgb, float3(0.0));
         rgb = srgbToLinear(rgb);
     }
+    // Both paths are linear here: SH0 was converted at chunk decode time and
+    // SH captures just converted above, so add effect highlights in linear.
+    rgb += highlightColor;
     // SH0 base colours are converted to linear once at chunk decode time;
     // SH captures still convert after adding their view-dependent terms.
     out.color.rgb = half3(rgb);

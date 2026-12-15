@@ -6,7 +6,7 @@ streaming LOD cut, CPU sort, Metal buffers, compositor loop and shaders, so it
 can be upgraded without changing the app modules that consume it.
 
 - Location: `~/Development/GaussianSplatRender`
-- Version: `0.1.0`
+- Version: `0.3.0`
 - The app project references it as the local package `../GaussianSplatRender`.
 
 Supported scene formats today:
@@ -65,6 +65,33 @@ ImmersiveSpace(id: "GaussianSplatSpace") {
 The app-side window/controls/stats views are intentionally not part of this
 package. They depend on the public API above and can be replaced independently.
 
+## App-owned effects and per-splat highlights
+
+`GaussianSplatEffect` is the app-owned injection interface used by
+`GaussianSplatViewerModel.setEffects(_:)`. Besides drawing its own foreground,
+background or scene-depth passes, an effect can optionally modulate individual
+splats through a generic world-space highlight hook:
+
+```swift
+public extension GaussianSplatEffect {
+    func splatHighlights(
+        frame: GaussianSplatFrameContext
+    ) -> [GaussianSplatHighlight] { [] }
+}
+```
+
+`GaussianSplatHighlight` describes a spherical glow shell in world space:
+`center`, `radius`, `width`, `intensity`, linear RGB `color`, `alphaBoost`,
+and optional stripe parameters (`bandFrequency`, `bandPhase`, `bandStrength`).
+The renderer sanitizes the values, uploads at most two highlights per frame in
+effect registration order, and evaluates them per splat in the vertex shader.
+Because the hook is part of the splat pass, it works in both dedicated and
+layered amplification layouts, includes streamed chunks automatically, and is
+shared by both eyes. Effects only compute parameters (for example a pulse
+progress, radius and colour); they cannot inject shader code or touch renderer
+resources. `splatHighlights(frame:)` runs on the renderer thread once per frame,
+so app-side state must be synchronized.
+
 ## What lives here
 
 | Area | Files |
@@ -75,7 +102,7 @@ package. They depend on the public API above and can be replaced independently.
 | Metal loop/compositor | `GaussianSplatRenderer.swift`, `GaussianSplatShaders.metal` |
 | Session/config/navigation | `GaussianSplatViewerModel.swift`, `SplatViewSettings.swift`, `SplatNavigation.swift` |
 | Diagnostics | `SplatLog.swift`, `SplatStats.swift` |
-| Public facade | `GaussianSplatRenderAPI.swift`, `GaussianSplatCompositorContent.swift` |
+| Public facade | `GaussianSplatRenderAPI.swift`, `GaussianSplatEffects.swift`, `GaussianSplatCompositorContent.swift` |
 
 The RAD container helpers are duplicated inside this package on purpose: the
 renderer can then be upgraded and versioned without depending on the streaming
