@@ -88,6 +88,40 @@ the package resource bundle. The renderer loads it with
 `device.makeDefaultLibrary(bundle: Bundle.module)`. The app product embeds
 `GaussianSplatRender_GaussianSplatRender.bundle`; no manual shader copying is required.
 
+## Performance and adaptive quality
+
+Splat rendering in this package is fill-rate bound: the offscreen benchmark in
+`Experiments/GPUWorkloadBench` measured the vertex stage at ~7-15% of the frame
+at 700k-2M splats, while transparent fragment blending over quad coverage
+dominates. Device measurements on Vision Pro showed the same thing at much
+higher absolute cost: at the gallery's 2M preset the Release GPU frame time was
+64-102 ms (~15-24 fps), while the CPU cut/sort/build path was only 14-22 ms.
+
+`SplatQualityGovernor` is **opt-in** (`--adaptive`, or selectively
+`--adaptive-quality` / `--adaptive-budget`). By default it is disabled, so the
+renderer honours the requested detail budget and user Gaussian settings
+exactly. When enabled it has two stages driven by the frame overrun
+(`frameMS - compositorWaitMS`) and `ProcessInfo.thermalState`:
+
+1. Trim fragment coverage: lower effective `maxStdDev`, raise `minPixelRadius`,
+   lower `preBlur`. Floor: ~2.0 stdDev / 1.75 px / 0.15 preBlur.
+2. If quality is already at the floor and the frame still misses the
+   compositor slot, reduce the effective LOD splat budget proportionally,
+   with hysteresis, a 2.5 s settle cooldown, a 50k floor, and slow recovery
+   when there is headroom. A user budget change preserves the current
+   effective budget rather than spiking back to the requested maximum.
+
+On Vision Pro, enabling the governor converged the default 2M request to
+~104-140k effective splats at ~73-90 fps (11-13 ms frame) and thermal
+nominal/fair. Use `--detail-budget=<n>` to force a requested budget. Other
+device debug flags: `--fixed-camera` (ignores head tracking for repeatable A/B
+runs), `--no-timing-wait`, `--frustum-cull` (off by default; the shader
+early-out is cheaper), and `--render-quality=<0.3...1>` (lowers the layer
+rasterization quality). The once-per-second log reports frame, GPU, source
+update, compositor wait, build timings, requested/effective budget, budget
+scale and effective quality parameters. See
+`Experiments/GPUWorkloadBench/README.md` for measurements and ablation tools.
+
 ## Adding it to another target
 
 The project already links the product into the `VisionSplatAR` target. For a

@@ -745,7 +745,8 @@ private struct PLYLayout {
                             quaternion: SIMD4(0, 0, 0, 1),
                             opacity: 0,
                             color: .zero,
-                            shape: 0
+                            shape: 0,
+                            linearBaseColor: shTriplets == 0
                         )
                         if let shPointer {
                             for d in 0..<shStride {
@@ -760,7 +761,8 @@ private struct PLYLayout {
                         quaternion: quaternion,
                         opacity: alpha,
                         color: SIMD3(c0, c1, c2),
-                        shape: 0
+                        shape: 0,
+                        linearBaseColor: shTriplets == 0
                     )
                     if let shPointer, !shOffsets.isEmpty {
                         let destination = i * shStride

@@ -57,6 +57,10 @@ nonisolated struct SplatGPU: Sendable {
     }
 
     /// Builds a record from the canonical 3DGS parameters.
+    /// When `linearBaseColor` is true (SH degree 0), the sRGB base colour is
+    /// converted to linear once here instead of running a pow() per vertex in
+    /// the shader. SH captures keep storing sRGB because their SH terms are
+    /// added before the linear conversion.
     @inline(__always)
     static func make(
         center: SIMD3<Float>,
@@ -64,7 +68,8 @@ nonisolated struct SplatGPU: Sendable {
         quaternion: SIMD4<Float>,
         opacity: Float,
         color: SIMD3<Float>,
-        shape: Float
+        shape: Float,
+        linearBaseColor: Bool = false
     ) -> SplatGPU {
         var q = quaternion
         let qLength = simd_length(q)
@@ -106,12 +111,14 @@ nonisolated struct SplatGPU: Sendable {
             value.isFinite ? Float16(min(max(value, -60_000), 60_000)) : 0
         }
 
+        let storedColor = linearBaseColor ? linearColorForStorage(color) : color
+
         return SplatGPU(
             position: MTLPackedFloat3Make(center.x, center.y, center.z),
             colorOpacity: PackedHalf4(
-                x: Float16(color.x),
-                y: Float16(color.y),
-                z: Float16(color.z),
+                x: Float16(storedColor.x),
+                y: Float16(storedColor.y),
+                z: Float16(storedColor.z),
                 w: Float16(max(0, min(opacity, 1)))
             ),
             covA: PackedHalf3(
@@ -320,6 +327,24 @@ nonisolated final class SplatIndexBufferRing {
 }
 
 // MARK: - SIMD helpers
+
+/// Matches `srgbToLinear` in GaussianSplatShaders.metal.
+@inline(__always)
+nonisolated func srgbToLinear(_ rgb: SIMD3<Float>) -> SIMD3<Float> {
+    @inline(__always)
+    func channel(_ value: Float) -> Float {
+        if value <= 0.04045 {
+            return value * 0.0773993808
+        }
+        return powf(value * 0.9478672986 + 0.055, 2.4)
+    }
+    return SIMD3(channel(rgb.x), channel(rgb.y), channel(rgb.z))
+}
+
+@inline(__always)
+nonisolated func linearColorForStorage(_ color: SIMD3<Float>) -> SIMD3<Float> {
+    srgbToLinear(SIMD3(max(color.x, 0), max(color.y, 0), max(color.z, 0)))
+}
 
 @inline(__always)
 nonisolated func simd_distance_squared(_ a: SIMD3<Float>, _ b: SIMD3<Float>) -> Float {

@@ -98,6 +98,13 @@ struct GaussianSplatUniforms {
     var viewProjection: simd_float4x4
     var viewMatrix: simd_float4x4
     var model: simd_float4x4
+    /// viewMatrix * model, precomputed once per eye.
+    var viewModel: simd_float4x4
+    /// projection * viewMatrix * model, precomputed once per eye.
+    var viewProjectionModel: simd_float4x4
+    /// Upper-left 3x3 is viewLinear * modelLinear (scene-local -> view
+    /// linear transform), padded to float4x4 for stable alignment.
+    var linearA: simd_float4x4
     var cameraWorld: SIMD4<Float>
     var renderSizeFocal: SIMD4<Float>
     var params0: SIMD4<Float>
@@ -158,6 +165,22 @@ private struct DepthSplitEntry {
 }
 
 nonisolated final class GaussianSplatRenderer: @unchecked Sendable {
+    /// Device-debug override: `--detail-budget=700000` forces the streamer
+    /// budget regardless of the app's gallery preset / UI slider.
+    private static let launchBudgetOverride: Int? = {
+        let arguments = CommandLine.arguments
+        var raw: String?
+        if let index = arguments.firstIndex(of: "--detail-budget"),
+           index + 1 < arguments.count {
+            raw = arguments[index + 1]
+        }
+        if let value = arguments.first(where: { $0.hasPrefix("--detail-budget=") }) {
+            raw = String(value.dropFirst("--detail-budget=".count))
+        }
+        guard let raw, let value = Int(raw) else { return nil }
+        return min(2_000_000, max(1, value))
+    }()
+
     private let layerRenderer: LayerRenderer
     private let radURL: URL?
     private let rootURL: URL?
@@ -282,7 +305,7 @@ nonisolated final class GaussianSplatRenderer: @unchecked Sendable {
             source = SplatStreamer(
                 archive: archive,
                 device: device,
-                budget: settings.currentBudget()
+                budget: Self.launchBudgetOverride ?? settings.currentBudget()
             )
         } else {
             report("No scene selected.")
@@ -463,7 +486,8 @@ nonisolated final class GaussianSplatRenderer: @unchecked Sendable {
             || !amplificationAvailable
         SplatLog.write("stereo path layered-capable=\(amplificationAvailable) disabled=\(disableAmplification) foveation=\(layerRenderer.configuration.isFoveationEnabled) layout=\(layerRenderer.configuration.layout)")
         var lastStatusTime: CFTimeInterval = 0
-        var lastBudget = settings.currentBudget()
+        var lastUserBudget = Self.launchBudgetOverride ?? settings.currentBudget()
+        var lastBudget = lastUserBudget
         var appliedBudget = lastBudget
         var budgetChangedAt = CACurrentMediaTime()
         var fpsWindowStart = CACurrentMediaTime()
@@ -473,6 +497,23 @@ nonisolated final class GaussianSplatRenderer: @unchecked Sendable {
         var effectSessionStart: CFTimeInterval = 0
         var lastEffectFrameTime: CFTimeInterval = 0
         var loggedLayeredEffectSkip = false
+        // Adaptive quality/budget is opt-in: by default the renderer honours
+        // the requested budget and user Gaussian settings exactly.
+        let arguments = CommandLine.arguments
+        let adaptiveAll = arguments.contains("--adaptive")
+        var governor = SplatQualityGovernor(
+            qualityEnabled: (adaptiveAll || arguments.contains("--adaptive-quality"))
+                && !arguments.contains("--no-adaptive-quality"),
+            budgetEnabled: (adaptiveAll || arguments.contains("--adaptive-budget"))
+                && !arguments.contains("--no-adaptive-budget")
+        )
+        let useTimingWait = !CommandLine.arguments.contains("--no-timing-wait")
+        var updateAccumMS: Double = 0
+        var waitAccumMS: Double = 0
+        var effectiveQuality = governor.effective(
+            userMaxStdDev: settings.currentMaxStdDev(),
+            thermal: ProcessInfo.processInfo.thermalState
+        )
 
         while layerRenderer.state != .invalidated && !shouldStop {
             autoreleasepool {
@@ -480,8 +521,10 @@ nonisolated final class GaussianSplatRenderer: @unchecked Sendable {
                 frame.startUpdate()
                 frame.endUpdate()
 
-                if let timing = frame.predictTiming() {
+                if useTimingWait, let timing = frame.predictTiming() {
+                    let waitStart = CACurrentMediaTime()
                     LayerRenderer.Clock().wait(until: timing.optimalInputTime)
+                    waitAccumMS += (CACurrentMediaTime() - waitStart) * 1000
                 }
 
                 frame.startSubmission()
@@ -511,7 +554,9 @@ nonisolated final class GaussianSplatRenderer: @unchecked Sendable {
                     + Double(untilPresentation.components.seconds)
                     + Double(untilPresentation.components.attoseconds) * 1e-18
                 var head = matrix_identity_float4x4
-                if worldTracking.state == .running,
+                if CommandLine.arguments.contains("--fixed-camera") {
+                    drawable.deviceAnchor = nil
+                } else if worldTracking.state == .running,
                    let anchor = worldTracking.queryDeviceAnchor(atTimestamp: presentationTimestamp) {
                     head = anchor.originFromAnchorTransform
                     drawable.deviceAnchor = reprojectionEnabled ? anchor : nil
@@ -569,7 +614,19 @@ nonisolated final class GaussianSplatRenderer: @unchecked Sendable {
                     viewportSize: viewportSize
                 )
 
-                let requestedBudget = settings.currentBudget()
+                let userBudget = Self.launchBudgetOverride ?? settings.currentBudget()
+                if userBudget != lastUserBudget {
+                    // Preserve the currently effective detail budget across a
+                    // user slider change instead of spiking back to the new
+                    // requested maximum (which would overload the GPU again).
+                    governor.adjustBudgetScale(
+                        from: lastUserBudget,
+                        to: userBudget
+                    )
+                    lastUserBudget = userBudget
+                    budgetChangedAt = CACurrentMediaTime()
+                }
+                let requestedBudget = governor.effectiveBudget(userBudget: userBudget)
                 if requestedBudget != lastBudget {
                     lastBudget = requestedBudget
                     budgetChangedAt = CACurrentMediaTime()
@@ -581,7 +638,11 @@ nonisolated final class GaussianSplatRenderer: @unchecked Sendable {
                     appliedBudget = requestedBudget
                     source.setBudget(requestedBudget)
                     source.update(camera: camera)
-                    report("detail budget: \(requestedBudget)")
+                    if requestedBudget == userBudget {
+                        report("detail budget: \(requestedBudget)")
+                    } else {
+                        report("detail budget: \(requestedBudget) (requested \(userBudget))")
+                    }
                 }
 
                 // Virtual locomotion: integrate joystick velocity in the current
@@ -674,7 +735,9 @@ nonisolated final class GaussianSplatRenderer: @unchecked Sendable {
                 }
                 // The source coalesces and rate-limits rebuilds; calling it every
                 // frame is cheap and keeps the cut in sync with locomotion.
+                let updateStart = CACurrentMediaTime()
                 source.update(camera: camera)
+                updateAccumMS += (CACurrentMediaTime() - updateStart) * 1000
 
                 let current = source.currentFrame()
                 let model = modelNow
@@ -704,6 +767,12 @@ nonisolated final class GaussianSplatRenderer: @unchecked Sendable {
                     source.placementCenter.z,
                     1
                 )
+                let thermalState = ProcessInfo.processInfo.thermalState
+                effectiveQuality = governor.effective(
+                    userMaxStdDev: settings.currentMaxStdDev(),
+                    thermal: thermalState
+                )
+                let modelLinear = model.linear3x3
                 for (index, view) in views.enumerated() {
                     let projection = drawable.computeProjection(
                         convention: .rightUpBack,
@@ -711,6 +780,11 @@ nonisolated final class GaussianSplatRenderer: @unchecked Sendable {
                     )
                     let viewMatrix = simd_inverse(head * view.transform)
                     let viewProjection = projection * viewMatrix
+                    let viewModel = viewMatrix * model
+                    let viewProjectionModel = viewProjection * model
+                    let linearA = simd_float4x4.fromLinear3x3(
+                        viewMatrix.linear3x3 * modelLinear
+                    )
                     let viewport = view.textureMap.viewport
                     let size = SIMD2<Float>(
                         max(Float(viewport.width), 1),
@@ -728,6 +802,9 @@ nonisolated final class GaussianSplatRenderer: @unchecked Sendable {
                         viewProjection: viewProjection,
                         viewMatrix: viewMatrix,
                         model: model,
+                        viewModel: viewModel,
+                        viewProjectionModel: viewProjectionModel,
+                        linearA: linearA,
                         cameraWorld: eyeWorld4,
                         renderSizeFocal: SIMD4(
                             size.x,
@@ -737,11 +814,11 @@ nonisolated final class GaussianSplatRenderer: @unchecked Sendable {
                         ),
                         params0: SIMD4(
                             2.0,
-                            settings.currentMaxStdDev(),
+                            effectiveQuality.maxStdDev,
                             0.5 / 255.0,
-                            1.0
+                            effectiveQuality.minPixelRadius
                         ),
-                        params1: SIMD4(0.3, 0, 0, 0),
+                        params1: SIMD4(effectiveQuality.preBlur, 0, 0, 0),
                         splatCount: UInt32(current?.count ?? 0),
                         indexedSplatCount: UInt32(current?.indexedSplatCount ?? 0),
                         chunkCount: UInt32(current?.chunkTableCount ?? 0),
@@ -806,8 +883,8 @@ nonisolated final class GaussianSplatRenderer: @unchecked Sendable {
                     dt: effectDt,
                     model: model,
                     cameraWorld: SIMD4(cameraWorld.x, cameraWorld.y, cameraWorld.z, 1),
-                    qualityScale: settings.currentRenderQuality(),
-                    thermalState: ProcessInfo.processInfo.thermalState,
+                    qualityScale: effectiveQuality.scale,
+                    thermalState: thermalState,
                     constantDepthProxyEnabled: drawDepthPlane,
                     sceneCenter: source.placementCenter,
                     sceneExtent: source.placementExtent,
@@ -1068,20 +1145,57 @@ nonisolated final class GaussianSplatRenderer: @unchecked Sendable {
                     lastStatusTime = now
                     let statusNow = CACurrentMediaTime()
                     let elapsed = statusNow - fpsWindowStart
+                    let windowFrames = max(1, fpsFrames)
                     let fps = elapsed > 0 ? Double(fpsFrames) / elapsed : 0
-                    SplatStats.shared.recordFrame(fps: fps, renderMS: lastRenderMS)
+                    let frameMS = elapsed > 0 ? elapsed * 1000 / Double(windowFrames) : 0
+                    let avgUpdateMS = updateAccumMS / Double(windowFrames)
+                    let avgWaitMS = waitAccumMS / Double(windowFrames)
+                    updateAccumMS = 0
+                    waitAccumMS = 0
+                    SplatStats.shared.recordFrame(
+                        fps: fps,
+                        renderMS: lastRenderMS,
+                        frameMS: frameMS,
+                        updateMS: avgUpdateMS,
+                        waitMS: avgWaitMS
+                    )
                     SplatStats.shared.recordReprojection(reprojectionEnabled)
                     fpsFrames = 0
                     fpsWindowStart = statusNow
+                    let thermal = ProcessInfo.processInfo.thermalState
+                    governor.update(
+                        now: statusNow,
+                        frameMS: frameMS,
+                        waitMS: avgWaitMS,
+                        thermal: thermal
+                    )
+                    let quality = governor.effective(
+                        userMaxStdDev: settings.currentMaxStdDev(),
+                        thermal: thermal
+                    )
+                    let effectiveBudget = governor.effectiveBudget(userBudget: userBudget)
+                    SplatStats.shared.recordQuality(
+                        scale: quality.scale,
+                        effectiveMaxStdDev: quality.maxStdDev,
+                        minPixelRadius: quality.minPixelRadius,
+                        preBlur: quality.preBlur,
+                        budgetScale: governor.budgetScale,
+                        requestedBudget: userBudget,
+                        effectiveBudget: effectiveBudget
+                    )
                     let stats = SplatStats.shared.current()
                     SplatLog.write(String(
-                        format: "stats fps=%.1f gpu=%.1f render=%.1f build=%.0f cut=%.0f sort=%.0f buffer=%.0f splats=%d coarse=%d budget=%d chunks=%d/%d thermal=%d std=%.2f mem=%dMB",
-                        stats.fps, stats.gpuMS, stats.renderMS,
+                        format: "stats fps=%.1f frame=%.1f gpu=%.1f render=%.1f update=%.2f wait=%.2f build=%.0f cut=%.0f sort=%.0f buffer=%.0f splats=%d coarse=%d budget=%d req=%d bscale=%.2f chunks=%d/%d thermal=%d std=%.2f qual=%.2f effStd=%.2f minPx=%.2f preBlur=%.2f mem=%dMB",
+                        stats.fps, stats.frameMS, stats.gpuMS, stats.renderMS,
+                        stats.updateMS, stats.waitMS,
                         stats.buildTotalMS, stats.cutMS, stats.sortMS,
                         stats.bufferMS, stats.splats, stats.coarse,
-                        stats.budget, stats.residentChunks, stats.totalChunks,
-                        ProcessInfo.processInfo.thermalState.rawValue,
+                        stats.budget, stats.requestedBudget, stats.budgetScale,
+                        stats.residentChunks, stats.totalChunks,
+                        thermal.rawValue,
                         settings.currentMaxStdDev(),
+                        stats.qualityScale, stats.effectiveMaxStdDev,
+                        stats.minPixelRadius, stats.preBlur,
                         device.currentAllocatedSize / 1_048_576
                     ))
                     report("Metal viewer: \(current.count) splats (\(current.coarseCount) coarse / \(current.leafCount) leaves), SH\(current.shDegree), \(source.statusDetail)")
@@ -1255,6 +1369,23 @@ private extension SIMD4 where Scalar == Float {
 }
 
 private extension simd_float4x4 {
+    nonisolated var linear3x3: simd_float3x3 {
+        simd_float3x3(columns: (
+            SIMD3(columns.0.x, columns.0.y, columns.0.z),
+            SIMD3(columns.1.x, columns.1.y, columns.1.z),
+            SIMD3(columns.2.x, columns.2.y, columns.2.z)
+        ))
+    }
+
+    nonisolated static func fromLinear3x3(_ matrix: simd_float3x3) -> simd_float4x4 {
+        simd_float4x4(columns: (
+            SIMD4(matrix.columns.0.x, matrix.columns.0.y, matrix.columns.0.z, 0),
+            SIMD4(matrix.columns.1.x, matrix.columns.1.y, matrix.columns.1.z, 0),
+            SIMD4(matrix.columns.2.x, matrix.columns.2.y, matrix.columns.2.z, 0),
+            SIMD4(0, 0, 0, 1)
+        ))
+    }
+
     nonisolated init(scale: Float) {
         self.init(
             SIMD4(scale, 0, 0, 0),

@@ -32,6 +32,9 @@ struct Uniforms {
     float4x4 viewProjection;
     float4x4 viewMatrix;
     float4x4 model;
+    float4x4 viewModel;              // viewMatrix * model
+    float4x4 viewProjectionModel;    // projection * viewMatrix * model
+    float4x4 linearA;                // upper-left 3x3 = viewLinear * modelLinear
     float4 cameraWorld;
     float4 renderSizeFocal;     // width, height, focalX, focalY
     float4 params0;             // focalAdjustment, maxStdDev, minAlpha, minPixelRadius
@@ -167,12 +170,12 @@ vertex Varyings splatVertex(
     float minAlpha = u.params0.z;
     if (!(alpha > 0.0h) || float(alpha) < minAlpha) { return culledSplat(); }
 
-    float4 world = u.model * float4(float3(splat.position), 1.0);
-    float4 view4 = u.viewMatrix * world;
+    float3 localPosition = float3(splat.position);
+    float4 view4 = u.viewModel * float4(localPosition, 1.0);
     float3 viewCenter = view4.xyz;
     if (viewCenter.z >= -0.0001) { return culledSplat(); }
 
-    float4 clip = u.viewProjection * world;
+    float4 clip = u.viewProjectionModel * float4(localPosition, 1.0);
     if (clip.w <= 0.0 || abs(clip.z) >= clip.w) { return culledSplat(); }
     // Early reject for splat centres well outside the view. The margin leaves
     // room for the Gaussian's projected extent; this removes a large share of
@@ -200,23 +203,21 @@ vertex Varyings splatVertex(
     float3 j0 = float3(focal.x * invZ, 0.0, -focal.x * clampedXY.x * invZ2);
     float3 j1 = float3(0.0, focal.y * invZ, -focal.y * clampedXY.y * invZ2);
 
-    // Scene-local covariance, then view-space transform: A = view * model.
+    // Scene-local covariance, then view-space transform. A = view * model is
+    // precomputed once per eye into uniforms, so only the per-splat J*A
+    // projection remains here.
     float3x3 covariance = float3x3(
         float3(splat.covA.x, splat.covA.y, splat.covA.z),
         float3(splat.covA.y, splat.covBShape.x, splat.covBShape.y),
         float3(splat.covA.z, splat.covBShape.y, splat.covBShape.z)
     );
-    float3x3 modelLinear = float3x3(
-        u.model[0].xyz, u.model[1].xyz, u.model[2].xyz
-    );
-    float3x3 viewLinear = float3x3(
-        u.viewMatrix[0].xyz, u.viewMatrix[1].xyz, u.viewMatrix[2].xyz
-    );
-    float3x3 A = viewLinear * modelLinear;
+    float4x4 linearA = u.linearA;
+    float4 r0w = transpose(linearA) * float4(j0, 0.0);
+    float4 r1w = transpose(linearA) * float4(j1, 0.0);
 
     // Project the covariance: cov2D = (J A) C (J A)^T.
-    float3 r0 = transpose(A) * j0;
-    float3 r1 = transpose(A) * j1;
+    float3 r0 = r0w.xyz;
+    float3 r1 = r1w.xyz;
     float3 cr0 = covariance * r0;
     float3 cr1 = covariance * r1;
     float a = dot(r0, cr0);
@@ -312,17 +313,23 @@ vertex Varyings splatVertex(
     out.color.a = alpha;
 
     float3 rgb = float3(splat.colorOpacity.rgb);
-    if (chunk.shTriplets > 0u && chunk.sh != nullptr) {
-        float3 dir = normalize(world.xyz - u.cameraWorld.xyz);
-        rgb += evalSH(
-            chunk.sh,
-            index.splatIndex * chunk.shTriplets * 3u,
-            chunk.shDegree,
-            dir
-        );
+    if (chunk.shTriplets > 0u) {
+        if (chunk.sh != nullptr) {
+            float4 world = u.model * float4(localPosition, 1.0);
+            float3 dir = normalize(world.xyz - u.cameraWorld.xyz);
+            rgb += evalSH(
+                chunk.sh,
+                index.splatIndex * chunk.shTriplets * 3u,
+                chunk.shDegree,
+                dir
+            );
+        }
+        rgb = max(rgb, float3(0.0));
+        rgb = srgbToLinear(rgb);
     }
-    rgb = max(rgb, float3(0.0));
-    out.color.rgb = half3(srgbToLinear(rgb));
+    // SH0 base colours are converted to linear once at chunk decode time;
+    // SH captures still convert after adding their view-dependent terms.
+    out.color.rgb = half3(rgb);
 
     float2 pixelOffset = corner.x * v1 * scale1 + corner.y * v2 * scale2;
     float2 ndcOffset = (2.0 / (renderSize * focalAdjustment)) * pixelOffset;

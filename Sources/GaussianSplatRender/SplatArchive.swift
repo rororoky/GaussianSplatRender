@@ -403,6 +403,8 @@ nonisolated final class SplatArchive: @unchecked Sendable {
             to: SplatGPU.self,
             capacity: count
         )
+        let triplets = splatSHTriplets(forDegree: maxSh)
+        let linearBaseColor = triplets == 0
         for i in 0..<count {
             splatPointer[i] = SplatGPU.make(
                 center: decoded.centers[i],
@@ -410,11 +412,11 @@ nonisolated final class SplatArchive: @unchecked Sendable {
                 quaternion: decoded.quaternions[i],
                 opacity: decoded.opacities[i],
                 color: decoded.colors[i],
-                shape: decoded.shapeAmounts[i]
+                shape: decoded.shapeAmounts[i],
+                linearBaseColor: linearBaseColor
             )
         }
 
-        let triplets = splatSHTriplets(forDegree: maxSh)
         var shBuffer: MTLBuffer?
         if triplets > 0 {
             let halfStride = triplets * 3

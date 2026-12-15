@@ -9,9 +9,15 @@ import Foundation
 
 nonisolated public struct SplatStatsSnapshot: Sendable {
     public var fps: Double = 0
+    /// Average frame interval over the last stats window.
+    public var frameMS: Double = 0
     public var renderMS: Double = 0
     /// GPU execution time for the most recently completed command buffer.
     public var gpuMS: Double = 0
+    /// Time spent in the frame source update on the render thread.
+    public var updateMS: Double = 0
+    /// Time blocked waiting for the compositor's optimal input time.
+    public var waitMS: Double = 0
     public var buildTotalMS: Double = 0
     public var cutMS: Double = 0
     public var sortMS: Double = 0
@@ -24,6 +30,16 @@ nonisolated public struct SplatStatsSnapshot: Sendable {
     public var totalChunks: Int = 0
     public var directPLY: Bool = false
     public var reprojection: Bool = true
+    /// Adaptive quality state applied to the splat shader this frame.
+    public var qualityScale: Float = 1
+    public var effectiveMaxStdDev: Float = 0
+    public var minPixelRadius: Float = 1
+    public var preBlur: Float = 0.3
+    /// Adaptive detail-budget state: requested user budget, current scale, and
+    /// the resulting effective budget handed to the streamer.
+    public var requestedBudget: Int = 0
+    public var effectiveBudget: Int = 0
+    public var budgetScale: Float = 1
 }
 
 nonisolated public final class SplatStats: @unchecked Sendable {
@@ -38,10 +54,39 @@ nonisolated public final class SplatStats: @unchecked Sendable {
         return value
     }
 
-    func recordFrame(fps: Double, renderMS: Double) {
+    func recordFrame(
+        fps: Double,
+        renderMS: Double,
+        frameMS: Double = 0,
+        updateMS: Double = 0,
+        waitMS: Double = 0
+    ) {
         lock.lock()
         value.fps = fps
+        value.frameMS = frameMS
         value.renderMS = renderMS
+        value.updateMS = updateMS
+        value.waitMS = waitMS
+        lock.unlock()
+    }
+
+    func recordQuality(
+        scale: Float,
+        effectiveMaxStdDev: Float,
+        minPixelRadius: Float,
+        preBlur: Float,
+        budgetScale: Float = 1,
+        requestedBudget: Int = 0,
+        effectiveBudget: Int = 0
+    ) {
+        lock.lock()
+        value.qualityScale = scale
+        value.effectiveMaxStdDev = effectiveMaxStdDev
+        value.minPixelRadius = minPixelRadius
+        value.preBlur = preBlur
+        value.budgetScale = budgetScale
+        value.requestedBudget = requestedBudget
+        value.effectiveBudget = effectiveBudget
         lock.unlock()
     }
 
