@@ -54,6 +54,8 @@ struct Uniforms {
     float4 highlightMeta;       // x = active highlight count (0...2)
     SplatHighlightUniform highlight0;
     SplatHighlightUniform highlight1;
+    float4 revealCenterRadius;  // xyz world-space reveal centre, w radius
+    float4 revealParams;        // x softness, y enabled (0/1)
 };
 
 struct UniformsArray {
@@ -196,13 +198,32 @@ vertex Varyings splatVertex(
         return culledSplat();
     }
 
-    // Optional world-space spherical highlights supplied by app effects.
-    // Evaluate in world space once per splat vertex; zero-count path is free.
+    // Optional world-space visibility sphere and spherical highlights supplied
+    // by app effects. Evaluate world position once per vertex only when a
+    // reveal, a highlight, or view-dependent SH needs it.
+    uint highlightCount = uint(u.highlightMeta.x);
+    bool revealActive = u.revealParams.y > 0.5;
+    bool needsWorld = revealActive || highlightCount > 0u
+        || (chunk.shTriplets > 0u && chunk.sh != nullptr);
+    float4 world = float4(0.0);
+    if (needsWorld) {
+        world = u.model * float4(localPosition, 1.0);
+    }
+    if (revealActive) {
+        float radius = u.revealCenterRadius.w;
+        float softness = u.revealParams.x;
+        float d = distance(world.xyz, u.revealCenterRadius.xyz);
+        float fade = softness > 0.0
+            ? clamp((radius - d) / softness, 0.0, 1.0)
+            : (d < radius ? 1.0 : 0.0);
+        if (!(fade > 0.0)) { return culledSplat(); }
+        alpha = half(float(alpha) * fade);
+        if (!(alpha > 0.0h) || float(alpha) < minAlpha) { return culledSplat(); }
+    }
+
     float highlightAlpha = 0.0;
     float3 highlightColor = float3(0.0);
-    uint highlightCount = uint(u.highlightMeta.x);
     if (highlightCount > 0u) {
-        float4 world = u.model * float4(localPosition, 1.0);
         for (uint i = 0u; i < highlightCount && i < 2u; ++i) {
             SplatHighlightUniform h = (i == 0u) ? u.highlight0 : u.highlight1;
             float radius = h.centerRadius.w;
@@ -354,7 +375,6 @@ vertex Varyings splatVertex(
     float3 rgb = float3(splat.colorOpacity.rgb);
     if (chunk.shTriplets > 0u) {
         if (chunk.sh != nullptr) {
-            float4 world = u.model * float4(localPosition, 1.0);
             float3 dir = normalize(world.xyz - u.cameraWorld.xyz);
             rgb += evalSH(
                 chunk.sh,

@@ -1252,6 +1252,8 @@ extension SplatStreamer: SplatFrameSource {
     var placementCenter: SIMD3<Float> { archive.center }
     var placementExtent: Float { archive.extent }
     var placementFloorY: Float { archive.placementMin.y }
+    var boundsMin: SIMD3<Float> { archive.boundsMin }
+    var boundsMax: SIMD3<Float> { archive.boundsMax }
     var chunkCount: Int { archive.chunks.count }
     var statusDetail: String {
         "\(residentChunkCount())/\(archive.chunks.count) chunks"

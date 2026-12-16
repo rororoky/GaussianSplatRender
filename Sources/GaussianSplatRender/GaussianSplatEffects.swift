@@ -55,6 +55,11 @@ public struct GaussianSplatFrameContext: Sendable {
     public let sceneExtent: Float
     /// Placement floor height in scene-local coordinates.
     public let sceneFloorY: Float
+    /// Axis-aligned bounds of all decoded splat centres in scene-local
+    /// coordinates, including far background shells trimmed out of the
+    /// placement bounds.
+    public let sceneBoundsMin: SIMD3<Float>
+    public let sceneBoundsMax: SIMD3<Float>
 
     public init(
         time: Float,
@@ -66,7 +71,9 @@ public struct GaussianSplatFrameContext: Sendable {
         constantDepthProxyEnabled: Bool,
         sceneCenter: SIMD3<Float>,
         sceneExtent: Float,
-        sceneFloorY: Float
+        sceneFloorY: Float,
+        sceneBoundsMin: SIMD3<Float>? = nil,
+        sceneBoundsMax: SIMD3<Float>? = nil
     ) {
         self.time = time
         self.dt = dt
@@ -78,6 +85,9 @@ public struct GaussianSplatFrameContext: Sendable {
         self.sceneCenter = sceneCenter
         self.sceneExtent = sceneExtent
         self.sceneFloorY = sceneFloorY
+        let fallbackHalf = SIMD3<Float>(repeating: max(sceneExtent, 0) * 0.5)
+        self.sceneBoundsMin = sceneBoundsMin ?? (sceneCenter - fallbackHalf)
+        self.sceneBoundsMax = sceneBoundsMax ?? (sceneCenter + fallbackHalf)
     }
 }
 
@@ -135,6 +145,33 @@ public struct GaussianSplatHighlight: Sendable, Equatable {
         self.bandFrequency = bandFrequency
         self.bandPhase = bandPhase
         self.bandStrength = bandStrength
+    }
+}
+
+/// A world-space spherical visibility mask applied to individual splats while
+/// they are rasterized.
+///
+/// A splat is evaluated by its world-space centre: it is hidden when the
+/// distance to `center` reaches `radius`, and fades linearly from fully
+/// visible to hidden across the inner band of width `softness` ending at
+/// `radius`. With `softness == 0` the boundary is hard. Radius 0 hides all
+/// splats. Non-finite or negative values are ignored by the renderer.
+public struct GaussianSplatRevealSphere: Sendable, Equatable {
+    /// Sphere centre in world space.
+    public var center: SIMD3<Float>
+    /// Outer visibility radius in world units (metres); must be non-negative.
+    public var radius: Float
+    /// Inner fade band width in world units; zero gives a hard edge.
+    public var softness: Float
+
+    public init(
+        center: SIMD3<Float>,
+        radius: Float,
+        softness: Float = 0
+    ) {
+        self.center = center
+        self.radius = radius
+        self.softness = softness
     }
 }
 
@@ -237,6 +274,15 @@ public protocol GaussianSplatEffect: AnyObject {
     /// highlight-only effect can implement just this method.
     func splatHighlights(frame: GaussianSplatFrameContext) -> [GaussianSplatHighlight]
 
+    /// Called once per rendered frame on the renderer thread before splat
+    /// uniforms are built. Return a world-space sphere mask to hide splats
+    /// outside the sphere and fade them in across its soft inner band, or
+    /// `nil` to leave every splat visible. The renderer uses at most one mask
+    /// per frame, in effect registration order, and ignores invalid entries.
+    /// The mask is shared by both eyes and works in dedicated and layered
+    /// layouts without a render pass.
+    func splatReveal(frame: GaussianSplatFrameContext) -> GaussianSplatRevealSphere?
+
     /// Called once per eye inside a dedicated render encoder, after the
     /// renderer has set the pass and viewport. Set your own pipeline, depth
     /// state, resources and buffers; do not call `endEncoding`.
@@ -276,6 +322,10 @@ public extension GaussianSplatEffect {
 
     func splatHighlights(frame: GaussianSplatFrameContext) -> [GaussianSplatHighlight] {
         []
+    }
+
+    func splatReveal(frame: GaussianSplatFrameContext) -> GaussianSplatRevealSphere? {
+        nil
     }
 
     func teardown() {}

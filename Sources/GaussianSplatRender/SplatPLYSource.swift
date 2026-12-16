@@ -41,6 +41,8 @@ nonisolated final class SplatPLYSource: SplatFrameSource, @unchecked Sendable {
     private var center = SIMD3<Float>.zero
     private var extentValue: Float = 1
     private var floorValue: Float = 0
+    private var boundsMinValue = SIMD3<Float>(repeating: -0.5)
+    private var boundsMaxValue = SIMD3<Float>(repeating: 0.5)
 
     private let indexRing: SplatIndexBufferRing
     private let sorter = SplatIndexSorter()
@@ -79,6 +81,16 @@ nonisolated final class SplatPLYSource: SplatFrameSource, @unchecked Sendable {
     var placementFloorY: Float {
         lock.lock(); defer { lock.unlock() }
         return floorValue
+    }
+
+    var boundsMin: SIMD3<Float> {
+        lock.lock(); defer { lock.unlock() }
+        return boundsMinValue
+    }
+
+    var boundsMax: SIMD3<Float> {
+        lock.lock(); defer { lock.unlock() }
+        return boundsMaxValue
     }
 
     var chunkCount: Int { 1 }
@@ -193,6 +205,7 @@ nonisolated final class SplatPLYSource: SplatFrameSource, @unchecked Sendable {
             }
 
             let focus = Self.focusBounds(pointer, count: count)
+            let fullBounds = Self.fullBounds(pointer, count: count)
             let chunk = SplatChunkGPU(
                 splatBuffer: buffer,
                 shBuffer: shBuffer,
@@ -228,6 +241,8 @@ nonisolated final class SplatPLYSource: SplatFrameSource, @unchecked Sendable {
             center = focus.center
             extentValue = focus.extent
             floorValue = focus.floorY
+            boundsMinValue = fullBounds.min
+            boundsMaxValue = fullBounds.max
             loaded = true
             let camera = pendingCamera
             lock.unlock()
@@ -438,6 +453,30 @@ nonisolated final class SplatPLYSource: SplatFrameSource, @unchecked Sendable {
             return fallbackBounds(pointer, count: count)
         }
         return Focus(center: (lo + hi) * 0.5, extent: maxExtent, floorY: lo.y)
+    }
+
+    private static func fullBounds(
+        _ pointer: UnsafeMutablePointer<SplatGPU>,
+        count: Int
+    ) -> (min: SIMD3<Float>, max: SIMD3<Float>) {
+        var lo = SIMD3<Float>(repeating: .greatestFiniteMagnitude)
+        var hi = SIMD3<Float>(repeating: -.greatestFiniteMagnitude)
+        for i in 0..<count {
+            let s = pointer[i]
+            guard Float(s.colorOpacity.w) > 0.002 else { continue }
+            let p = s.position
+            let point = SIMD3<Float>(p.x, p.y, p.z)
+            guard point.x.isFinite, point.y.isFinite, point.z.isFinite else { continue }
+            lo = simd_min(lo, point)
+            hi = simd_max(hi, point)
+        }
+        guard lo.x.isFinite else {
+            return (
+                SIMD3<Float>(repeating: -0.5),
+                SIMD3<Float>(repeating: 0.5)
+            )
+        }
+        return (lo, hi)
     }
 
     private static func fallbackBounds(

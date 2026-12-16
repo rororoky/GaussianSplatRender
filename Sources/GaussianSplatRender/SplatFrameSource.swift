@@ -16,6 +16,10 @@ protocol SplatFrameSource: AnyObject {
     var placementCenter: SIMD3<Float> { get }
     var placementExtent: Float { get }
     var placementFloorY: Float { get }
+    /// Scene-local axis-aligned bounds of all splat centres, including far
+    /// background shells outside the placement bounds.
+    var boundsMin: SIMD3<Float> { get }
+    var boundsMax: SIMD3<Float> { get }
     var chunkCount: Int { get }
     var statusDetail: String { get }
 
@@ -34,6 +38,14 @@ protocol SplatFrameSource: AnyObject {
 
 extension SplatFrameSource {
     func setDepthSplits(distances: [Float]) {}
+
+    var boundsMin: SIMD3<Float> {
+        placementCenter - SIMD3<Float>(repeating: placementExtent * 0.5)
+    }
+
+    var boundsMax: SIMD3<Float> {
+        placementCenter + SIMD3<Float>(repeating: placementExtent * 0.5)
+    }
 }
 
 nonisolated struct SplatFrame: @unchecked Sendable {

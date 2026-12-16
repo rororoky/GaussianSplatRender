@@ -6,7 +6,7 @@ streaming LOD cut, CPU sort, Metal buffers, compositor loop and shaders, so it
 can be upgraded without changing the app modules that consume it.
 
 - Location: `~/Development/GaussianSplatRender`
-- Version: `0.3.0`
+- Version: `0.4.0`
 - The app project references it as the local package `../GaussianSplatRender`.
 
 Supported scene formats today:
@@ -91,6 +91,27 @@ shared by both eyes. Effects only compute parameters (for example a pulse
 progress, radius and colour); they cannot inject shader code or touch renderer
 resources. `splatHighlights(frame:)` runs on the renderer thread once per frame,
 so app-side state must be synchronized.
+
+An effect can also hide splats with a generic world-space visibility sphere:
+
+```swift
+func splatReveal(
+    frame: GaussianSplatFrameContext
+) -> GaussianSplatRevealSphere? // default: nil (all visible)
+```
+
+`GaussianSplatRevealSphere` carries a world-space `center`, `radius` and
+`softness`. Splats whose centres are outside `radius` are culled in the vertex
+shader; inside, opacity fades linearly across the inner band of width
+`softness` ending at `radius` (radius 0 hides all splats, `softness` 0 is a
+hard edge). The renderer sanitizes the values and uses the first valid sphere
+per frame in effect registration order, shared by both eyes and compatible
+with dedicated and layered layouts. The sphere and highlights are resolved
+once per frame before splat uniforms are built; a zero-radius sphere or a
+missing sphere adds no extra render pass. `GaussianSplatFrameContext` also
+exposes `sceneBoundsMin` and `sceneBoundsMax`, the full axis-aligned bounds of
+all splat centres (including far background shells outside the placement
+bounds), so an effect can size a reveal sphere to cover the whole scene.
 
 ## What lives here
 

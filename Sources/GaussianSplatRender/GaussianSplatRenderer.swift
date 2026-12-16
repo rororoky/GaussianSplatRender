@@ -129,12 +129,21 @@ struct GaussianSplatUniforms {
     var highlightMeta: SIMD4<Float>
     var highlight0: GaussianSplatHighlightUniform
     var highlight1: GaussianSplatHighlightUniform
+    /// xyz: world-space reveal centre, w: visibility radius.
+    var revealCenterRadius: SIMD4<Float>
+    /// x: softness, y: enabled (0 or 1).
+    var revealParams: SIMD4<Float>
 }
 
 private struct ResolvedSplatHighlights {
     var meta = SIMD4<Float>(repeating: 0)
     var first = GaussianSplatHighlightUniform()
     var second = GaussianSplatHighlightUniform()
+}
+
+private struct ResolvedSplatReveal {
+    var centerRadius = SIMD4<Float>(repeating: 0)
+    var params = SIMD4<Float>(repeating: 0)
 }
 
 // MARK: - Host
@@ -327,6 +336,48 @@ nonisolated final class GaussianSplatRenderer: @unchecked Sendable {
         uniform.band = SIMD4<Float>(
             min(max(highlight.bandStrength, 0), 1),
             0,
+            0,
+            0
+        )
+        return uniform
+    }
+
+    /// Resolves the first valid app-supplied visibility sphere. One mask per
+    /// frame is enough for an opening reveal and keeps the shader branchless
+    /// when idle.
+    private static func resolveReveal(
+        effects: [any GaussianSplatEffect],
+        frame: GaussianSplatFrameContext
+    ) -> ResolvedSplatReveal {
+        var resolved = ResolvedSplatReveal()
+        guard !effects.isEmpty else { return resolved }
+        for effect in effects {
+            guard let reveal = effect.splatReveal(frame: frame) else { continue }
+            guard let uniform = sanitizeReveal(reveal) else { continue }
+            return uniform
+        }
+        return resolved
+    }
+
+    private static func sanitizeReveal(
+        _ reveal: GaussianSplatRevealSphere
+    ) -> ResolvedSplatReveal? {
+        let center = reveal.center
+        guard center.x.isFinite, center.y.isFinite, center.z.isFinite,
+              reveal.radius.isFinite, reveal.radius >= 0,
+              reveal.softness.isFinite else {
+            return nil
+        }
+        var uniform = ResolvedSplatReveal()
+        uniform.centerRadius = SIMD4<Float>(
+            center.x,
+            center.y,
+            center.z,
+            min(reveal.radius, 1e6)
+        )
+        uniform.params = SIMD4<Float>(
+            min(max(reveal.softness, 0), 1e6),
+            1,
             0,
             0
         )
@@ -688,7 +739,8 @@ nonisolated final class GaussianSplatRenderer: @unchecked Sendable {
                     SplatLog.write("scene placement walkIn=\(walkIn) extent=\(extent) scale=\(simd_length(model.columns.0.xyz)) center=\(center) floorY=\(floorY)")
                 }
 
-                let centerView = simd_inverse(head * firstView.transform)
+                let centerCamera = head * firstView.transform
+                let centerView = simd_inverse(centerCamera)
                 let centerProjection = drawable.computeProjection(
                     convention: .rightUpBack,
                     viewIndex: 0
@@ -702,7 +754,11 @@ nonisolated final class GaussianSplatRenderer: @unchecked Sendable {
                 let cameraWorld = SIMD3(
                     cameraWorld4.x, cameraWorld4.y, cameraWorld4.z
                 )
-                let forward = -simd_normalize(centerView.columns.2.xyz)
+                // Camera +Z points backwards; -Z is the current gaze direction
+                // in world space. Extract it from camera-to-world, not from the
+                // world-to-view matrix's third column (that is only correct for
+                // rotation-free or axis-aligned views).
+                let forward = -simd_normalize(centerCamera.columns.2.xyz)
                 let pixelScale = 0.5 * viewportSize.y * abs(centerProjection[1][1])
                 let camera = SplatCamera(
                     position: cameraWorld,
@@ -749,9 +805,16 @@ nonisolated final class GaussianSplatRenderer: @unchecked Sendable {
                 let now = CACurrentMediaTime()
                 let dt = lastNavigationTime == 0 ? 0 : now - lastNavigationTime
                 lastNavigationTime = now
-                let horizontalForward = simd_normalize(SIMD3(
-                    -centerView.columns.2.x, 0, -centerView.columns.2.z
-                ))
+                // Steer forward follows where the wearer is currently looking,
+                // flattened to the horizontal plane.
+                let gazeHorizontal = SIMD3<Float>(
+                    -centerCamera.columns.2.x,
+                    0,
+                    -centerCamera.columns.2.z
+                )
+                let horizontalForward = simd_length(gazeHorizontal) > 1e-4
+                    ? simd_normalize(gazeHorizontal)
+                    : SIMD3<Float>(0, 0, -1)
                 var navigationOffset = navigation.advance(
                     dt: Float(dt),
                     forwardDirection: horizontalForward
@@ -907,7 +970,9 @@ nonisolated final class GaussianSplatRenderer: @unchecked Sendable {
                     constantDepthProxyEnabled: drawDepthPlane,
                     sceneCenter: source.placementCenter,
                     sceneExtent: source.placementExtent,
-                    sceneFloorY: source.placementFloorY
+                    sceneFloorY: source.placementFloorY,
+                    sceneBoundsMin: source.boundsMin,
+                    sceneBoundsMax: source.boundsMax
                 )
                 if !activeEffects.isEmpty {
                     for effect in activeEffects {
@@ -917,9 +982,14 @@ nonisolated final class GaussianSplatRenderer: @unchecked Sendable {
                         )
                     }
                 }
-                // App effects may provide generic per-splat highlight shells.
-                // Resolve once per frame so both eyes share the same values.
+                // App effects may provide generic per-splat highlight shells
+                // and a visibility sphere. Resolve once per frame so both eyes
+                // share the same values.
                 let splatHighlights = Self.resolveHighlights(
+                    effects: activeEffects,
+                    frame: frameContext
+                )
+                let splatReveal = Self.resolveReveal(
                     effects: activeEffects,
                     frame: frameContext
                 )
@@ -989,7 +1059,9 @@ nonisolated final class GaussianSplatRenderer: @unchecked Sendable {
                         indexOffset: 0,
                         highlightMeta: splatHighlights.meta,
                         highlight0: splatHighlights.first,
-                        highlight1: splatHighlights.second
+                        highlight1: splatHighlights.second,
+                        revealCenterRadius: splatReveal.centerRadius,
+                        revealParams: splatReveal.params
                     ))
                     eyeContexts.append(GaussianSplatEyeContext(
                         viewProjection: viewProjection,
