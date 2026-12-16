@@ -129,6 +129,30 @@ The RAD container helpers are duplicated inside this package on purpose: the
 renderer can then be upgraded and versioned without depending on the streaming
 engine's private modules. The streaming engine keeps its own copy.
 
+## Streaming LOD cut
+
+RAD scenes are cut in two phases under a strict visible-splat budget:
+
+1. **Global coarse cover.** A breadth-first frontier of
+   `clamp(5% × budget, 4096, 32768)` nodes covers the whole scene regardless of
+   view direction. Chunks that are not resident yet keep their parent in the
+   cover until they decode, so a fast head turn always has coarse geometry in
+   every direction.
+2. **View-aware refinement.** The cover seeds a priority queue scored by
+   viewport-weighted projected pixel size: `pixelRadius × visibilityWeight`.
+   Viewport pixels get full priority with a mild foveal falloff (centre 1.0 to
+   edge 0.6); off-screen nodes taper to 5% and nodes behind the camera get 5%.
+   `model × view × projection` is evaluated inline per node, and `pixelScale`
+   uses the larger of the x/y projection scales. Nodes refine while the
+   weighted size exceeds 1 px, the children fit the remaining budget, and all
+   child chunks are resident. Leaf children are emitted directly; the removed
+   all-leaves fast path no longer bypasses view selection at high budgets.
+
+The queue uses 1024 size buckets (4 per float exponent, ~9% precision), a 5%
+refinement hysteresis band based on the previous cut, and a hard budget. Node
+radius uses `2 × mean(|scale axes|) × opacityRadius`, matching
+gaussian-splat-lite's current RAD scoring.
+
 ## Shaders
 
 `GaussianSplatShaders.metal` is compiled by SwiftPM into `default.metallib` inside
@@ -141,9 +165,13 @@ the package resource bundle. The renderer loads it with
 Splat rendering in this package is fill-rate bound: the offscreen benchmark in
 `Experiments/GPUWorkloadBench` measured the vertex stage at ~7-15% of the frame
 at 700k-2M splats, while transparent fragment blending over quad coverage
-dominates. Device measurements on Vision Pro showed the same thing at much
-higher absolute cost: at the gallery's 2M preset the Release GPU frame time was
-64-102 ms (~15-24 fps), while the CPU cut/sort/build path was only 14-22 ms.
+dominates. With the view-aware tree cut, Vision Pro Release logs show roughly
+25-46 ms frame intervals at 700k (43-81 ms GPU, 40-66 ms cut) and 56-107 ms
+frame intervals at 2M (108-154 ms GPU, 140-175 ms tree cut, 9-20 fps).
+High-load frame intervals mean Compositor Services late-latching/reprojection
+can briefly expose clear colour (black in full immersion) in newly visible
+screen regions during fast camera motion until the next full frame completes;
+that is a frame-latency effect, not a cut coverage miss.
 
 `SplatQualityGovernor` is **opt-in** (`--adaptive`, or selectively
 `--adaptive-quality` / `--adaptive-budget`). By default it is disabled, so the
