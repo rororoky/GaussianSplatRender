@@ -759,7 +759,12 @@ nonisolated final class GaussianSplatRenderer: @unchecked Sendable {
                 // world-to-view matrix's third column (that is only correct for
                 // rotation-free or axis-aligned views).
                 let forward = -simd_normalize(centerCamera.columns.2.xyz)
-                let pixelScale = 0.5 * viewportSize.y * abs(centerProjection[1][1])
+                // Match gaussian-splat-lite's view scoring: pixels per world
+                // unit is the larger of the x/y projection scales at one metre.
+                let pixelScale = max(
+                    0.5 * viewportSize.x * abs(centerProjection[0][0]),
+                    0.5 * viewportSize.y * abs(centerProjection[1][1])
+                )
                 let camera = SplatCamera(
                     position: cameraWorld,
                     forward: forward,

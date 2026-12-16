@@ -104,23 +104,49 @@ nonisolated struct SplatFrustumCuller {
     }
 }
 
+/// Tunables for the view-aware LoD cut. The weights mirror
+/// gaussian-splat-lite's RAD lod tree scoring: full priority inside the
+/// viewport, a taper to 5% off-screen, and 5% behind the camera, with a small
+/// foveal falloff inside the viewport so the viewed object refines first.
+private enum CutPriority {
+    static let outsideWeight: Float = 0.05
+    static let outsideTaper: Float = 0.5
+    static let foveaEdgeWeight: Float = 0.6
+    static let pixelThreshold: Float = 1.0
+    static let hysteresis: Float = 0.05
+    static let coarseFraction: Float = 0.05
+    static let minimumCoarseSplats = 4096
+    static let maximumCoarseSplats = 32768
+}
+
+/// Per-build matrices and scale for projected-size scoring in object space.
+private struct CutScoring {
+    let viewModel: simd_float4x4
+    let projection: simd_float4x4
+    let modelScale: Float
+    let pixelScale: Float
+    let orthographic: Bool
+}
+
 nonisolated final class SplatStreamer: @unchecked Sendable {
     /// Constant-time priority buckets keyed by floor(log2(projected size)).
     /// A comparison heap costs O(log n) over millions of refinements and was
-    /// the dominant build cost at high budgets. Buckets keep the same
-    /// largest-first refinement within a 2x size band at O(1) push/pop.
+    /// the dominant build cost at high budgets. Four buckets per float
+    /// exponent keep the largest-first refinement within ~9% of the true
+    /// weighted priority at O(1) push/pop.
     private struct HeapItem {
         var node: Int32
-        var sizeSquared: Float
+        var prioritySquared: Float
         var distanceSquared: Float
     }
 
     private final class NodeHeap {
+        private static let bucketCount = 1024
         private struct Bucket {
             var items: [HeapItem] = []
         }
 
-        private var buckets = [Bucket](repeating: Bucket(), count: 96)
+        private var buckets = [Bucket](repeating: Bucket(), count: bucketCount)
         private var total = 0
         private var highest = -1
 
@@ -135,19 +161,22 @@ nonisolated final class SplatStreamer: @unchecked Sendable {
             highest = -1
         }
 
-        func push(_ node: Int, sizeSquared: Float, distanceSquared: Float) {
+        func push(_ node: Int, prioritySquared: Float, distanceSquared: Float) {
             let bucket: Int
-            if sizeSquared.isFinite, sizeSquared > 1 {
-                // floor(log2(size)) from the squared size's exponent. The
-                // bucket only needs to be within a 2x band.
-                let exponent = Int((sizeSquared.bitPattern >> 23) & 0xff) - 127
-                bucket = min(95, max(0, exponent >= 0 ? exponent / 2 : (exponent - 1) / 2))
-            } else {
+            if prioritySquared.isFinite, prioritySquared > 0 {
+                let bits = prioritySquared.bitPattern
+                let exponent = Int((bits >> 23) & 0xff) - 127
+                let mantissa = Int((bits >> 21) & 0x3)
+                let octave = max(0, min(255, exponent + 80))
+                bucket = octave * 4 + mantissa
+            } else if prioritySquared.isFinite {
                 bucket = 0
+            } else {
+                bucket = Self.bucketCount - 1
             }
             buckets[bucket].items.append(HeapItem(
                 node: Int32(node),
-                sizeSquared: sizeSquared,
+                prioritySquared: prioritySquared,
                 distanceSquared: distanceSquared
             ))
             total += 1
@@ -168,7 +197,6 @@ nonisolated final class SplatStreamer: @unchecked Sendable {
     let archive: SplatArchive
     private let device: MTLDevice
     private var budget: Int
-    private let sortThreshold: Float = 1.0
     private let buildQueue = DispatchQueue(
         label: "GaussianSplat.streamer",
         qos: .userInitiated
@@ -208,7 +236,11 @@ nonisolated final class SplatStreamer: @unchecked Sendable {
     private let sorter = SplatIndexSorter()
     private var cutEntries = [ChunkedSplatIndex]()
     private var cutDepths = [Float]()
-    private var leafDepths = [Float]()
+    /// 5% refinement hysteresis: nodes expanded by the previous cut stay
+    /// expanded while their weighted projected size is within the dead band.
+    /// Only touched from the serial build queue.
+    private var previousExpandedBits: [UInt64] = []
+    private var currentExpandedBits: [UInt64] = []
     private let nodeHeap = NodeHeap()
     private let chunkBases: [Int]
     private let chunkCounts: [Int]
@@ -472,54 +504,21 @@ nonisolated final class SplatStreamer: @unchecked Sendable {
         forceRebuild = false
         deferredRebuild = false
         let cache = chunks
-        let budgetCap = Int(Float(budget) * 1.1)
+        let budgetLimit = max(1, budget)
         let splitDistances = depthSplitDistances
         lock.unlock()
 
         let buildStart = CACurrentMediaTime()
         let model = sceneModel(camera: camera)
 
-        // Fast path for a budget that covers every leaf, with everything
-        // resident: the frontier is the complete leaf list, so tree traversal
-        // and entry packing can be skipped. This is the common 2M preset on a
-        // large SH0 capture, where the tree cut dominated frame construction.
-        if cache.count >= archive.chunks.count,
-           !archive.leafEntries.isEmpty,
-           budgetCap >= archive.leafEntries.count {
-            let count = archive.leafEntries.count
-            if leafDepths.count != count {
-                leafDepths = [Float](repeating: 0, count: count)
-            }
-            fillLeafDepths(
-                count: count,
-                model: model,
-                camera: camera.position,
-                forward: camera.forward
-            )
-            let usedChunks = Array(cache.keys)
-            archive.leafEntries.withUnsafeBufferPointer { entries in
-                leafDepths.withUnsafeBufferPointer { depths in
-                    publish(
-                        entries: entries.baseAddress!,
-                        depths: depths.baseAddress!,
-                        count: count,
-                        cache: cache,
-                        usedChunks: usedChunks,
-                        coarseCount: 0,
-                        leafCount: count,
-                        camera: camera,
-                        buildStart: buildStart,
-                        cutMS: 0,
-                        buildTick: buildTick,
-                        splitDistances: splitDistances
-                    )
-                }
-            }
-            return
-        }
-
         let frustum = frustumCuller(camera: camera, model: model)
-        let cut = selectCut(camera: camera, model: model, cache: cache, frustum: frustum)
+        let cut = selectCut(
+            camera: camera,
+            model: model,
+            cache: cache,
+            frustum: frustum,
+            budget: budgetLimit
+        )
         let cutMS = (CACurrentMediaTime() - buildStart) * 1000
 
         if !cut.missing.isEmpty {
@@ -563,80 +562,6 @@ nonisolated final class SplatStreamer: @unchecked Sendable {
             view: camera.viewMatrix,
             model: model
         )
-    }
-
-    private func fillLeafDepths(
-        count: Int,
-        model: simd_float4x4,
-        camera: SIMD3<Float>,
-        forward: SIMD3<Float>
-    ) {
-        let column0 = model.columns.0
-        let column1 = model.columns.1
-        let column2 = model.columns.2
-        let column3 = model.columns.3
-        let cameraX = camera.x
-        let cameraY = camera.y
-        let cameraZ = camera.z
-        let sortView = sortByViewDepth
-        let workers = count >= 200_000
-            ? min(6, max(1, ProcessInfo.processInfo.activeProcessorCount))
-            : 1
-        archive.nodes.withUnsafeBufferPointer { nodes in
-            archive.leafNodes.withUnsafeBufferPointer { indices in
-                leafDepths.withUnsafeMutableBufferPointer { depths in
-                    let nodeBase = nodes.baseAddress!
-                    let indexBase = indices.baseAddress!
-                    let depthBase = depths.baseAddress!
-                    if workers <= 1 {
-                        for i in 0..<count {
-                            let p = nodeBase[Int(indexBase[i])].center
-                            let dx = column0.x * p.x + column1.x * p.y + column2.x * p.z
-                                + column3.x - cameraX
-                            let dy = column0.y * p.x + column1.y * p.y + column2.y * p.z
-                                + column3.y - cameraY
-                            let dz = column0.z * p.x + column1.z * p.y + column2.z * p.z
-                                + column3.z - cameraZ
-                            if sortView {
-                                depthBase[i] = max(
-                                    0,
-                                    dx * forward.x + dy * forward.y + dz * forward.z
-                                )
-                            } else {
-                                depthBase[i] = dx * dx + dy * dy + dz * dz
-                            }
-                        }
-                        return
-                    }
-                    let slice = (count + workers - 1) / workers
-                    let nodesRef = UnsafeSendablePointer(raw: nodeBase)
-                    let indicesRef = UnsafeSendablePointer(raw: indexBase)
-                    let depthsRef = UnsafeSendableMutablePointer(raw: depthBase)
-                    DispatchQueue.concurrentPerform(iterations: workers) { worker in
-                        let start = worker * slice
-                        let end = min(count, start + slice)
-                        guard start < end else { return }
-                        for i in start..<end {
-                            let p = nodesRef[Int(indicesRef[i])].center
-                            let dx = column0.x * p.x + column1.x * p.y + column2.x * p.z
-                                + column3.x - cameraX
-                            let dy = column0.y * p.x + column1.y * p.y + column2.y * p.z
-                                + column3.y - cameraY
-                            let dz = column0.z * p.x + column1.z * p.y + column2.z * p.z
-                                + column3.z - cameraZ
-                            if sortView {
-                                depthsRef[i] = max(
-                                    0,
-                                    dx * forward.x + dy * forward.y + dz * forward.z
-                                )
-                            } else {
-                                depthsRef[i] = dx * dx + dy * dy + dz * dz
-                            }
-                        }
-                    }
-                }
-            }
-        }
     }
 
     private func publish(
@@ -845,39 +770,113 @@ nonisolated final class SplatStreamer: @unchecked Sendable {
 
     // MARK: - Cut selection
 
-    /// Combined projected-size metric and squared distance. Transforming the
-    /// node centre through the model columns inline (and folding in the camera
-    /// offset once) avoids a full 4x4 multiply per frontier node.
+    /// Weighted projected pixel size and squared view distance for a node.
+    /// The node centre is transformed through view*model and the projection
+    /// inline, avoiding a full 4x4 multiply with a temporary vector per
+    /// frontier node. Visibility follows gaussian-splat-lite: full priority
+    /// inside the viewport, a taper to 5% off-screen, and 5% behind the
+    /// camera; a small foveal falloff favours the viewed centre.
     @inline(__always)
     private func nodeMetrics(
         _ index: Int,
-        column0: SIMD4<Float>,
-        column1: SIMD4<Float>,
-        column2: SIMD4<Float>,
-        originX: Float,
-        originY: Float,
-        originZ: Float,
-        radiusScale: Float
-    ) -> (sizeSquared: Float, distanceSquared: Float) {
+        scoring: CutScoring
+    ) -> (prioritySquared: Float, distanceSquared: Float) {
         let node = archive.nodes[index]
         let p = node.center
-        let dx = column0.x * p.x + column1.x * p.y + column2.x * p.z + originX
-        let dy = column0.y * p.x + column1.y * p.y + column2.y * p.z + originY
-        let dz = column0.z * p.x + column1.z * p.y + column2.z * p.z + originZ
-        let distanceSquared = max(dx * dx + dy * dy + dz * dz, 1e-8)
-        let projected = node.radius * radiusScale
-        return ((projected * projected) / distanceSquared, distanceSquared)
+        let vm = scoring.viewModel.columns
+        let vx = vm.0.x * p.x + vm.1.x * p.y + vm.2.x * p.z + vm.3.x
+        let vy = vm.0.y * p.x + vm.1.y * p.y + vm.2.y * p.z + vm.3.y
+        let vz = vm.0.z * p.x + vm.1.z * p.y + vm.2.z * p.z + vm.3.z
+        let distanceSquared = max(vx * vx + vy * vy + vz * vz, 1e-8)
+
+        let pixelRadius = node.radius * scoring.modelScale * scoring.pixelScale
+        let rawSquared: Float
+        if scoring.orthographic {
+            rawSquared = pixelRadius * pixelRadius
+        } else {
+            rawSquared = (pixelRadius * pixelRadius) / distanceSquared
+        }
+
+        let pc = scoring.projection.columns
+        let clipX = pc.0.x * vx + pc.1.x * vy + pc.2.x * vz + pc.3.x
+        let clipY = pc.0.y * vx + pc.1.y * vy + pc.2.y * vz + pc.3.y
+        let clipW = pc.0.w * vx + pc.1.w * vy + pc.2.w * vz + pc.3.w
+
+        let weight: Float
+        if !clipW.isFinite || clipW <= 1e-6 {
+            weight = CutPriority.outsideWeight
+        } else {
+            let invW = 1 / clipW
+            let ndcX = clipX * invW
+            let ndcY = clipY * invW
+            let over = max(abs(ndcX) - 1, abs(ndcY) - 1)
+            if over <= 0 {
+                // 0 at the view centre, 1 at the viewport corners.
+                let r2 = min(1, (ndcX * ndcX + ndcY * ndcY) * 0.5)
+                weight = 1 - (1 - CutPriority.foveaEdgeWeight) * r2
+            } else {
+                let t = min(1, over / CutPriority.outsideTaper)
+                weight = max(
+                    CutPriority.outsideWeight,
+                    1 - (1 - CutPriority.outsideWeight) * t
+                )
+            }
+        }
+        let prioritySquared: Float
+        if rawSquared.isFinite, weight.isFinite, rawSquared > 0, weight > 0 {
+            let squared = rawSquared * weight * weight
+            prioritySquared = squared.isFinite ? squared : Float.greatestFiniteMagnitude
+        } else if rawSquared.isFinite, rawSquared > 0, weight > 0 {
+            prioritySquared = Float.greatestFiniteMagnitude
+        } else {
+            prioritySquared = 0
+        }
+        return (prioritySquared, distanceSquared)
+    }
+
+    /// View-space distance squared only, for leaf splats that are emitted
+    /// directly without entering the refinement heap.
+    @inline(__always)
+    private func viewDistanceSquared(
+        _ index: Int,
+        scoring: CutScoring
+    ) -> Float {
+        let p = archive.nodes[index].center
+        let vm = scoring.viewModel.columns
+        let vx = vm.0.x * p.x + vm.1.x * p.y + vm.2.x * p.z + vm.3.x
+        let vy = vm.0.y * p.x + vm.1.y * p.y + vm.2.y * p.z + vm.3.y
+        let vz = vm.0.z * p.x + vm.1.z * p.y + vm.2.z * p.z + vm.3.z
+        return max(vx * vx + vy * vy + vz * vz, 1e-8)
+    }
+
+    @inline(__always)
+    private static func bitIsSet(_ bits: [UInt64], _ index: Int) -> Bool {
+        let word = index >> 6
+        guard word >= 0, word < bits.count else { return false }
+        return (bits[word] >> UInt64(index & 63)) & 1 != 0
+    }
+
+    @inline(__always)
+    private static func setBit(_ bits: inout [UInt64], _ index: Int) {
+        let word = index >> 6
+        guard word >= 0, word < bits.count else { return }
+        bits[word] |= UInt64(1) << UInt64(index & 63)
     }
 
     private func selectCut(
         camera: SplatCamera,
         model: simd_float4x4,
         cache: [Int: SplatChunkGPU],
-        frustum: SplatFrustumCuller?
+        frustum: SplatFrustumCuller?,
+        budget: Int
     ) -> CutResult {
         guard archive.hasLOD else {
             return selectFlat(
-                camera: camera, model: model, cache: cache, frustum: frustum
+                camera: camera,
+                model: model,
+                cache: cache,
+                frustum: frustum,
+                budget: budget
             )
         }
 
@@ -896,30 +895,25 @@ nonisolated final class SplatStreamer: @unchecked Sendable {
             chunkLookup[index] = chunk
         }
 
-        let column0 = model.columns.0
-        let column1 = model.columns.1
-        let column2 = model.columns.2
-        let originX = model.columns.3.x - camera.position.x
-        let originY = model.columns.3.y - camera.position.y
-        let originZ = model.columns.3.z - camera.position.z
-        let modelScale = simd_length(model.columns.0.xyz)
-        let radiusScale = modelScale * camera.pixelScale
-        let thresholdSquared = sortThreshold * sortThreshold
-        let heap = nodeHeap
-        heap.reset()
-        let rootMetrics = nodeMetrics(
-            0,
-            column0: column0, column1: column1, column2: column2,
-            originX: originX, originY: originY, originZ: originZ,
-            radiusScale: radiusScale
+        let scoring = CutScoring(
+            viewModel: camera.viewMatrix * model,
+            projection: camera.projectionMatrix,
+            modelScale: simd_length(model.columns.0.xyz),
+            pixelScale: camera.pixelScale,
+            orthographic: abs(camera.projectionMatrix.columns.3.w) > 0.5
         )
-        heap.push(
-            0,
-            sizeSquared: rootMetrics.sizeSquared,
-            distanceSquared: rootMetrics.distanceSquared
+        let budgetCap = max(1, budget)
+        let coarseTarget = min(
+            budgetCap,
+            max(
+                CutPriority.minimumCoarseSplats,
+                min(
+                    CutPriority.maximumCoarseSplats,
+                    Int(Float(budgetCap) * CutPriority.coarseFraction)
+                )
+            )
         )
 
-        let budgetCap = Int(Float(currentBudget()) * 1.1)
         cutEntries.removeAll(keepingCapacity: true)
         cutDepths.removeAll(keepingCapacity: true)
         if cutEntries.capacity < budgetCap {
@@ -938,6 +932,98 @@ nonisolated final class SplatStreamer: @unchecked Sendable {
         swap(&builder.depths, &cutDepths)
         var missing = Set<Int>()
 
+        let wordCount = (archive.nodes.count + 63) >> 6
+        if previousExpandedBits.count != wordCount {
+            previousExpandedBits = [UInt64](repeating: 0, count: wordCount)
+        }
+        currentExpandedBits = [UInt64](repeating: 0, count: wordCount)
+
+        let heap = nodeHeap
+        heap.reset()
+
+        // Phase 1: uniform global coarse cover. Build a breadth-first
+        // frontier across the whole scene, independent of view direction, so
+        // any part of the scene has coarse coverage even while the wearer
+        // turns quickly toward it. Chunks that are not resident yet keep the
+        // parent in the cover until they arrive.
+        var coverFrontier: [Int32] = []
+        coverFrontier.reserveCapacity(coarseTarget)
+        var coverQueue: [Int32] = [0]
+        coverQueue.reserveCapacity(coarseTarget * 2)
+        var coverHead = 0
+        var coverCount = 1
+        while coverHead < coverQueue.count {
+            let nodeIndex = Int(coverQueue[coverHead])
+            coverHead += 1
+            let node = archive.nodes[nodeIndex]
+            let childCount = Int(node.childCount)
+            let childStart = Int(node.childStart)
+            let hasChildren = childCount > 0
+                && childStart >= 0
+                && childStart + childCount <= archive.nodes.count
+            guard hasChildren else {
+                coverFrontier.append(Int32(nodeIndex))
+                continue
+            }
+            let extra = childCount - 1
+            guard coverCount + extra <= coarseTarget else {
+                coverFrontier.append(Int32(nodeIndex))
+                continue
+            }
+            if !allResident {
+                var allChildrenResident = true
+                for child in childStart..<(childStart + childCount) {
+                    let chunk = Int(archive.nodes[child].chunkIndex)
+                    if chunk < residentFlags.count, residentFlags[chunk] { continue }
+                    allChildrenResident = false
+                    missing.insert(chunk)
+                }
+                if !allChildrenResident {
+                    coverFrontier.append(Int32(nodeIndex))
+                    continue
+                }
+            }
+            Self.setBit(&currentExpandedBits, nodeIndex)
+            coverCount += extra
+            for child in childStart..<(childStart + childCount) {
+                coverQueue.append(Int32(child))
+            }
+        }
+
+        var frontierCount = 0
+        for nodeIndex in coverFrontier {
+            let ni = Int(nodeIndex)
+            let node = archive.nodes[ni]
+            let childCount = Int(node.childCount)
+            let childStart = Int(node.childStart)
+            let hasChildren = childCount > 0
+                && childStart >= 0
+                && childStart + childCount <= archive.nodes.count
+            if hasChildren {
+                let metrics = nodeMetrics(ni, scoring: scoring)
+                heap.push(
+                    ni,
+                    prioritySquared: metrics.prioritySquared,
+                    distanceSquared: metrics.distanceSquared
+                )
+            } else {
+                // Leaves can never refine; emit them without a heap round-trip.
+                builder.emit(
+                    nodeIndex: ni,
+                    node: node,
+                    distanceSquared: viewDistanceSquared(ni, scoring: scoring),
+                    isCoarse: false
+                )
+            }
+            frontierCount += 1
+        }
+
+        // Phase 2: view-prioritised refinement under the remaining budget.
+        let thresholdSquared = CutPriority.pixelThreshold * CutPriority.pixelThreshold
+        let hysteresis = CutPriority.hysteresis
+        let lowStop = thresholdSquared * (1 - hysteresis) * (1 - hysteresis)
+        let highRefine = thresholdSquared * (1 + hysteresis) * (1 + hysteresis)
+
         while let item = heap.pop() {
             let nodeIndex = Int(item.node)
             let node = archive.nodes[nodeIndex]
@@ -947,25 +1033,27 @@ nonisolated final class SplatStreamer: @unchecked Sendable {
                 && childStart >= 0
                 && childStart + childCount <= archive.nodes.count
 
-            if !hasChildren || item.sizeSquared <= thresholdSquared {
+            if !hasChildren {
                 builder.emit(
                     nodeIndex: nodeIndex,
                     node: node,
                     distanceSquared: item.distanceSquared,
-                    isCoarse: hasChildren
+                    isCoarse: false
                 )
                 continue
             }
 
-            // builder.selectedCount alone ignores the frontier still in the
-            // heap, so a deep traversal could emit several times the budget.
-            // Count the whole frontier: refining replaces one node with
-            // childCount. Culled nodes still consume budget so culling frees
-            // GPU/CPU work instead of refining more visible splats into
-            // higher overdraw.
-            let frontier = builder.selectedCount + heap.count
-            let extra = childCount - 1
-            if frontier + extra > budgetCap {
+            let refineByScore: Bool
+            if item.prioritySquared <= lowStop {
+                refineByScore = false
+            } else if item.prioritySquared >= highRefine {
+                refineByScore = true
+            } else {
+                // Inside the hysteresis dead band: keep the previous cut's
+                // decision for this node.
+                refineByScore = Self.bitIsSet(previousExpandedBits, nodeIndex)
+            }
+            if !refineByScore {
                 builder.emit(
                     nodeIndex: nodeIndex,
                     node: node,
@@ -975,24 +1063,18 @@ nonisolated final class SplatStreamer: @unchecked Sendable {
                 continue
             }
 
-            if allResident {
-                // All chunks are prefetched (SH0): skip the per-parent Set.
-                for child in childStart..<(childStart + childCount) {
-                    let metrics = nodeMetrics(
-                        child,
-                        column0: column0, column1: column1, column2: column2,
-                        originX: originX, originY: originY, originZ: originZ,
-                        radiusScale: radiusScale
-                    )
-                    heap.push(
-                        child,
-                        sizeSquared: metrics.sizeSquared,
-                        distanceSquared: metrics.distanceSquared
-                    )
-                }
-            } else {
-                // Most parents have a handful of children. Checking a Bool
-                // flag avoids a per-parent Set allocation on the cut hot path.
+            let extra = childCount - 1
+            if frontierCount + extra > budgetCap {
+                builder.emit(
+                    nodeIndex: nodeIndex,
+                    node: node,
+                    distanceSquared: item.distanceSquared,
+                    isCoarse: true
+                )
+                continue
+            }
+
+            if !allResident {
                 var allChildrenResident = true
                 for child in childStart..<(childStart + childCount) {
                     let chunk = Int(archive.nodes[child].chunkIndex)
@@ -1000,21 +1082,7 @@ nonisolated final class SplatStreamer: @unchecked Sendable {
                     allChildrenResident = false
                     missing.insert(chunk)
                 }
-                if allChildrenResident {
-                    for child in childStart..<(childStart + childCount) {
-                        let metrics = nodeMetrics(
-                            child,
-                            column0: column0, column1: column1, column2: column2,
-                            originX: originX, originY: originY, originZ: originZ,
-                            radiusScale: radiusScale
-                        )
-                        heap.push(
-                            child,
-                            sizeSquared: metrics.sizeSquared,
-                            distanceSquared: metrics.distanceSquared
-                        )
-                    }
-                } else {
+                if !allChildrenResident {
                     // Keep the coarse parent visible until every child chunk
                     // is decoded, then refine on a later pass.
                     builder.emit(
@@ -1023,10 +1091,40 @@ nonisolated final class SplatStreamer: @unchecked Sendable {
                         distanceSquared: item.distanceSquared,
                         isCoarse: true
                     )
+                    continue
+                }
+            }
+
+            Self.setBit(&currentExpandedBits, nodeIndex)
+            frontierCount += extra
+            for child in childStart..<(childStart + childCount) {
+                let childNode = archive.nodes[child]
+                let grandChildCount = Int(childNode.childCount)
+                let grandChildStart = Int(childNode.childStart)
+                let childHasChildren = grandChildCount > 0
+                    && grandChildStart >= 0
+                    && grandChildStart + grandChildCount <= archive.nodes.count
+                if childHasChildren {
+                    let metrics = nodeMetrics(child, scoring: scoring)
+                    heap.push(
+                        child,
+                        prioritySquared: metrics.prioritySquared,
+                        distanceSquared: metrics.distanceSquared
+                    )
+                } else {
+                    // Leaf children are final once the parent expands; emit
+                    // them directly to avoid ~1.5M heap pushes/pops at 2M.
+                    builder.emit(
+                        nodeIndex: child,
+                        node: childNode,
+                        distanceSquared: viewDistanceSquared(child, scoring: scoring),
+                        isCoarse: false
+                    )
                 }
             }
         }
 
+        swap(&previousExpandedBits, &currentExpandedBits)
         swap(&builder.entries, &cutEntries)
         swap(&builder.depths, &cutDepths)
         return CutResult(
@@ -1041,12 +1139,13 @@ nonisolated final class SplatStreamer: @unchecked Sendable {
         camera: SplatCamera,
         model: simd_float4x4,
         cache: [Int: SplatChunkGPU],
-        frustum: SplatFrustumCuller?
+        frustum: SplatFrustumCuller?,
+        budget: Int
     ) -> CutResult {
         lock.lock()
         let residentNow = resident
-        let budgetNow = budget
         lock.unlock()
+        let budgetNow = max(1, budget)
         var order: [(index: Int, distance: Float)] = []
         order.reserveCapacity(archive.chunks.count)
         for (index, chunk) in archive.chunks.enumerated() {
@@ -1066,14 +1165,13 @@ nonisolated final class SplatStreamer: @unchecked Sendable {
         for (index, chunk) in cache where index < chunkLookup.count {
             chunkLookup[index] = chunk
         }
-        let column0 = model.columns.0
-        let column1 = model.columns.1
-        let column2 = model.columns.2
-        let originX = model.columns.3.x - camera.position.x
-        let originY = model.columns.3.y - camera.position.y
-        let originZ = model.columns.3.z - camera.position.z
-        let modelScale = simd_length(model.columns.0.xyz)
-        let radiusScale = modelScale * camera.pixelScale
+        let scoring = CutScoring(
+            viewModel: camera.viewMatrix * model,
+            projection: camera.projectionMatrix,
+            modelScale: simd_length(model.columns.0.xyz),
+            pixelScale: camera.pixelScale,
+            orthographic: abs(camera.projectionMatrix.columns.3.w) > 0.5
+        )
         cutEntries.removeAll(keepingCapacity: true)
         cutDepths.removeAll(keepingCapacity: true)
         if cutEntries.capacity < budgetNow {
@@ -1104,12 +1202,7 @@ nonisolated final class SplatStreamer: @unchecked Sendable {
             for nodeIndex in chunk.base..<end {
                 if builder.selectedCount >= budgetNow { break }
                 let node = archive.nodes[nodeIndex]
-                let metrics = nodeMetrics(
-                    nodeIndex,
-                    column0: column0, column1: column1, column2: column2,
-                    originX: originX, originY: originY, originZ: originZ,
-                    radiusScale: radiusScale
-                )
+                let metrics = nodeMetrics(nodeIndex, scoring: scoring)
                 builder.emit(
                     nodeIndex: nodeIndex,
                     node: node,

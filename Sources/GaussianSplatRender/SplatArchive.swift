@@ -287,21 +287,24 @@ nonisolated final class SplatArchive: @unchecked Sendable {
                     centers[local * 3 + 1],
                     centers[local * 3 + 2]
                 )
-                // gaussian-splat-lite's RAD builder writes the LOD size as
-                // 2 * max(scale) * opacityRadius(opacity). Stored alpha above
-                // 1 is the compressed merged opacity; its opacityRadius is
-                // exactly the wide-kernel shape (1 + 4 * (alpha - 1)).
-                let maxScale = max(
-                    scales[local * 3],
-                    max(scales[local * 3 + 1], scales[local * 3 + 2])
-                )
+                // gaussian-splat-lite's RAD runtime scores LOD nodes with
+                // 2 * mean(|scale axis|) * opacityRadius(opacity); it moved
+                // from max-scale because stretched splats otherwise dominate
+                // refinement. Stored alpha above 1 is the compressed merged
+                // opacity; its opacityRadius is exactly the wide-kernel shape
+                // (1 + 4 * (alpha - 1)).
+                let meanScale = (
+                    abs(scales[local * 3])
+                        + abs(scales[local * 3 + 1])
+                        + abs(scales[local * 3 + 2])
+                ) / 3
                 let rawAlpha = alpha[local]
                 let opacityRadius: Float = rawAlpha > 1
                     ? 1 + 4 * min(rawAlpha - 1, 1)
                     : 1
                 nodes[index] = SplatNode(
                     center: c,
-                    radius: max(2 * maxScale * opacityRadius, 1e-6),
+                    radius: max(2 * meanScale * opacityRadius, 1e-6),
                     childStart: UInt32(clamping: childStarts[local]),
                     childCount: UInt16(clamping: childCounts[local]),
                     chunkIndex: UInt16(clamping: chunkIndex)
