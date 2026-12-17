@@ -104,19 +104,39 @@ nonisolated struct SplatFrustumCuller {
     }
 }
 
-/// Tunables for the view-aware LoD cut. The weights mirror
-/// gaussian-splat-lite's RAD lod tree scoring: full priority inside the
-/// viewport, a taper to 5% off-screen, and 5% behind the camera, with a small
-/// foveal falloff inside the viewport so the viewed object refines first.
+/// Tunables for the view-aware LoD cut. Full priority inside the viewport
+/// with a small foveal falloff so the viewed object refines first. Off-screen
+/// and behind-camera nodes keep a 1% weight: with the 1 px refinement
+/// threshold that bounds their raw projected radius to 100 px instead of the
+/// 20 px produced by GSL's 5% floor, which otherwise spends hundreds of
+/// thousands of frontier entries refining geometry the wearer cannot see.
+/// Far geometry uses a coarser screen-space threshold: beyond 4 m the
+/// threshold rises linearly to 80 px near 162 m, so background forest/sky
+/// subtrees stop at merged coarse splats instead of expanding every leaf
+/// while nodes within 4 m keep the 1 px detail threshold. The viewport is
+/// the rate-mapped render target (~5087x4081 on Vision Pro), so the far cap
+/// is larger than the physical display resolution.
 private enum CutPriority {
-    static let outsideWeight: Float = 0.05
+    static let outsideWeight: Float = 0.01
     static let outsideTaper: Float = 0.5
     static let foveaEdgeWeight: Float = 0.6
     static let pixelThreshold: Float = 1.0
+    static let farThresholdStart: Float = 4
+    static let farThresholdSlope: Float = 0.5
+    static let farThresholdMax: Float = 80
     static let hysteresis: Float = 0.05
     static let coarseFraction: Float = 0.05
     static let minimumCoarseSplats = 4096
     static let maximumCoarseSplats = 32768
+
+    /// Refinement pixel threshold at a given view-space distance. Near nodes
+    /// keep the base 1 px budget; distant nodes tolerate progressively larger
+    /// projected sizes up to the cap.
+    @inline(__always)
+    static func threshold(atDistance distance: Float) -> Float {
+        let ramp = 1 + max(0, distance - farThresholdStart) * farThresholdSlope
+        return pixelThreshold * min(farThresholdMax, ramp)
+    }
 }
 
 /// Per-build matrices and scale for projected-size scoring in object space.
@@ -249,13 +269,16 @@ nonisolated final class SplatStreamer: @unchecked Sendable {
     /// early clip rejection already discards these splats for much less, so the
     /// default stays off. Pass `--frustum-cull` to experiment on device.
     private let frustumCullingEnabled = CommandLine.arguments.contains("--frustum-cull")
-    private var lastBuiltCount = 0
 
     /// A moving camera does not need a new cut and sort every display frame.
     /// 12 Hz is responsive for walk-in scenes and leaves the render thread and
     /// GPU the memory bandwidth they need.
     private let minimumBuildInterval: CFTimeInterval = 0.083
     private let moveThresholdSquared: Float = 0.05 * 0.05
+    /// Rebuild the view-weighted cut once the head has turned about 2°.
+    /// Smaller gaze shifts reuse the published frame while a still head
+    /// never rebuilds; larger turns refresh the cut at the cadence above.
+    private static let turnRebuildCosine: Float = 0.9994
     /// Radial distance is stable but not the true rasterization order.
     /// View-depth matches the perspective camera's back-to-front order.
     private let sortByViewDepth = CommandLine.arguments.contains("--sort-view-depth")
@@ -362,21 +385,16 @@ nonisolated final class SplatStreamer: @unchecked Sendable {
         lastRequestedCamera = camera
         let moved = simd_distance_squared(camera.position, lastBuildPosition)
             > moveThresholdSquared
-        // View-depth order changes with head rotation. Only the all-leaves
-        // fast path can afford to re-sort on turns; mid-budget tree cuts stay
-        // on the rotation-invariant radial order.
-        let leafCapable = lastBuiltCount >= archive.leafEntries.count
-            && chunks.count >= archive.chunks.count
-        let turned = sortByViewDepth
-            && leafCapable
-            && simd_dot(camera.forward, lastBuildForward) < 0.9995
+        // The view-weighted cut changes with gaze even when the wearer stays
+        // in place, so pure head rotation must rebuild it. Radial depth order
+        // stays rotation-invariant unless `--sort-view-depth` is set; either
+        // way the rebuild publishes the new frontier from the latest camera.
+        let turned = simd_dot(camera.forward, lastBuildForward)
+            < Self.turnRebuildCosine
         guard forceRebuild || deferredRebuild || moved || turned else {
             lock.unlock()
             return
         }
-        // The all-leaves fast path makes even a 2M rebuild cheap enough to
-        // run at the normal cadence. Frequent re-sorting matters more than
-        // the cut itself when the head is moving through dense splats.
         let now = CACurrentMediaTime()
         guard now - lastBuildTime >= minimumBuildInterval else {
             lock.unlock()
@@ -638,7 +656,6 @@ nonisolated final class SplatStreamer: @unchecked Sendable {
         lastBuildPosition = camera.position
         lastBuildForward = camera.forward
         lastBuildTime = now
-        lastBuiltCount = count
         // Touch the LRU line for every chunk used by this cut, then trim
         // anything the new cut no longer references.
         for chunk in usedChunks { lastUsed[chunk] = buildTick }
@@ -773,9 +790,9 @@ nonisolated final class SplatStreamer: @unchecked Sendable {
     /// Weighted projected pixel size and squared view distance for a node.
     /// The node centre is transformed through view*model and the projection
     /// inline, avoiding a full 4x4 multiply with a temporary vector per
-    /// frontier node. Visibility follows gaussian-splat-lite: full priority
-    /// inside the viewport, a taper to 5% off-screen, and 5% behind the
-    /// camera; a small foveal falloff favours the viewed centre.
+    /// frontier node. Visibility: full priority inside the viewport, a taper
+    /// to 1% off-screen, and 1% behind the camera; a small foveal falloff
+    /// favours the viewed centre.
     @inline(__always)
     private func nodeMetrics(
         _ index: Int,
@@ -1019,13 +1036,18 @@ nonisolated final class SplatStreamer: @unchecked Sendable {
         }
 
         // Phase 2: view-prioritised refinement under the remaining budget.
-        let thresholdSquared = CutPriority.pixelThreshold * CutPriority.pixelThreshold
+        // The pixel threshold grows with distance so distant background
+        // subtrees stay at merged coarse splats instead of expanding to every
+        // leaf, while nodes near the viewed subject keep the 1 px threshold.
         let hysteresis = CutPriority.hysteresis
-        let lowStop = thresholdSquared * (1 - hysteresis) * (1 - hysteresis)
-        let highRefine = thresholdSquared * (1 + hysteresis) * (1 + hysteresis)
 
         while let item = heap.pop() {
             let nodeIndex = Int(item.node)
+            let distance = sqrt(max(item.distanceSquared, 0))
+            let threshold = CutPriority.threshold(atDistance: distance)
+            let thresholdSquared = threshold * threshold
+            let lowStop = thresholdSquared * (1 - hysteresis) * (1 - hysteresis)
+            let highRefine = thresholdSquared * (1 + hysteresis) * (1 + hysteresis)
             let node = archive.nodes[nodeIndex]
             let childCount = Int(node.childCount)
             let childStart = Int(node.childStart)
