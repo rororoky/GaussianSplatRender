@@ -141,17 +141,29 @@ RAD scenes are cut in two phases under a strict visible-splat budget:
 2. **View-aware refinement.** The cover seeds a priority queue scored by
    viewport-weighted projected pixel size: `pixelRadius × visibilityWeight`.
    Viewport pixels get full priority with a mild foveal falloff (centre 1.0 to
-   edge 0.6); off-screen nodes taper to 5% and nodes behind the camera get 5%.
+   edge 0.6); off-screen nodes taper to 1% and nodes behind the camera get 1%,
+   so they stop refining once their raw projected radius exceeds 100 px.
    `model × view × projection` is evaluated inline per node, and `pixelScale`
-   uses the larger of the x/y projection scales. Nodes refine while the
-   weighted size exceeds 1 px, the children fit the remaining budget, and all
-   child chunks are resident. Leaf children are emitted directly; the removed
-   all-leaves fast path no longer bypasses view selection at high budgets.
+   uses the larger of the x/y projection scales from the rate-mapped render
+   viewport (for example ~5087×4081 on Vision Pro, not the physical texture
+   size). Nodes refine while the weighted size exceeds a distance-dependent
+   pixel threshold: 1 px within 4 m, rising linearly by 0.5 px/m to a cap of
+   80 px near 162 m. Distant background forest/sky therefore stops at merged
+   coarse splats while the nearby subject keeps dense leaf detail. Children
+   must fit the remaining budget and all child chunks must be resident; leaf
+   children are emitted directly and the removed all-leaves fast path no longer
+   bypasses view selection at high budgets.
 
 The queue uses 1024 size buckets (4 per float exponent, ~9% precision), a 5%
-refinement hysteresis band based on the previous cut, and a hard budget. Node
-radius uses `2 × mean(|scale axes|) × opacityRadius`, matching
-gaussian-splat-lite's current RAD scoring.
+refinement hysteresis band evaluated against each node's distance threshold,
+and a hard budget. Node radius uses `2 × mean(|scale axes|) × opacityRadius`,
+matching gaussian-splat-lite's current RAD scoring.
+
+`update(camera:)` rebuilds the view-weighted cut when the camera moves more than
+5 cm, when the head turns more than about 2° (forward dot below 0.9994), or when
+the budget, scene model or resident chunks change. Builds are limited to roughly
+12 Hz and pending requests keep only the latest camera. Radial depth ordering
+remains rotation-invariant unless `--sort-view-depth` is passed.
 
 ## Shaders
 
@@ -165,13 +177,15 @@ the package resource bundle. The renderer loads it with
 Splat rendering in this package is fill-rate bound: the offscreen benchmark in
 `Experiments/GPUWorkloadBench` measured the vertex stage at ~7-15% of the frame
 at 700k-2M splats, while transparent fragment blending over quad coverage
-dominates. With the view-aware tree cut, Vision Pro Release logs show roughly
-25-46 ms frame intervals at 700k (43-81 ms GPU, 40-66 ms cut) and 56-107 ms
-frame intervals at 2M (108-154 ms GPU, 140-175 ms tree cut, 9-20 fps).
-High-load frame intervals mean Compositor Services late-latching/reprojection
-can briefly expose clear colour (black in full immersion) in newly visible
-screen regions during fast camera motion until the next full frame completes;
-that is a frame-latency effect, not a cut coverage miss.
+dominates. With the view-aware tree cut and distance-scaled threshold, current
+Vision Pro Release logs at the default 2M request facing the shrine show
+roughly 1.1-1.2M selected splats; the tree cut takes ~75-107 ms and frames run
+at ~45-56 ms (~94-107 ms GPU, 18-22 fps). At 700k the budget binds earlier and
+the frame cadence is substantially shorter (roughly 25-46 ms in earlier runs). High-load
+frame intervals mean Compositor Services late-latching/reprojection can briefly
+expose clear colour (black in full immersion) in newly visible screen regions
+during fast camera motion until the next full frame completes; that is a
+frame-latency effect, not a cut coverage miss.
 
 `SplatQualityGovernor` is **opt-in** (`--adaptive`, or selectively
 `--adaptive-quality` / `--adaptive-budget`). By default it is disabled, so the
