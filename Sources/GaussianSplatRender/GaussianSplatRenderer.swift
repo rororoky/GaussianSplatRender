@@ -62,7 +62,9 @@ struct GaussianSplatLayerConfiguration: CompositorLayerConfiguration {
         // drawable.encodePresent(commandBuffer:). The Metal 4 path uses a
         // layer-owned MTL4 queue and a different present call.
         if #available(visionOS 26.0, *) {
+            #if !targetEnvironment(simulator)
             configuration.supportsMTL4 = false
+            #endif
             // Opt-in render-scale trade-off for fill-rate-bound captures.
             // This is the layer's max quality (texture allocation), not the
             // runtime cp_layer_renderer_set_render_quality call. Never raise
