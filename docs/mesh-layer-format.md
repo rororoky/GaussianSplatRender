@@ -214,7 +214,8 @@ layout validation.
   trailing bytes, etc.
 - `.invalidIndex(detail)` — index buffer references a vertex ≥ `vertexCount`.
 - `.invalidReference(detail)` — submesh/material texture or material references
-  out of range, invalid texture path, empty texture path.
+  out of range, invalid texture path, empty texture path, or an out-of-range
+  texture index passed to `validatedTextureURL`.
 - `.missingTexture(path)` — referenced texture file not found (only with
   `textureBaseURL` or `validateTexturesExist(relativeTo:)`).
 - `.textureEscapesBaseURL(path)` — a texture path resolves through symlinks to

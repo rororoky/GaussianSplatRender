@@ -327,7 +327,7 @@ Progressive immersion is requested through configuration before opening:
 viewer.updateConfiguration {
     $0.compositor.progressiveImmersion = true
 }
-ImmersiveSpace(id: "ProgressiveShrineMetalSpace") {
+ImmersiveSpace(id: "ProgressiveSpace") {
     GaussianSplatCompositorContent(session: viewer.session)
 }
 .immersionStyle(selection: .constant(.progressive), in: .progressive)

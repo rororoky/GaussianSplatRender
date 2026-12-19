@@ -175,9 +175,15 @@ final class GaussianSplatMeshResources {
         let stencilFormat = environment.stencilFormat
         let sampleCount = environment.sampleCount
         let maxVertexAmplificationCount = environment.maxVertexAmplificationCount
+        var failures: [String] = []
         func report(_ message: String) {
             logger.error(message)
-            onFailure(message)
+            failures.append(message)
+        }
+        defer {
+            if !failures.isEmpty {
+                onFailure(failures.joined(separator: "; "))
+            }
         }
 
         do {

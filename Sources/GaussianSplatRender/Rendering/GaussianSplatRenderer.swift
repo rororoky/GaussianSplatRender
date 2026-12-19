@@ -86,10 +86,14 @@ nonisolated final class GaussianSplatRenderer: @unchecked Sendable {
         Task { @MainActor in onStatus(text) }
     }
 
-    private func reportError(_ text: String) {
-        logger.error(text)
+    private func forwardError(_ text: String) {
         let onError = onError
         Task { @MainActor in onError(text) }
+    }
+
+    private func reportError(_ text: String) {
+        logger.error(text)
+        forwardError(text)
     }
 
     private func closed() {
@@ -192,19 +196,18 @@ nonisolated final class GaussianSplatRenderer: @unchecked Sendable {
             return
         }
 
-        let onError = onError
         let meshResources = GaussianSplatMeshResources.make(
             composition: meshComposition,
             environment: resources.resourceEnvironment,
             logger: logger,
-            onFailure: { message in
-                Task { @MainActor in onError(message) }
+            onFailure: { [weak self] message in
+                self?.forwardError(message)
             }
         )
         if !meshComposition.meshLayers.isEmpty && meshResources == nil {
-            let message = "mesh draw disabled: GPU setup failed for \(meshComposition.meshLayers.count) registered layers"
-            logger.error(message)
-            Task { @MainActor in onError(message) }
+            logger.error(
+                "mesh draw disabled: GPU setup failed for \(meshComposition.meshLayers.count) registered layers"
+            )
         }
 
         let host = GaussianSplatEffectHost(effects: effects, logger: logger)

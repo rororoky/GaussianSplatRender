@@ -149,11 +149,6 @@ final class GaussianSplatFrameEncoder {
         depthTexture: MTLTexture?,
         frameResidencySet: MTLResidencySet?
     ) {
-        let portalContext: LayerRenderer.Drawable.RenderContext? = resources.usesPortalMask
-            ? request.drawable.addRenderContext(commandBuffer: request.commandBuffer)
-            : nil
-        request.retention.portalContext = portalContext
-
         if request.post.isEnabled, !postSetupFailed {
             // Deliberately keep the layer's native drawable colour format so
             // scene pipelines compiled for the drawable stay valid.
@@ -170,7 +165,6 @@ final class GaussianSplatFrameEncoder {
                     request,
                     firstColor: firstColor,
                     depthTexture: depthTexture,
-                    portalContext: portalContext,
                     post: existing,
                     frameResidencySet: frameResidencySet
                 )
@@ -192,7 +186,6 @@ final class GaussianSplatFrameEncoder {
                     request,
                     firstColor: firstColor,
                     depthTexture: depthTexture,
-                    portalContext: portalContext,
                     post: created,
                     frameResidencySet: frameResidencySet
                 )
@@ -208,7 +201,6 @@ final class GaussianSplatFrameEncoder {
             request,
             firstColor: firstColor,
             depthTexture: depthTexture,
-            portalContext: portalContext,
             frameResidencySet: frameResidencySet
         )
     }
@@ -247,7 +239,6 @@ final class GaussianSplatFrameEncoder {
         _ request: GaussianSplatFrameEncodeRequest,
         firstColor: MTLTexture,
         depthTexture: MTLTexture?,
-        portalContext: LayerRenderer.Drawable.RenderContext?,
         post: GaussianSplatPostResources,
         frameResidencySet: MTLResidencySet?
     ) {
@@ -282,6 +273,10 @@ final class GaussianSplatFrameEncoder {
             }
         }
         request.retention.portalStencilTexture = compositeStencil
+        let portalContext: LayerRenderer.Drawable.RenderContext? = resources.usesPortalMask
+            ? drawable.addRenderContext(commandBuffer: commandBuffer)
+            : nil
+        request.retention.portalContext = portalContext
 
         if let frameResidencySet {
             var allocations: [any MTLAllocation] = []
@@ -607,7 +602,6 @@ final class GaussianSplatFrameEncoder {
         _ request: GaussianSplatFrameEncodeRequest,
         firstColor: MTLTexture,
         depthTexture: MTLTexture?,
-        portalContext: LayerRenderer.Drawable.RenderContext?,
         frameResidencySet: MTLResidencySet?
     ) {
         let commandBuffer = request.commandBuffer
@@ -695,6 +689,10 @@ final class GaussianSplatFrameEncoder {
                 ? .dontCare
                 : .store
         }
+        let portalContext: LayerRenderer.Drawable.RenderContext? = resources.usesPortalMask
+            ? drawable.addRenderContext(commandBuffer: commandBuffer)
+            : nil
+        request.retention.portalContext = portalContext
         pass.rasterizationRateMap = drawable.rasterizationRateMaps.first
         pass.renderTargetArrayLength = views.count
 
