@@ -20,13 +20,185 @@ Supported scene formats today:
 loader/source factory without changing `GaussianSplatRenderConfiguration` or
 the renderer loop.
 
+## Mesh layer assets
+
+Generic environment mesh layers load from the versioned `GMSL` v1 binary
+(`.gmsl`, documented in [`docs/mesh-layer-format.md`](docs/mesh-layer-format.md)):
+
+```swift
+let layer = try GaussianMeshLayer.load(from: assetURL, textureBaseURL: resourceRoot)
+// layer.vertices, .indices, .submeshes, .materials, .textures, .vertexSway, .bounds
+```
+
+The format carries positions, UVs, optional linear RGBA vertex colors,
+triangle indices, contiguous multi-material submeshes, a material table
+(`unlit`, `emissive`/HDR, `additive`, `alpha` flags with linear RGBA color and
+optional UV scroll), a relative-path texture table with wrap modes, and
+optional vertex-sway parameters. Malformed, truncated, unsupported-version or
+bad-reference inputs throw typed `GaussianMeshLayerError` values.
+
+### Staged mesh rendering
+
+Mesh layers are generic: the package assigns no theme assets or paths. Load a
+layer, choose its fixed stage, and register it on the session before opening
+the immersive space:
+
+```swift
+let backgroundLayer = try GaussianSplatMeshLayerRegistration.load(
+    from: backgroundURL,             // .gmsl
+    stage: .background,              // far/background Mesh stage
+    textureBaseURL: resourceRoot
+)
+let foregroundLayer = try GaussianSplatMeshLayerRegistration.load(
+    from: foregroundURL,
+    stage: .foreground,              // foreground Mesh stage
+    textureBaseURL: resourceRoot,
+    transform: foregroundTransform   // asset-local -> scene-local
+)
+let emissiveProp = try GaussianSplatMeshLayerRegistration.load(
+    from: propURL,
+    stage: .foreground,
+    textureBaseURL: resourceRoot,
+    transform: propTransform,
+    emissivePulse: GaussianMeshEmissivePulse( // optional, nil = unchanged
+        amplitude: 0.25,             // clamped 0...1
+        frequencyHz: 0.35,
+        phase: 0                     // phase 0 = neutral baseline at t = 0
+    )
+)
+try session.setMeshLayers([foregroundLayer, backgroundLayer, emissiveProp])
+// resolved into fixed stage order
+```
+
+- **Fixed stage order:** `GaussianSplatSceneStage.drawOrder` is
+  `backgroundMesh -> subjectSplat -> foregroundMesh -> overlay -> hud`.
+  `GaussianSplatSceneComposition` resolves registrations in any input order
+  into that order, preserving registration order within a stage. It rejects
+  empty names, non-finite transforms and textured layers without a
+  `textureBaseURL`. `GaussianSplatSession.setMeshLayers(_:)` validates and
+  stores the composition and logs a concise registration summary; existing
+  `GaussianSplatEffect` placement semantics are unchanged.
+- **Draw order per pass:** constant depth plane -> background Mesh layers ->
+  existing background effects -> unsplit scene-depth effects -> splat stream
+  (interleaved with scene-depth effects) -> foreground Mesh layers ->
+  foreground effects/overlays -> HUD. Stages are never depth-interleaved;
+  Mesh layers are double-sided (`cullMode = .none`) and draw with the portal
+  stencil compare-equal depth state without writing depth, so the constant
+  depth proxy stays intact in both the direct and offscreen post scene passes.
+- **Materials:** output is unlit linear
+  `texture (sRGB -> linear) * vertex color * material color`. Material flags
+  choose opaque, premultiplied alpha or additive blending
+  (`additive` + `alpha` is rejected by the decoder). RGB above `1.0` linear
+  is passed through untouched for HDR emissive elements into HDR targets
+  (`RGBA16Float` on device; simulator's native LDR color format clamps as
+  expected).
+- **Animation:** only configured parameters animate. Per-material
+  `uvScrollVelocity` offsets UVs by `velocity * frameTime`; layer
+  `vertexSway` offsets local XZ by
+  `sin(time * speed + (x + z) * frequency + phase) * amplitude * weight`
+  with `weight = clamp(uv.y, 0, 1)`.
+- **Animation gating:** `GaussianSplatRenderConfiguration.meshAnimation`
+  (`GaussianSplatMeshAnimationConfiguration`, `isEnabled` default `true`)
+  gates all time-driven Mesh-layer animation. The renderer reads the current
+  configuration snapshot every frame, so live
+  `session.updateConfiguration { $0.meshAnimation.isEnabled = false }` works.
+  When disabled, every Mesh layer receives a frozen animation time of `0`
+  (UV scroll stops, vertex sway evaluates its static `t = 0` pose and an
+  emissive pulse freezes at its phase). Splats, effects, post-processing and
+  HUD keep their own animation time and are unaffected.
+- **Emissive pulse:** optional per-registration
+  `GaussianMeshEmissivePulse` applies only to materials carrying the
+  `.emissive` flag. Linear RGB is multiplied by
+  `max(1 + amplitude * sin(2π * frequencyHz * t + phase), 0)` before any
+  premultiplied-alpha multiplication; alpha and blend behavior are unchanged.
+  `amplitude` is clamped to `0...1` (non-finite becomes `0`), `frequencyHz`
+  is clamped to `>= 0` and `phase` is finite (non-finite values default to
+  `0`); `GaussianSplatSceneComposition` normalizes the descriptor. The scale
+  stays in `0...2`; with `phase == 0` the frozen `t = 0` baseline is exactly
+  `1.0`, and `nil` (default) skips the pulse entirely so output is unchanged.
+- **Layouts and residency:** layered/progressive draws use vertex
+  amplification with `[[amplification_id]]` per-eye uniforms and never emit
+  explicit render-target/viewport indices; dedicated/full-immersion draws
+  each eye in its own pass. On device layered sessions all mesh buffers,
+  textures and pipelines are added to the per-frame `MTLResidencySet`;
+  simulator keeps skipping residency sets. Setup failures are logged once
+  through the injected `SplatLogger` and the affected layer is omitted
+  without stopping the renderer.
+
+## Lightweight post-processing
+
+Optional layered/progressive post is configured through
+`GaussianSplatRenderConfiguration.post`
+(`GaussianSplatPostConfiguration`, disabled by default). When disabled the
+direct drawable path is unchanged; `GaussianSplatRenderConfiguration.validated()`
+clamps every tunable and replaces non-finite values with defaults:
+
+```swift
+session.updateConfiguration {
+    $0.post.isEnabled = true
+    $0.post.exposure = 1.0            // clamped 0.1...4
+    $0.post.bloomThreshold = 1.0      // clamped 0...8 (linear HDR)
+    $0.post.bloomIntensity = 0.45     // clamped 0...3
+    $0.post.contrast = 1.0            // clamped 0.5...2
+    $0.post.saturation = 1.0          // clamped 0...2
+    $0.post.fogDensity = 0.012        // clamped 0...0.2 per metre
+    $0.post.fogColor = SIMD3(0.42, 0.48, 0.58) // linear RGB, clamped 0...4
+}
+```
+
+- **Path:** layered/progressive frames render scene layers (`backgroundMesh`,
+  effects, subject splats, foreground mesh and overlays) to per-eye offscreen
+  colour/depth textures, run a three-level half/quarter/eighth-resolution
+  bloom pyramid, then composite bloom + exposure + ACES-style tonemapping,
+  contrast/saturation grading and view-distance fog back into the drawable.
+  Dedicated/full-immersion layers stay on the direct path; requesting post
+  there logs a one-time warning and is ignored.
+- **Formats:** offscreen colour uses the layer's native colour format:
+  `RGBA16Float` on device where available (HDR emissive layers above 1.0 feed
+  bloom), falling back to the simulator's native LDR format. Scene colour,
+  depth, stencil, bloom levels and post pipelines are sized and compiled for
+  the same sample count and depth/stencil formats as the scene pipelines.
+  MSAA textures are allocated once, owned by the post resources (combined
+  depth/stencil formats alias one texture for both attachments), preferred
+  `.memoryless` and excluded from residency; only non-memoryless resources are
+  registered. The offscreen scene pass uses the same portal stencil compare
+  value as the direct path and keeps the direct depth contract: with the
+  constant depth proxy enabled, Mesh layers and splats do not write offscreen
+  depth, so distance fog is evaluated at the proxy/focus-plane depth; with the
+  proxy disabled, splats write per-pixel depth for fog. The compositor's
+  constant depth proxy is still written into the drawable pass for
+  late-latching.
+- **Portal protocol:** the final composite owns the drawable render context
+  (`addRenderContext`), draws the portal mask with `drawMaskOnStencilAttachment`
+  (value/reference 200), resets viewports/amplification/depth state afterwards,
+  then writes the depth proxy and HUD before `endEncoding(commandEncoder:)`;
+  presentation is encoded by the renderer before `commit`. Fullscreen post
+  shaders select per-eye slices with `[[amplification_id]]` and never emit
+  render-target/viewport indices.
+- **Foveation and fullscreen passes:** the offscreen scene pass attaches the
+  drawable's rasterization rate map and renders in logical screen space, but
+  its outputs are physical-layout textures. Bloom and composite are fullscreen
+  passes that copy physical pixels one-to-one: they must not attach the rate
+  map, must use physical-size viewports, and sample the physical textures with
+  their linear screen UVs. Leaving a rate map attached (or applying a second
+  screen-to-physical mapping) double-warps the image and breaks binocular
+  fusion.
+- **HUD:** drawn directly into the drawable after the post composite, so bloom,
+  tonemapping and fog do not soften or tint interface text.
+- **Residency and diagnostics:** offscreen scene, depth/stencil, bloom textures
+  and post pipelines join the per-frame layered `MTLResidencySet` on device
+  (simulator keeps skipping residency sets). Setup logs one concise enabled
+  summary (`workingFormat`, HDR flag, size, eyes, samples, bloom levels);
+  failures are logged once via the injected logger and fall back to the direct
+  layered path.
+
 ## Module layout
 
 The package builds two targets:
 
 | Target | Responsibility |
 |---|---|
-| `GaussianSplatCore` | Scene models, RAD/PLY loaders, GPU splat layout and buffers, radix index sort, streaming LOD cut, frame publisher, placement math, quality governor, thread-safe stats/logger. Uses `package` access and has no Compositor/SwiftUI/ARKit/CommandLine dependency. |
+| `GaussianSplatCore` | Scene models, RAD/PLY/GMSL loaders and validation, GPU splat layout and buffers, radix index sort, streaming LOD cut, frame publisher, placement math, quality governor, thread-safe stats/logger. Uses `package` access and has no Compositor/SwiftUI/ARKit/CommandLine dependency. |
 | `GaussianSplatRender` | Public app-facing API, session/configuration, Compositor Services + Metal renderer, effect host, pass encoder, CompositorContent, SwiftUI adapter, HUD and Metal shaders. Apps keep importing `GaussianSplatRender`. |
 
 ## Public interface
@@ -81,7 +253,8 @@ A convenience initializer keeps the common
 `init(detailBudget:maxGaussianStdDev:constantDepthProxy:placement:)` form.
 `validated()` centralizes bounds: detail budget `1...2_000_000`, Gaussian
 standard deviation `1.5...2.8284271`, render quality `0.3...1.0`, fixed
-interior eye height `0...5`.
+interior eye height `0...5`. `meshAnimation` defaults to enabled; disable it
+to freeze Mesh-layer animation at time `0`.
 
 The package does **not** read `CommandLine.arguments`. App launch/debug flags
 (`--detail-budget`, `--adaptive`, `--frustum-cull`, `--sort-view-depth`,
@@ -101,6 +274,7 @@ let scene = try GaussianSplatScene(radURL: radURL)
 session.load(scene, scopedURL: nil)
 session.apply(configuration)
 session.setEffects(effects)
+try session.setMeshLayers(meshLayers) // fixed backgroundMesh -> foregroundMesh order
 ```
 
 Useful members:
@@ -111,6 +285,9 @@ Useful members:
   (`current()`, `reset()`), no global singleton.
 - `session.hud: GaussianSplatHUDOverlay` — per-session head-following HUD
   texture/layout provider.
+- `session.meshComposition` / `session.meshLayers` — validated Mesh-layer
+  registrations resolved into fixed stage order; set through
+  `setMeshLayers(_:)` or `setMeshComposition(_:)` before opening the space.
 - `session.onUpdate` / `session.onRendererClosed` — main-actor change hooks.
 - `session.updateConfiguration { $0.quality.detailBudget = ... }` — validated
   configuration mutation; settings are applied atomically.
@@ -137,7 +314,7 @@ Progressive immersion is requested through configuration before opening:
 viewer.updateConfiguration {
     $0.compositor.progressiveImmersion = true
 }
-ImmersiveSpace(id: "ProgressiveShrineMetalSpace") {
+ImmersiveSpace(id: "ProgressiveMetalSpace") {
     GaussianSplatCompositorContent(session: viewer.session)
 }
 .immersionStyle(selection: .constant(.progressive), in: .progressive)
@@ -280,7 +457,9 @@ they now also produce scene-depth split counts through the shared publisher.
 inside the package resource bundle. The renderer loads it with
 `device.makeDefaultLibrary(bundle: Bundle.module)`. GPU structs are validated
 against their Metal layout at resource creation (`SplatGPU` 36 bytes,
-`ChunkedSplatIndex` 8 bytes, `GPUChunkInfo` 32 bytes).
+`ChunkedSplatIndex` 8 bytes, `GPUChunkInfo` 32 bytes). Mesh GPU structs are
+validated the same way: vertex 48 bytes, per-eye uniforms 96 bytes (array 192
+bytes) and material uniforms 48 bytes (`color`, `uvScroll`, `emissivePulse`).
 
 ## Performance and adaptive quality
 
@@ -288,7 +467,7 @@ Splat rendering in this package is fill-rate bound: the offscreen benchmark in
 `Experiments/GPUWorkloadBench` measured the vertex stage at ~7-15% of the frame
 at 700k-2M splats, while transparent fragment blending over quad coverage
 dominates. With the view-aware tree cut and distance-scaled threshold, current
-Vision Pro Release logs at the default 2M request facing the shrine show
+Vision Pro Release logs at the default 2M request facing the scene show
 roughly 1.1-1.2M selected splats; the tree cut takes ~75-107 ms and frames run
 at ~45-56 ms (~94-107 ms GPU, 18-22 fps). At 700k the budget binds earlier and
 the frame cadence is substantially shorter (roughly 25-46 ms in earlier runs).
@@ -334,8 +513,9 @@ xcodebuild -project ../VisionSplatAR/VisionSplatAR.xcodeproj \
 ```
 
 Tests cover radix sorting (serial and parallel), placement bounds/solver,
-RAD codec primitives and path-escape rejection, quality governor behavior and
-public configuration validation.
+RAD codec primitives and path-escape rejection, GMSL mesh-layer decoding and
+validation, mesh stage composition/validation and GPU layout strides, quality
+governor behavior and public configuration/post validation.
 
 ## Adding it to another target
 

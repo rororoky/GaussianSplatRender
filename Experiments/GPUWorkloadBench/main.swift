@@ -30,7 +30,7 @@ func pad(_ text: String, _ width: Int) -> String {
 // MARK: - Arguments
 
 struct Options {
-    var scenePath: String = "/Users/tommy/Development/VisionSplatAR/VisionSplatAR/Resources/Gallery/refined.rad"
+    var scenePath: String = "../VisionSplatAR/VisionSplatAR/Resources/Gallery/refined.rad"
     var budgets: [Int] = [700_000, 1_200_000, 2_000_000]
     var width: Int = 1830
     var height: Int = 1600

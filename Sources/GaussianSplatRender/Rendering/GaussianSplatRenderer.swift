@@ -23,6 +23,7 @@ nonisolated final class GaussianSplatRenderer: @unchecked Sendable {
     private let settings: GaussianSplatRenderSettings
     private let navigation: GaussianSplatNavigationController
     private let effects: [any GaussianSplatEffect]
+    private let meshComposition: GaussianSplatSceneComposition
     private let stats: GaussianSplatStats
     private let hud: GaussianSplatHUDOverlay
     private let logger: SplatLogger
@@ -47,6 +48,7 @@ nonisolated final class GaussianSplatRenderer: @unchecked Sendable {
         settings: GaussianSplatRenderSettings,
         navigation: GaussianSplatNavigationController,
         effects: [any GaussianSplatEffect] = [],
+        meshComposition: GaussianSplatSceneComposition = .empty,
         stats: GaussianSplatStats,
         hud: GaussianSplatHUDOverlay,
         logger: SplatLogger,
@@ -59,6 +61,7 @@ nonisolated final class GaussianSplatRenderer: @unchecked Sendable {
         self.settings = settings
         self.navigation = navigation
         self.effects = effects
+        self.meshComposition = meshComposition
         self.stats = stats
         self.hud = hud
         self.logger = logger
@@ -189,6 +192,24 @@ nonisolated final class GaussianSplatRenderer: @unchecked Sendable {
             return
         }
 
+        let meshResources = GaussianSplatMeshResources.make(
+            composition: meshComposition,
+            device: device,
+            colorFormat: layerRenderer.configuration.colorFormat,
+            depthFormat: layerRenderer.configuration.depthFormat,
+            stencilFormat: resources.pipelineStencilFormat,
+            sampleCount: resources.pipelineSampleCount,
+            maxVertexAmplificationCount: resources.amplificationAvailable
+                ? layerRenderer.properties.viewCount
+                : 1,
+            logger: logger
+        )
+        if !meshComposition.meshLayers.isEmpty && meshResources == nil {
+            logger.error(
+                "mesh draw disabled: GPU setup failed for \(meshComposition.meshLayers.count) registered layers"
+            )
+        }
+
         let host = GaussianSplatEffectHost(effects: effects, logger: logger)
         effectHost = host
         host.prepare(environment: GaussianSplatEffectEnvironment(
@@ -203,6 +224,7 @@ nonisolated final class GaussianSplatRenderer: @unchecked Sendable {
             layerRenderer: layerRenderer,
             resources: resources,
             hud: hud,
+            meshResources: meshResources,
             logger: logger
         )
         let placementController = GaussianSplatPlacementController(
@@ -230,6 +252,7 @@ nonisolated final class GaussianSplatRenderer: @unchecked Sendable {
         )
         var lastAdaptiveQuality = initialConfig.quality.adaptiveQuality
         var lastAdaptiveBudget = initialConfig.quality.adaptiveBudget
+        var lastMeshAnimationEnabled: Bool?
         var effectiveQuality = governor.effective(
             userMaxStdDev: initialConfig.quality.maxGaussianStdDev,
             thermal: ProcessInfo.processInfo.thermalState
@@ -445,6 +468,16 @@ nonisolated final class GaussianSplatRenderer: @unchecked Sendable {
                     : Float(min(max(effectNow - lastEffectFrameTime, 0), 1.0 / 15.0))
                 lastEffectFrameTime = effectNow
                 let effectTime = Float(effectNow - effectSessionStart)
+                if lastMeshAnimationEnabled != config.meshAnimation.isEnabled {
+                    lastMeshAnimationEnabled = config.meshAnimation.isEnabled
+                    logger.info(
+                        "mesh animation \(config.meshAnimation.isEnabled ? "enabled" : "disabled (frozen time 0)")"
+                    )
+                }
+                let meshTime = GaussianMeshAnimationResolver.meshTime(
+                    frameTime: effectTime,
+                    configuration: config
+                )
                 let frameContext = GaussianSplatFrameContext(
                     time: effectTime,
                     dt: effectDt,
@@ -561,6 +594,9 @@ nonisolated final class GaussianSplatRenderer: @unchecked Sendable {
                     depthSplitEntries: depthSplit.entries,
                     drawDepthPlane: drawDepthPlane,
                     planeDepths: planeDepths,
+                    model: modelNow,
+                    time: meshTime,
+                    post: config.post,
                     retention: retention
                 ))
 

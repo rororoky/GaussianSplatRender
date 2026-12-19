@@ -24,9 +24,9 @@ Experiments/GPUWorkloadBench/run.sh --gpu-only --frames 4 1200000
 Experiments/GPUWorkloadBench/run.sh --gpu-only --frames 5 \
   --variants baseline,vertex-only,frag-trivial+blend,maxStdDev=2.0,minPixelRadius=2
 
-# Other scene (direct PLY path)
+# Other scene (direct PLY path; run from the repo root)
 Experiments/GPUWorkloadBench/run.sh --gpu-only \
-  /Users/tommy/Development/VisionSplatAR/VisionSplatAR/plant.ply
+  ../VisionSplatAR/VisionSplatAR/plant.ply
 ```
 
 The GPU section interleaves every case with a baseline command buffer inside
