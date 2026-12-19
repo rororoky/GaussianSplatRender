@@ -13,18 +13,51 @@ import GaussianSplatCore
 import Metal
 import simd
 
-/// Working colour format selection for the stereo offscreen post path.
+/// Working colour format choice for the stereo offscreen post path.
 enum GaussianSplatPostFormat {
-    /// Use HDR `rgba16Float` when the layer's native drawable colour format
-    /// is HDR; otherwise keep the layer's native format (for example the
-    /// simulator's LDR `bgra8Unorm_srgb`) so the renderer's scene pipelines,
-    /// which are compiled for the drawable colour format, remain valid.
-    static func workingColorFormat(drawableColorFormat: MTLPixelFormat) -> MTLPixelFormat {
-        drawableColorFormat
-    }
-
+    /// Whether a working format carries linear HDR values for bloom. The
+    /// offscreen target deliberately uses the layer's native drawable colour
+    /// format (`rgba16Float` on device, `bgra8Unorm_srgb` on simulator) so the
+    /// renderer's scene pipelines, compiled for the drawable colour format,
+    /// remain valid and no implicit format conversion is needed.
     static func isHDRWorkingFormat(_ format: MTLPixelFormat) -> Bool {
         format == .rgba16Float || format == .rgba32Float
+    }
+}
+
+/// Shared multisample array render-target allocation. `.memoryless` keeps
+/// MSAA attachments in tile memory and must never be registered in a residency
+/// set; devices that reject it fall back to `.private`.
+enum GaussianSplatMultisampleTexture {
+    static func make(
+        device: MTLDevice,
+        name: String,
+        format: MTLPixelFormat,
+        width: Int,
+        height: Int,
+        arrayLength: Int,
+        sampleCount: Int
+    ) -> MTLTexture? {
+        let descriptor = MTLTextureDescriptor()
+        descriptor.textureType = .type2DMultisampleArray
+        descriptor.pixelFormat = format
+        descriptor.width = max(1, width)
+        descriptor.height = max(1, height)
+        descriptor.arrayLength = max(1, arrayLength)
+        descriptor.sampleCount = max(1, sampleCount)
+        descriptor.mipmapLevelCount = 1
+        descriptor.usage = [.renderTarget]
+        descriptor.storageMode = .memoryless
+        if let texture = device.makeTexture(descriptor: descriptor) {
+            texture.label = name
+            return texture
+        }
+        descriptor.storageMode = .private
+        if let texture = device.makeTexture(descriptor: descriptor) {
+            texture.label = name
+            return texture
+        }
+        return nil
     }
 }
 
@@ -157,14 +190,31 @@ final class GaussianSplatPostResources {
         self.bloomPipeline = bloomPipeline
         self.compositePipeline = compositePipeline
 
-        var allocations: [any MTLAllocation] = [sceneColor, sceneDepth]
-        if let sceneStencil, !aliasesDepthAsStencil {
-            allocations.append(sceneStencil)
+        var allocations: [any MTLAllocation] = []
+        func addResident(_ texture: MTLTexture) {
+            // Memoryless MSAA attachments live only in tile memory and must
+            // not be registered in a residency set.
+            guard texture.storageMode != .memoryless else { return }
+            allocations.append(texture)
         }
-        if let msaaColor { allocations.append(msaaColor) }
-        if let msaaDepth { allocations.append(msaaDepth) }
-        if let msaaStencil { allocations.append(msaaStencil) }
-        allocations.append(contentsOf: bloomLevels as [any MTLAllocation])
+        addResident(sceneColor)
+        addResident(sceneDepth)
+        if let sceneStencil, !aliasesDepthAsStencil {
+            addResident(sceneStencil)
+        }
+        if let msaaColor {
+            addResident(msaaColor)
+        }
+        if let msaaDepth {
+            addResident(msaaDepth)
+        }
+        if let msaaStencil,
+           (msaaStencil as AnyObject) !== (msaaDepth as AnyObject) {
+            addResident(msaaStencil)
+        }
+        for level in bloomLevels {
+            addResident(level)
+        }
         allocations.append(bloomPipeline)
         allocations.append(compositePipeline)
         self.residencyAllocations = allocations
@@ -196,9 +246,8 @@ final class GaussianSplatPostResources {
         eyeCount: Int
     ) throws -> GaussianSplatPostResources {
         try GaussianSplatPostGPUFormat.validateLayout()
-        let workingFormat = GaussianSplatPostFormat.workingColorFormat(
-            drawableColorFormat: drawableColorFormat
-        )
+        // Deliberate pass-through of the layer's native drawable colour format.
+        let workingFormat = drawableColorFormat
         let hdr = GaussianSplatPostFormat.isHDRWorkingFormat(workingFormat)
         let resolvedSampleCount = max(1, sampleCount)
         let resolvedEyes = max(1, eyeCount)
@@ -321,7 +370,7 @@ final class GaussianSplatPostResources {
         var msaaDepth: MTLTexture?
         var msaaStencil: MTLTexture?
         if resolvedSampleCount > 1 {
-            guard let color = makeMultisampleArrayTexture(
+            guard let color = GaussianSplatMultisampleTexture.make(
                 device: device,
                 name: "post.msaaColor",
                 format: workingFormat,
@@ -332,7 +381,7 @@ final class GaussianSplatPostResources {
             ) else {
                 throw GaussianSplatPostResourcesError.textureAllocationFailed("msaaColor")
             }
-            guard let depth = makeMultisampleArrayTexture(
+            guard let depth = GaussianSplatMultisampleTexture.make(
                 device: device,
                 name: "post.msaaDepth",
                 format: depthFormat,
@@ -346,18 +395,26 @@ final class GaussianSplatPostResources {
             msaaColor = color
             msaaDepth = depth
             if stencilFormat != .invalid {
-                guard let stencil = makeMultisampleArrayTexture(
-                    device: device,
-                    name: "post.msaaStencil",
-                    format: stencilFormat,
-                    width: width,
-                    height: height,
-                    arrayLength: resolvedEyes,
-                    sampleCount: resolvedSampleCount
-                ) else {
-                    throw GaussianSplatPostResourcesError.textureAllocationFailed("msaaStencil")
+                if combinedDepthStencil {
+                    // Combined depth/stencil formats use the same multisample
+                    // texture as both attachments (never allocate a duplicate).
+                    msaaStencil = depth
+                } else {
+                    guard let stencil = GaussianSplatMultisampleTexture.make(
+                        device: device,
+                        name: "post.msaaStencil",
+                        format: stencilFormat,
+                        width: width,
+                        height: height,
+                        arrayLength: resolvedEyes,
+                        sampleCount: resolvedSampleCount
+                    ) else {
+                        throw GaussianSplatPostResourcesError.textureAllocationFailed(
+                            "msaaStencil"
+                        )
+                    }
+                    msaaStencil = stencil
                 }
-                msaaStencil = stencil
             }
         }
 
@@ -424,35 +481,6 @@ final class GaussianSplatPostResources {
         descriptor.mipmapLevelCount = 1
         descriptor.usage = usage
         descriptor.storageMode = storageMode
-        let texture = device.makeTexture(descriptor: descriptor)
-        texture?.label = name
-        return texture
-    }
-
-    private static func makeMultisampleArrayTexture(
-        device: MTLDevice,
-        name: String,
-        format: MTLPixelFormat,
-        width: Int,
-        height: Int,
-        arrayLength: Int,
-        sampleCount: Int
-    ) -> MTLTexture? {
-        let descriptor = MTLTextureDescriptor()
-        descriptor.textureType = .type2DMultisampleArray
-        descriptor.pixelFormat = format
-        descriptor.width = max(1, width)
-        descriptor.height = max(1, height)
-        descriptor.arrayLength = max(1, arrayLength)
-        descriptor.sampleCount = sampleCount
-        descriptor.mipmapLevelCount = 1
-        descriptor.usage = [.renderTarget]
-        descriptor.storageMode = .memoryless
-        if let texture = device.makeTexture(descriptor: descriptor) {
-            texture.label = name
-            return texture
-        }
-        descriptor.storageMode = .private
         let texture = device.makeTexture(descriptor: descriptor)
         texture?.label = name
         return texture

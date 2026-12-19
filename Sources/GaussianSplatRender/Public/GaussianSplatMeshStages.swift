@@ -24,13 +24,12 @@ import simd
 /// The raw value is the draw order. Each stage is drawn completely before the
 /// next starts; the renderer never interleaves depth between stages.
 public enum GaussianSplatSceneStage: Int, CaseIterable, Sendable, Equatable, Hashable, Comparable {
-    /// Far/background environment Mesh layers (sky dome, clouds, moon, far
-    /// mountains/forest, terrain).
+    /// Far/background environment Mesh layers (sky, distant terrain,
+    /// background props).
     case backgroundMesh = 0
-    /// Subject Gaussian splats (shrine, sacred tree and attached detail).
+    /// Subject Gaussian splats and attached detail.
     case subjectSplat = 1
-    /// Foreground environment Mesh layers (grass blades, clumps, foreground
-    /// framing geometry).
+    /// Foreground environment Mesh layers (near geometry, framing props).
     case foregroundMesh = 2
     /// Lightweight overlay/effect layers (mist, glows, light shafts) supplied
     /// through `GaussianSplatEffect`.

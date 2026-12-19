@@ -806,6 +806,21 @@ final class MeshLayerLoadingTests: XCTestCase {
         XCTAssertEqual(loaded.textures.map(\.path), ["env/tex/albedo.png"])
     }
 
+    func testTextureURLResolvesNestedRelativePathAndRejectsOutOfRange() throws {
+        var fixture = minimalFixture()
+        fixture.materials[0].textureIndex = 0
+        fixture.textures = [.init(path: "env/tex/albedo.png", wrapFlags: 0)]
+        let layer = try GaussianMeshLayer.load(data: fixture.encoded())
+        let root = URL(fileURLWithPath: "/tmp/mesh-layer-root", isDirectory: true)
+
+        XCTAssertEqual(
+            layer.textureURL(for: 0, relativeTo: root)?.path,
+            root.appendingPathComponent("env/tex/albedo.png").path
+        )
+        XCTAssertNil(layer.textureURL(for: 1, relativeTo: root))
+        XCTAssertNil(layer.textureURL(for: -1, relativeTo: root))
+    }
+
     func testValidateTexturesExistReportsMissingAndRejectsDirectories() throws {
         let root = try makeTempDirectory()
         defer { try? FileManager.default.removeItem(at: root) }

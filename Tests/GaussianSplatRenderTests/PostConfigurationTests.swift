@@ -90,20 +90,18 @@ final class PostConfigurationTests: XCTestCase {
         XCTAssertEqual(session.configuration.post.fogDensity, 0.0)
     }
 
-    func testPostFormatFallsBackWhenLayeredColorIsNotFloatHDR() {
-        XCTAssertEqual(
-            GaussianSplatPostFormat.workingColorFormat(drawableColorFormat: .rgba16Float),
-            .rgba16Float
-        )
-        XCTAssertEqual(
-            GaussianSplatPostFormat.workingColorFormat(drawableColorFormat: .bgra8Unorm_srgb),
-            .bgra8Unorm_srgb
-        )
+    func testPostFormatMarksOnlyFloatWorkingFormatsAsHDR() {
         XCTAssertFalse(
             GaussianSplatPostFormat.isHDRWorkingFormat(.bgra8Unorm_srgb)
         )
+        XCTAssertFalse(
+            GaussianSplatPostFormat.isHDRWorkingFormat(.rgba8Unorm)
+        )
         XCTAssertTrue(
             GaussianSplatPostFormat.isHDRWorkingFormat(.rgba16Float)
+        )
+        XCTAssertTrue(
+            GaussianSplatPostFormat.isHDRWorkingFormat(.rgba32Float)
         )
     }
 

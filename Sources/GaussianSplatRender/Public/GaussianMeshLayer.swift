@@ -4,7 +4,7 @@
  `GaussianMeshLayer` is the decoded form of a versioned `.gmsl` binary asset
  (GMSL v1, documented in docs/mesh-layer-format.md). It is intentionally
  theme-agnostic: environment layers, props or overlays can be authored as mesh
- layers without shrine-specific naming or paths in this package.
+ layers without app-specific naming or paths in this package.
 
  Rendering and GPU resource setup live in later layers; this file only models,
  loads and validates the asset.
@@ -277,19 +277,17 @@ public struct GaussianMeshLayer: Sendable, Equatable {
     /// `baseURL`. Paths were already checked to be relative and traversal-free.
     public func validateTexturesExist(relativeTo baseURL: URL) throws {
         let manager = FileManager.default
-        for texture in textures {
-            let resolved = texture.path
-                .split(separator: "/")
-                .reduce(baseURL) { url, component in
-                    url.appendingPathComponent(String(component))
-                }
+        for index in textures.indices {
+            guard let resolved = textureURL(for: index, relativeTo: baseURL) else {
+                continue
+            }
             var isDirectory: ObjCBool = false
             let exists = manager.fileExists(
                 atPath: resolved.path,
                 isDirectory: &isDirectory
             )
             guard exists, !isDirectory.boolValue else {
-                throw GaussianMeshLayerError.missingTexture(texture.path)
+                throw GaussianMeshLayerError.missingTexture(textures[index].path)
             }
         }
     }
