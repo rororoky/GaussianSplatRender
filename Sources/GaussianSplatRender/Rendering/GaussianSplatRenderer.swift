@@ -252,6 +252,7 @@ nonisolated final class GaussianSplatRenderer: @unchecked Sendable {
         )
         var lastAdaptiveQuality = initialConfig.quality.adaptiveQuality
         var lastAdaptiveBudget = initialConfig.quality.adaptiveBudget
+        var lastMeshAnimationEnabled: Bool?
         var effectiveQuality = governor.effective(
             userMaxStdDev: initialConfig.quality.maxGaussianStdDev,
             thermal: ProcessInfo.processInfo.thermalState
@@ -467,6 +468,16 @@ nonisolated final class GaussianSplatRenderer: @unchecked Sendable {
                     : Float(min(max(effectNow - lastEffectFrameTime, 0), 1.0 / 15.0))
                 lastEffectFrameTime = effectNow
                 let effectTime = Float(effectNow - effectSessionStart)
+                if lastMeshAnimationEnabled != config.meshAnimation.isEnabled {
+                    lastMeshAnimationEnabled = config.meshAnimation.isEnabled
+                    logger.info(
+                        "mesh animation \(config.meshAnimation.isEnabled ? "enabled" : "disabled (frozen time 0)")"
+                    )
+                }
+                let meshTime = GaussianMeshAnimationResolver.meshTime(
+                    frameTime: effectTime,
+                    configuration: config
+                )
                 let frameContext = GaussianSplatFrameContext(
                     time: effectTime,
                     dt: effectDt,
@@ -584,7 +595,7 @@ nonisolated final class GaussianSplatRenderer: @unchecked Sendable {
                     drawDepthPlane: drawDepthPlane,
                     planeDepths: planeDepths,
                     model: modelNow,
-                    time: effectTime,
+                    time: meshTime,
                     post: config.post,
                     retention: retention
                 ))

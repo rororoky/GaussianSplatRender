@@ -516,6 +516,7 @@ struct MeshUniformsArray {
 struct MeshMaterialUniforms {
     float4 color;        // linear RGBA multiplier
     float4 uvScroll;     // xy: scroll offset, z: premultiplied flag
+    float4 emissivePulse; // x: amplitude, y: phase angle, z: emissive flag
 };
 
 struct MeshVaryings {
@@ -558,6 +559,15 @@ fragment float4 meshLayerFragment(
 ) {
     float4 texel = baseColorTexture.sample(baseColorSampler, in.uv);
     float3 rgb = material.color.rgb * in.color.rgb * texel.rgb;
+    if (material.emissivePulse.z > 0.5 && material.emissivePulse.x > 0.0) {
+        // Emissive/HDR breathing: RGB only, before premultiplication, bounded
+        // to >= 0 with amplitude clamped to 0...1. Alpha/blending unchanged.
+        float pulse = max(
+            1.0 + material.emissivePulse.x * sin(material.emissivePulse.y),
+            0.0
+        );
+        rgb *= pulse;
+    }
     float alpha = clamp(material.color.a * in.color.a * texel.a, 0.0, 1.0);
     if (material.uvScroll.z > 0.5) {
         return float4(rgb * alpha, alpha);

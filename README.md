@@ -55,7 +55,18 @@ let grass = try GaussianSplatMeshLayerRegistration.load(
     textureBaseURL: resourceRoot,
     transform: grassTransform        // asset-local -> scene-local
 )
-try session.setMeshLayers([grass, sky]) // resolved into fixed stage order
+let lanterns = try GaussianSplatMeshLayerRegistration.load(
+    from: lanternURL,
+    stage: .foreground,
+    textureBaseURL: resourceRoot,
+    transform: lanternTransform,
+    emissivePulse: GaussianMeshEmissivePulse( // optional, nil = unchanged
+        amplitude: 0.25,             // clamped 0...1
+        frequencyHz: 0.35,
+        phase: 0                     // phase 0 = neutral baseline at t = 0
+    )
+)
+try session.setMeshLayers([grass, sky, lanterns]) // resolved into fixed stage order
 ```
 
 - **Fixed stage order:** `GaussianSplatSceneStage.drawOrder` is
@@ -85,6 +96,25 @@ try session.setMeshLayers([grass, sky]) // resolved into fixed stage order
   `vertexSway` offsets local XZ by
   `sin(time * speed + (x + z) * frequency + phase) * amplitude * weight`
   with `weight = clamp(uv.y, 0, 1)`.
+- **Animation gating:** `GaussianSplatRenderConfiguration.meshAnimation`
+  (`GaussianSplatMeshAnimationConfiguration`, `isEnabled` default `true`)
+  gates all time-driven Mesh-layer animation. The renderer reads the current
+  configuration snapshot every frame, so live
+  `session.updateConfiguration { $0.meshAnimation.isEnabled = false }` works.
+  When disabled, every Mesh layer receives a frozen animation time of `0`
+  (UV scroll stops, vertex sway evaluates its static `t = 0` pose and an
+  emissive pulse freezes at its phase). Splats, effects, post-processing and
+  HUD keep their own animation time and are unaffected.
+- **Emissive pulse:** optional per-registration
+  `GaussianMeshEmissivePulse` applies only to materials carrying the
+  `.emissive` flag. Linear RGB is multiplied by
+  `max(1 + amplitude * sin(2π * frequencyHz * t + phase), 0)` before any
+  premultiplied-alpha multiplication; alpha and blend behavior are unchanged.
+  `amplitude` is clamped to `0...1` (non-finite becomes `0`), `frequencyHz`
+  is clamped to `>= 0` and `phase` is finite (non-finite values default to
+  `0`); `GaussianSplatSceneComposition` normalizes the descriptor. The scale
+  stays in `0...2`; with `phase == 0` the frozen `t = 0` baseline is exactly
+  `1.0`, and `nil` (default) skips the pulse entirely so output is unchanged.
 - **Layouts and residency:** layered/progressive draws use vertex
   amplification with `[[amplification_id]]` per-eye uniforms and never emit
   explicit render-target/viewport indices; dedicated/full-immersion draws
@@ -206,7 +236,8 @@ A convenience initializer keeps the common
 `init(detailBudget:maxGaussianStdDev:constantDepthProxy:placement:)` form.
 `validated()` centralizes bounds: detail budget `1...2_000_000`, Gaussian
 standard deviation `1.5...2.8284271`, render quality `0.3...1.0`, fixed
-interior eye height `0...5`.
+interior eye height `0...5`. `meshAnimation` defaults to enabled; disable it
+to freeze Mesh-layer animation at time `0`.
 
 The package does **not** read `CommandLine.arguments`. App launch/debug flags
 (`--detail-budget`, `--adaptive`, `--frustum-cull`, `--sort-view-depth`,
@@ -409,7 +440,9 @@ they now also produce scene-depth split counts through the shared publisher.
 inside the package resource bundle. The renderer loads it with
 `device.makeDefaultLibrary(bundle: Bundle.module)`. GPU structs are validated
 against their Metal layout at resource creation (`SplatGPU` 36 bytes,
-`ChunkedSplatIndex` 8 bytes, `GPUChunkInfo` 32 bytes).
+`ChunkedSplatIndex` 8 bytes, `GPUChunkInfo` 32 bytes). Mesh GPU structs are
+validated the same way: vertex 48 bytes, per-eye uniforms 96 bytes (array 192
+bytes) and material uniforms 48 bytes (`color`, `uvScroll`, `emissivePulse`).
 
 ## Performance and adaptive quality
 

@@ -165,6 +165,28 @@ where `weight` is derived from UV.y (`0` at rooted base, `1` at tip) so anchored
 geometry stays planted. When bit 2 is clear, `GaussianMeshLayer.vertexSway` is
 `nil`.
 
+## Runtime animation gating and emissive pulse
+
+Animation gating and emissive pulse are renderer registration/config features,
+not GMSL v1 binary fields:
+
+- `GaussianSplatRenderConfiguration.meshAnimation.isEnabled` (default `true`)
+  gates Mesh-layer time. When `false`, UV scroll, vertex sway and emissive
+  pulse all receive `t = 0`; splats/effects/post keep running normally.
+- `GaussianSplatMeshLayerRegistration.emissivePulse` optionally takes a
+  `GaussianMeshEmissivePulse(amplitude:frequencyHz:phase:)`, validated to
+  `amplitude in 0...1`, `frequencyHz >= 0` and finite `phase` (non-finite
+  values become `0`). Only `.emissive` materials are affected; linear RGB is
+  scaled by `max(1 + amplitude * sin(2π * frequencyHz * t + phase), 0)`
+  before premultiplication. Alpha and blending are unchanged, `nil` leaves
+  output unchanged, and `phase == 0` gives a neutral baseline of `1.0` when
+  frozen at `t = 0`.
+
+The Mesh material GPU uniform is 48 bytes (`color`, `uvScroll`, and
+`emissivePulse` with amplitude, phase angle and emissive flag) and stays in
+sync with `GaussianMeshMaterialUniforms` / `MeshMaterialUniforms` layout
+validation.
+
 ## Errors
 
 `GaussianMeshLayer.load` throws `GaussianMeshLayerError` with:
