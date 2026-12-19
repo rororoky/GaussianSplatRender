@@ -20,13 +20,31 @@ Supported scene formats today:
 loader/source factory without changing `GaussianSplatRenderConfiguration` or
 the renderer loop.
 
+## Mesh layer assets
+
+Generic environment mesh layers load from the versioned `GMSL` v1 binary
+(`.gmsl`, documented in [`docs/mesh-layer-format.md`](docs/mesh-layer-format.md)):
+
+```swift
+let layer = try GaussianMeshLayer.load(from: assetURL, textureBaseURL: resourceRoot)
+// layer.vertices, .indices, .submeshes, .materials, .textures, .vertexSway, .bounds
+```
+
+The format carries positions, UVs, optional linear RGBA vertex colors,
+triangle indices, contiguous multi-material submeshes, a material table
+(`unlit`, `emissive`/HDR, `additive`, `alpha` flags with linear RGBA color and
+optional UV scroll), a relative-path texture table with wrap modes, and
+optional vertex-sway parameters. Malformed, truncated, unsupported-version or
+bad-reference inputs throw typed `GaussianMeshLayerError` values. GPU setup and
+staged rendering of loaded layers are layered on top of this API.
+
 ## Module layout
 
 The package builds two targets:
 
 | Target | Responsibility |
 |---|---|
-| `GaussianSplatCore` | Scene models, RAD/PLY loaders, GPU splat layout and buffers, radix index sort, streaming LOD cut, frame publisher, placement math, quality governor, thread-safe stats/logger. Uses `package` access and has no Compositor/SwiftUI/ARKit/CommandLine dependency. |
+| `GaussianSplatCore` | Scene models, RAD/PLY/GMSL loaders and validation, GPU splat layout and buffers, radix index sort, streaming LOD cut, frame publisher, placement math, quality governor, thread-safe stats/logger. Uses `package` access and has no Compositor/SwiftUI/ARKit/CommandLine dependency. |
 | `GaussianSplatRender` | Public app-facing API, session/configuration, Compositor Services + Metal renderer, effect host, pass encoder, CompositorContent, SwiftUI adapter, HUD and Metal shaders. Apps keep importing `GaussianSplatRender`. |
 
 ## Public interface
@@ -334,8 +352,8 @@ xcodebuild -project ../VisionSplatAR/VisionSplatAR.xcodeproj \
 ```
 
 Tests cover radix sorting (serial and parallel), placement bounds/solver,
-RAD codec primitives and path-escape rejection, quality governor behavior and
-public configuration validation.
+RAD codec primitives and path-escape rejection, GMSL mesh-layer decoding and
+validation, quality governor behavior and public configuration validation.
 
 ## Adding it to another target
 

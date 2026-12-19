@@ -1,0 +1,487 @@
+/*
+ GMSL v1 — Gaussian Mesh Layer runtime binary decoder.
+
+ A lightweight, deterministic, little-endian container for one environment
+ mesh layer (see docs/mesh-layer-format.md for the authoritative byte layout).
+ The decoder validates every count, offset, reference and float before exposing
+ data to the renderer so malformed assets fail with a descriptive error instead
+ of producing degenerate GPU input.
+*/
+
+import Foundation
+import simd
+
+nonisolated package enum MeshLayerBinaryError: Error, LocalizedError, Equatable, Sendable {
+    case invalidMagic(String)
+    case unsupportedVersion(UInt16)
+    case truncated(offset: Int, needed: Int, available: Int)
+    case invalidData(String)
+    case invalidIndex(String)
+    case invalidReference(String)
+
+    package var errorDescription: String? {
+        switch self {
+        case .invalidMagic(let found):
+            "Invalid mesh layer magic '\(found)' (expected 'GMSL')"
+        case .unsupportedVersion(let version):
+            "Unsupported mesh layer format version \(version) (supported: 1)"
+        case .truncated(let offset, let needed, let available):
+            "Truncated mesh layer data at offset \(offset): needed \(needed) bytes, \(available) available"
+        case .invalidData(let detail):
+            "Invalid mesh layer data: \(detail)"
+        case .invalidIndex(let detail):
+            "Invalid mesh layer index: \(detail)"
+        case .invalidReference(let detail):
+            "Invalid mesh layer reference: \(detail)"
+        }
+    }
+}
+
+nonisolated package struct MeshLayerBinaryData: Sendable, Equatable {
+    package struct Vertex: Sendable, Equatable {
+        package var position: SIMD3<Float>
+        package var uv: SIMD2<Float>
+        package var color: SIMD4<Float>?
+    }
+
+    package struct Submesh: Sendable, Equatable {
+        package var indexOffset: Int
+        package var indexCount: Int
+        package var materialIndex: Int
+    }
+
+    package struct Material: Sendable, Equatable {
+        package var flags: UInt16
+        package var color: SIMD4<Float>
+        package var textureIndex: Int32
+        package var scrollVelocity: SIMD2<Float>?
+    }
+
+    package struct Texture: Sendable, Equatable {
+        package var path: String
+        package var wrapU: UInt8
+        package var wrapV: UInt8
+    }
+
+    package struct Sway: Sendable, Equatable {
+        package var amplitude: Float
+        package var frequency: Float
+        package var speed: Float
+        package var phase: Float
+    }
+
+    package var vertices: [Vertex]
+    package var indices: [UInt32]
+    package var submeshes: [Submesh]
+    package var materials: [Material]
+    package var textures: [Texture]
+    package var sway: Sway?
+    package var boundsMin: SIMD3<Float>
+    package var boundsMax: SIMD3<Float>
+}
+
+nonisolated package enum MeshLayerBinary {
+    package static let magic = "GMSL"
+    package static let version: UInt16 = 1
+    package static let headerByteCount = 28
+
+    package static func decode(_ data: Data) throws -> MeshLayerBinaryData {
+        var reader = MeshLayerByteReader(bytes: [UInt8](data))
+
+        try reader.require(headerByteCount)
+        let magicBytes = try reader.readBytes(4)
+        let foundMagic = String(bytes: magicBytes, encoding: .utf8)
+            ?? magicBytes.map { String(format: "%02X", $0) }.joined()
+        guard magicBytes.elementsEqual(magic.utf8) else {
+            throw MeshLayerBinaryError.invalidMagic(foundMagic)
+        }
+
+        let version = try reader.readU16()
+        guard version == Self.version else {
+            throw MeshLayerBinaryError.unsupportedVersion(version)
+        }
+
+        let flags = try reader.readU16()
+        guard flags & ~0x7 == 0 else {
+            throw MeshLayerBinaryError.invalidData(
+                "reserved header flag bits set: 0x\(String(flags, radix: 16))"
+            )
+        }
+        let hasVertexColors = flags & 0x1 != 0
+        let hasUVScroll = flags & 0x2 != 0
+        let hasVertexSway = flags & 0x4 != 0
+
+        let vertexCount = Int(try reader.readU32())
+        let indexCount = Int(try reader.readU32())
+        let materialCount = Int(try reader.readU32())
+        let textureCount = Int(try reader.readU32())
+        let submeshCount = Int(try reader.readU32())
+
+        guard vertexCount >= 1 else {
+            throw MeshLayerBinaryError.invalidData("vertexCount must be at least 1")
+        }
+        guard indexCount >= 3, indexCount % 3 == 0 else {
+            throw MeshLayerBinaryError.invalidData(
+                "indexCount must be a positive multiple of 3 (got \(indexCount))"
+            )
+        }
+        guard materialCount >= 1 else {
+            throw MeshLayerBinaryError.invalidData("materialCount must be at least 1")
+        }
+        guard submeshCount >= 1 else {
+            throw MeshLayerBinaryError.invalidData("submeshCount must be at least 1")
+        }
+
+        // Reject counts that cannot fit in the remaining payload before
+        // allocating arrays for them.
+        let vertexStride = hasVertexColors ? 24 : 20
+        let materialStride = hasUVScroll ? 32 : 24
+        let minimumPayloadBytes =
+            UInt64(vertexCount) * UInt64(vertexStride)
+            + UInt64(indexCount) * 4
+            + UInt64(submeshCount) * 12
+            + UInt64(materialCount) * UInt64(materialStride)
+            + UInt64(textureCount) * 4
+            + (hasVertexSway ? 16 : 0)
+        guard minimumPayloadBytes <= UInt64(reader.remaining) else {
+            let needed = minimumPayloadBytes > UInt64(Int.max)
+                ? Int.max
+                : Int(minimumPayloadBytes)
+            throw MeshLayerBinaryError.truncated(
+                offset: reader.offset,
+                needed: needed,
+                available: reader.remaining
+            )
+        }
+
+        var vertices = [MeshLayerBinaryData.Vertex]()
+        vertices.reserveCapacity(vertexCount)
+        var boundsMin = SIMD3<Float>(repeating: .greatestFiniteMagnitude)
+        var boundsMax = SIMD3<Float>(repeating: -.greatestFiniteMagnitude)
+
+        for vertexIndex in 0..<vertexCount {
+            let position = SIMD3<Float>(
+                try reader.readF32(),
+                try reader.readF32(),
+                try reader.readF32()
+            )
+            guard position.x.isFinite, position.y.isFinite, position.z.isFinite else {
+                throw MeshLayerBinaryError.invalidData(
+                    "vertex \(vertexIndex) has a non-finite position"
+                )
+            }
+            let uv = SIMD2<Float>(
+                try reader.readF32(),
+                try reader.readF32()
+            )
+            guard uv.x.isFinite, uv.y.isFinite else {
+                throw MeshLayerBinaryError.invalidData(
+                    "vertex \(vertexIndex) has non-finite UV coordinates"
+                )
+            }
+
+            var color: SIMD4<Float>?
+            if hasVertexColors {
+                let rgba = try reader.readBytes(4)
+                color = SIMD4<Float>(
+                    Float(rgba[rgba.startIndex]) / 255,
+                    Float(rgba[rgba.startIndex + 1]) / 255,
+                    Float(rgba[rgba.startIndex + 2]) / 255,
+                    Float(rgba[rgba.startIndex + 3]) / 255
+                )
+            }
+            vertices.append(.init(position: position, uv: uv, color: color))
+            boundsMin = simd_min(boundsMin, position)
+            boundsMax = simd_max(boundsMax, position)
+        }
+
+        var indices = [UInt32]()
+        indices.reserveCapacity(indexCount)
+        for indexSlot in 0..<indexCount {
+            let index = try reader.readU32()
+            guard Int(index) < vertexCount else {
+                throw MeshLayerBinaryError.invalidIndex(
+                    "index[\(indexSlot)] = \(index) is out of range 0..<\(vertexCount)"
+                )
+            }
+            indices.append(index)
+        }
+
+        var submeshes = [MeshLayerBinaryData.Submesh]()
+        submeshes.reserveCapacity(submeshCount)
+        var expectedOffset = 0
+        for submeshIndex in 0..<submeshCount {
+            let offset = Int(try reader.readU32())
+            let count = Int(try reader.readU32())
+            let materialIndex = Int(try reader.readU32())
+
+            guard count > 0 else {
+                throw MeshLayerBinaryError.invalidData(
+                    "submesh \(submeshIndex) has an empty index range"
+                )
+            }
+            guard offset % 3 == 0, count % 3 == 0 else {
+                throw MeshLayerBinaryError.invalidData(
+                    "submesh \(submeshIndex) range (\(offset), \(count)) is not triangle-aligned"
+                )
+            }
+            guard offset == expectedOffset else {
+                throw MeshLayerBinaryError.invalidData(
+                    "submesh \(submeshIndex) starts at index \(offset), expected \(expectedOffset)"
+                )
+            }
+            guard offset + count <= indexCount else {
+                throw MeshLayerBinaryError.invalidData(
+                    "submesh \(submeshIndex) range exceeds indexCount \(indexCount)"
+                )
+            }
+            guard materialIndex < materialCount else {
+                throw MeshLayerBinaryError.invalidReference(
+                    "submesh \(submeshIndex) references missing material \(materialIndex)"
+                )
+            }
+            submeshes.append(.init(
+                indexOffset: offset,
+                indexCount: count,
+                materialIndex: materialIndex
+            ))
+            expectedOffset = offset + count
+        }
+        guard expectedOffset == indexCount else {
+            throw MeshLayerBinaryError.invalidData(
+                "submeshes cover \(expectedOffset) of \(indexCount) indices"
+            )
+        }
+
+        var materials = [MeshLayerBinaryData.Material]()
+        materials.reserveCapacity(materialCount)
+        for materialIndex in 0..<materialCount {
+            let materialFlags = try reader.readU16()
+            let reserved = try reader.readU16()
+            guard reserved == 0 else {
+                throw MeshLayerBinaryError.invalidData(
+                    "material \(materialIndex) has non-zero reserved bits"
+                )
+            }
+            guard materialFlags & ~0x000F == 0 else {
+                throw MeshLayerBinaryError.invalidData(
+                    "material \(materialIndex) has unknown flag bits 0x\(String(materialFlags, radix: 16))"
+                )
+            }
+            let isAdditive = materialFlags & 0x4 != 0
+            let isAlpha = materialFlags & 0x8 != 0
+            guard !(isAdditive && isAlpha) else {
+                throw MeshLayerBinaryError.invalidData(
+                    "material \(materialIndex) combines additive and alpha blending"
+                )
+            }
+
+            let color = SIMD4<Float>(
+                try reader.readF32(),
+                try reader.readF32(),
+                try reader.readF32(),
+                try reader.readF32()
+            )
+            guard color.x.isFinite, color.y.isFinite, color.z.isFinite, color.w.isFinite else {
+                throw MeshLayerBinaryError.invalidData(
+                    "material \(materialIndex) has a non-finite color"
+                )
+            }
+            guard color.x >= 0, color.y >= 0, color.z >= 0 else {
+                throw MeshLayerBinaryError.invalidData(
+                    "material \(materialIndex) has a negative color component"
+                )
+            }
+            guard color.w >= 0, color.w <= 1 else {
+                throw MeshLayerBinaryError.invalidData(
+                    "material \(materialIndex) alpha \(color.w) is outside 0...1"
+                )
+            }
+
+            let textureIndex = Int32(bitPattern: try reader.readU32())
+            if textureIndex != -1 {
+                guard textureIndex >= 0, Int(textureIndex) < textureCount else {
+                    throw MeshLayerBinaryError.invalidReference(
+                        "material \(materialIndex) references missing texture \(textureIndex)"
+                    )
+                }
+            }
+
+            var scrollVelocity: SIMD2<Float>?
+            if hasUVScroll {
+                let scroll = SIMD2<Float>(
+                    try reader.readF32(),
+                    try reader.readF32()
+                )
+                guard scroll.x.isFinite, scroll.y.isFinite else {
+                    throw MeshLayerBinaryError.invalidData(
+                        "material \(materialIndex) has a non-finite UV scroll velocity"
+                    )
+                }
+                scrollVelocity = scroll
+            }
+            materials.append(.init(
+                flags: materialFlags,
+                color: color,
+                textureIndex: textureIndex,
+                scrollVelocity: scrollVelocity
+            ))
+        }
+
+        var textures = [MeshLayerBinaryData.Texture]()
+        textures.reserveCapacity(textureCount)
+        for textureIndex in 0..<textureCount {
+            let pathLength = Int(try reader.readU16())
+            guard pathLength > 0 else {
+                throw MeshLayerBinaryError.invalidReference(
+                    "texture \(textureIndex) has an empty path"
+                )
+            }
+            let pathBytes = try reader.readBytes(pathLength)
+            guard let path = String(bytes: pathBytes, encoding: .utf8) else {
+                throw MeshLayerBinaryError.invalidData(
+                    "texture \(textureIndex) path is not valid UTF-8"
+                )
+            }
+            try validateTexturePath(path, textureIndex: textureIndex)
+
+            let wrapFlags = try reader.readU16()
+            guard wrapFlags & ~0x000F == 0 else {
+                throw MeshLayerBinaryError.invalidData(
+                    "texture \(textureIndex) has reserved wrap flag bits"
+                )
+            }
+            let wrapU = UInt8(wrapFlags & 0x3)
+            let wrapV = UInt8((wrapFlags >> 2) & 0x3)
+            guard wrapU != 3 else {
+                throw MeshLayerBinaryError.invalidData(
+                    "texture \(textureIndex) has invalid U wrap mode 3"
+                )
+            }
+            guard wrapV != 3 else {
+                throw MeshLayerBinaryError.invalidData(
+                    "texture \(textureIndex) has invalid V wrap mode 3"
+                )
+            }
+            textures.append(.init(path: path, wrapU: wrapU, wrapV: wrapV))
+        }
+
+        var sway: MeshLayerBinaryData.Sway?
+        if hasVertexSway {
+            let amplitude = try reader.readF32()
+            let frequency = try reader.readF32()
+            let speed = try reader.readF32()
+            let phase = try reader.readF32()
+            guard amplitude.isFinite, frequency.isFinite,
+                  speed.isFinite, phase.isFinite else {
+                throw MeshLayerBinaryError.invalidData(
+                    "vertex sway parameters must be finite"
+                )
+            }
+            guard amplitude >= 0, frequency >= 0 else {
+                throw MeshLayerBinaryError.invalidData(
+                    "vertex sway amplitude and frequency must be non-negative"
+                )
+            }
+            sway = .init(
+                amplitude: amplitude,
+                frequency: frequency,
+                speed: speed,
+                phase: phase
+            )
+        }
+
+        guard reader.remaining == 0 else {
+            throw MeshLayerBinaryError.invalidData(
+                "trailing \(reader.remaining) bytes after mesh layer payload"
+            )
+        }
+
+        return MeshLayerBinaryData(
+            vertices: vertices,
+            indices: indices,
+            submeshes: submeshes,
+            materials: materials,
+            textures: textures,
+            sway: sway,
+            boundsMin: boundsMin,
+            boundsMax: boundsMax
+        )
+    }
+
+    private static func validateTexturePath(_ path: String, textureIndex: Int) throws {
+        let fail: (String) -> MeshLayerBinaryError = { reason in
+            return MeshLayerBinaryError.invalidReference(
+                "texture \(textureIndex) path '\(path)' \(reason)"
+            )
+        }
+        guard !path.isEmpty else {
+            throw fail("is empty")
+        }
+        guard !path.utf8.contains(0) else {
+            throw fail("contains a NUL byte")
+        }
+        guard !path.contains("\\") else {
+            throw fail("must use '/' separators")
+        }
+        guard !path.hasPrefix("/") else {
+            throw fail("must be relative")
+        }
+        let components = path.split(separator: "/", omittingEmptySubsequences: false)
+        for component in components {
+            if component.isEmpty {
+                throw fail("contains an empty path component")
+            }
+            if component == "." || component == ".." {
+                throw fail("contains a traversal component")
+            }
+        }
+    }
+}
+
+/// Bounds-checked little-endian reader over the whole asset bytes.
+private struct MeshLayerByteReader {
+    let bytes: [UInt8]
+    var offset: Int = 0
+
+    var remaining: Int { bytes.count - offset }
+
+    mutating func require(_ count: Int) throws {
+        guard count >= 0 else {
+            throw MeshLayerBinaryError.invalidData("negative byte count")
+        }
+        guard remaining >= count else {
+            throw MeshLayerBinaryError.truncated(
+                offset: offset,
+                needed: count,
+                available: remaining
+            )
+        }
+    }
+
+    mutating func readBytes(_ count: Int) throws -> ArraySlice<UInt8> {
+        try require(count)
+        let slice = bytes[offset..<(offset + count)]
+        offset += count
+        return slice
+    }
+
+    mutating func readU16() throws -> UInt16 {
+        let slice = try readBytes(2)
+        return UInt16(slice[slice.startIndex])
+            | (UInt16(slice[slice.startIndex + 1]) << 8)
+    }
+
+    mutating func readU32() throws -> UInt32 {
+        let slice = try readBytes(4)
+        let base = slice.startIndex
+        return UInt32(slice[base])
+            | (UInt32(slice[base + 1]) << 8)
+            | (UInt32(slice[base + 2]) << 16)
+            | (UInt32(slice[base + 3]) << 24)
+    }
+
+    mutating func readF32() throws -> Float {
+        Float(bitPattern: try readU32())
+    }
+}
