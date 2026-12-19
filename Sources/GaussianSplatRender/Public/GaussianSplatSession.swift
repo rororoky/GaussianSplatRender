@@ -23,6 +23,13 @@ public final class GaussianSplatSession {
     public private(set) var state: State = .idle
     public private(set) var configuration: GaussianSplatRenderConfiguration
     public private(set) var effects: [any GaussianSplatEffect] = []
+    /// Validated Mesh-layer registrations in fixed stage order. Snapshotted
+    /// when the renderer session starts; call before opening the immersive
+    /// space.
+    public private(set) var meshComposition: GaussianSplatSceneComposition = .empty
+    public var meshLayers: [GaussianSplatMeshLayerRegistration] {
+        meshComposition.meshLayers
+    }
     public private(set) var status: String = "Choose a scene to open the Gaussian Splat viewer."
     public private(set) var errorMessage: String?
 
@@ -99,6 +106,28 @@ public final class GaussianSplatSession {
     /// opening the immersive space; changes take effect on the next open.
     public func setEffects(_ effects: [any GaussianSplatEffect]) {
         self.effects = effects
+        notifyUpdate()
+    }
+
+    /// Validates and registers ordered Mesh layers for the next render
+    /// session. Registrations are resolved into fixed
+    /// backgroundMesh -> foregroundMesh stage order. Throws
+    /// `GaussianSplatSceneCompositionError` without changing the current
+    /// composition when validation fails.
+    public func setMeshLayers(_ layers: [GaussianSplatMeshLayerRegistration]) throws {
+        let composition = try GaussianSplatSceneComposition(layers: layers)
+        setMeshComposition(composition)
+    }
+
+    /// Applies an already validated Mesh-layer composition and logs a concise
+    /// setup summary. Takes effect the next time the immersive space opens.
+    public func setMeshComposition(_ composition: GaussianSplatSceneComposition) {
+        meshComposition = composition
+        let background = composition.layers(in: .background).count
+        let foreground = composition.layers(in: .foreground).count
+        coreLogger.info(
+            "mesh stages registered count=\(composition.meshLayers.count) background=\(background) foreground=\(foreground)"
+        )
         notifyUpdate()
     }
 

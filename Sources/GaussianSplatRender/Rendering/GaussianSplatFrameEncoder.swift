@@ -13,6 +13,7 @@ final class GaussianSplatFrameRetention: @unchecked Sendable {
     var msaaColor: MTLTexture?
     var msaaDepth: MTLTexture?
     var msaaStencil: MTLTexture?
+    var meshResources: GaussianSplatMeshResources?
 
     init(frame: SplatFrame?) {
         self.frame = frame
@@ -31,6 +32,10 @@ struct GaussianSplatFrameEncodeRequest {
     let depthSplitEntries: [DepthSplitEntry]
     let drawDepthPlane: Bool
     let planeDepths: [Float]
+    /// Scene-local to world transform for the current frame.
+    let model: simd_float4x4
+    /// Frame time in seconds for mesh UV scroll / vertex sway.
+    let time: Float
     let retention: GaussianSplatFrameRetention
 }
 
@@ -40,6 +45,7 @@ final class GaussianSplatFrameEncoder {
     private let layerRenderer: LayerRenderer
     private let resources: GaussianSplatMetalResources
     private let hud: GaussianSplatHUDOverlay
+    private let meshResources: GaussianSplatMeshResources?
     private let logger: SplatLogger
     private let indexedSplatCount = 1024
 
@@ -51,11 +57,13 @@ final class GaussianSplatFrameEncoder {
         layerRenderer: LayerRenderer,
         resources: GaussianSplatMetalResources,
         hud: GaussianSplatHUDOverlay,
+        meshResources: GaussianSplatMeshResources? = nil,
         logger: SplatLogger
     ) {
         self.layerRenderer = layerRenderer
         self.resources = resources
         self.hud = hud
+        self.meshResources = meshResources
         self.logger = logger
         #if !targetEnvironment(simulator)
         if layerRenderer.configuration.layout == .layered {
@@ -69,6 +77,7 @@ final class GaussianSplatFrameEncoder {
     }
 
     func encode(_ request: GaussianSplatFrameEncodeRequest) {
+        request.retention.meshResources = meshResources
         let drawable = request.drawable
         let views = request.views
         guard let firstView = views.first else { return }
@@ -232,6 +241,9 @@ final class GaussianSplatFrameEncoder {
                stencil.storageMode != .memoryless {
                 allocations.append(stencil)
             }
+            if let meshResources {
+                allocations.append(contentsOf: meshResources.residencyAllocations)
+            }
             frameResidencySet.addAllocations(allocations)
             frameResidencySet.commit()
         }
@@ -279,6 +291,15 @@ final class GaussianSplatFrameEncoder {
                 depths: request.planeDepths
             )
         }
+        // Fixed staged order: backgroundMesh -> backdrop effects ->
+        // subject splats -> foregroundMesh -> foreground effects/overlays ->
+        // HUD. Mesh draws use the portal-equal depth state and never
+        // interleave depth with the splat stream.
+        encodeMeshLayersLayered(
+            encoder: encoder,
+            stage: .background,
+            request: request
+        )
         for effect in request.activeEffects where effect.placement == .background {
             effect.encodeLayeredDraw(
                 encoder: encoder,
@@ -300,6 +321,11 @@ final class GaussianSplatFrameEncoder {
             splatDepthState: splatDepthState
         )
 
+        encodeMeshLayersLayered(
+            encoder: encoder,
+            stage: .foreground,
+            request: request
+        )
         for effect in request.activeEffects where effect.placement == .foreground {
             effect.encodeLayeredDraw(
                 encoder: encoder,
@@ -465,6 +491,12 @@ final class GaussianSplatFrameEncoder {
                 && splitCounts.count == request.depthSplitEntries.count
 
             if let eyeContext {
+                encodeMeshLayersDedicated(
+                    encoder: encoder,
+                    stage: .background,
+                    request: request,
+                    eyeContext: eyeContext
+                )
                 encodeEffects(
                     encoder: encoder,
                     placement: .background,
@@ -534,6 +566,12 @@ final class GaussianSplatFrameEncoder {
                 )
             }
             if let eyeContext {
+                encodeMeshLayersDedicated(
+                    encoder: encoder,
+                    stage: .foreground,
+                    request: request,
+                    eyeContext: eyeContext
+                )
                 encodeEffects(
                     encoder: encoder,
                     placement: .foreground,
@@ -549,6 +587,146 @@ final class GaussianSplatFrameEncoder {
                 device: layerRenderer.device
             )
             encoder.endEncoding()
+        }
+    }
+
+    // MARK: - Mesh environment layers
+
+    private func encodeMeshLayersLayered(
+        encoder: MTLRenderCommandEncoder,
+        stage: GaussianSplatMeshLayerStage,
+        request: GaussianSplatFrameEncodeRequest
+    ) {
+        guard let meshResources else { return }
+        let layers = stage == .background
+            ? meshResources.backgroundLayers
+            : meshResources.foregroundLayers
+        guard !layers.isEmpty,
+              let firstEye = request.eyeContexts.first else { return }
+        let secondEye = request.eyeContexts.count > 1
+            ? request.eyeContexts[1]
+            : firstEye
+        for layer in layers {
+            let worldTransform = request.model * layer.transform
+            var uniforms = GaussianMeshUniformsArray(
+                eye0: makeMeshUniforms(
+                    layer: layer,
+                    worldTransform: worldTransform,
+                    viewProjection: firstEye.viewProjection,
+                    time: request.time
+                ),
+                eye1: makeMeshUniforms(
+                    layer: layer,
+                    worldTransform: worldTransform,
+                    viewProjection: secondEye.viewProjection,
+                    time: request.time
+                )
+            )
+            encodeMeshLayer(
+                layer,
+                encoder: encoder,
+                uniforms: &uniforms,
+                time: request.time
+            )
+        }
+    }
+
+    private func encodeMeshLayersDedicated(
+        encoder: MTLRenderCommandEncoder,
+        stage: GaussianSplatMeshLayerStage,
+        request: GaussianSplatFrameEncodeRequest,
+        eyeContext: GaussianSplatEyeContext
+    ) {
+        guard let meshResources else { return }
+        let layers = stage == .background
+            ? meshResources.backgroundLayers
+            : meshResources.foregroundLayers
+        guard !layers.isEmpty else { return }
+        for layer in layers {
+            let worldTransform = request.model * layer.transform
+            let value = makeMeshUniforms(
+                layer: layer,
+                worldTransform: worldTransform,
+                viewProjection: eyeContext.viewProjection,
+                time: request.time
+            )
+            var uniforms = GaussianMeshUniformsArray(eye0: value, eye1: value)
+            encodeMeshLayer(
+                layer,
+                encoder: encoder,
+                uniforms: &uniforms,
+                time: request.time
+            )
+        }
+    }
+
+    private func makeMeshUniforms(
+        layer: GaussianMeshLayerGPU,
+        worldTransform: simd_float4x4,
+        viewProjection: simd_float4x4,
+        time: Float
+    ) -> GaussianMeshUniforms {
+        let sway = layer.sway
+        return GaussianMeshUniforms(
+            viewProjectionModel: viewProjection * worldTransform,
+            timeParams: SIMD4<Float>(time, 0, 0, 0),
+            sway: SIMD4<Float>(
+                sway?.amplitude ?? 0,
+                sway?.frequency ?? 0,
+                sway?.speed ?? 0,
+                sway?.phase ?? 0
+            )
+        )
+    }
+
+    private func encodeMeshLayer(
+        _ layer: GaussianMeshLayerGPU,
+        encoder: MTLRenderCommandEncoder,
+        uniforms: inout GaussianMeshUniformsArray,
+        time: Float
+    ) {
+        // `resources.depthState` is depth-always / no-write with the portal
+        // stencil compare-equal state when the portal mask is active. Mesh
+        // layers are double-sided and stay in fixed staged order; they never
+        // disturb the constant depth proxy or splat depth writes.
+        encoder.setVertexBuffer(layer.vertexBuffer, offset: 0, index: 0)
+        encoder.setVertexBytes(
+            &uniforms,
+            length: MemoryLayout<GaussianMeshUniformsArray>.stride,
+            index: 1
+        )
+        for submesh in layer.submeshes {
+            var material = GaussianMeshMaterialUniforms(
+                color: submesh.color,
+                uvScroll: SIMD4<Float>(
+                    submesh.scrollVelocity.x * time,
+                    submesh.scrollVelocity.y * time,
+                    submesh.premultiplied ? 1 : 0,
+                    0
+                )
+            )
+            encoder.setRenderPipelineState(submesh.pipeline)
+            encoder.setDepthStencilState(resources.depthState)
+            encoder.setCullMode(.none)
+            encoder.setVertexBytes(
+                &material,
+                length: MemoryLayout<GaussianMeshMaterialUniforms>.stride,
+                index: 2
+            )
+            encoder.setFragmentBytes(
+                &material,
+                length: MemoryLayout<GaussianMeshMaterialUniforms>.stride,
+                index: 0
+            )
+            encoder.setFragmentTexture(submesh.texture, index: 0)
+            encoder.setFragmentSamplerState(submesh.sampler, index: 0)
+            encoder.drawIndexedPrimitives(
+                type: .triangle,
+                indexCount: submesh.indexCount,
+                indexType: .uint32,
+                indexBuffer: layer.indexBuffer,
+                indexBufferOffset: submesh.indexOffset * MemoryLayout<UInt32>.stride
+            )
         }
     }
 

@@ -492,3 +492,75 @@ fragment float4 gaussianSplatHUDFragment(
     if (color.a < 0.01) { discard_fragment(); }
     return color;
 }
+
+// MARK: - Mesh environment layers
+
+// Keep in sync with GaussianMeshGPUVertex / GaussianMeshUniforms /
+// GaussianMeshMaterialUniforms in GaussianSplatMeshResources.swift.
+struct MeshGPUVertex {
+    float3 position;
+    float2 uv;
+    float4 color;
+};
+
+struct MeshUniforms {
+    float4x4 viewProjectionModel;
+    float4 timeParams;   // x: frame time (seconds)
+    float4 sway;         // x amplitude, y frequency, z speed, w phase
+};
+
+struct MeshUniformsArray {
+    MeshUniforms values[2];
+};
+
+struct MeshMaterialUniforms {
+    float4 color;        // linear RGBA multiplier
+    float4 uvScroll;     // xy: scroll offset, z: premultiplied flag
+};
+
+struct MeshVaryings {
+    float4 position [[position]];
+    float2 uv;
+    float4 color;
+};
+
+vertex MeshVaryings meshLayerVertex(
+    uint vertexID [[vertex_id]],
+    ushort amplificationID [[amplification_id]],
+    device const MeshGPUVertex *vertices [[buffer(0)]],
+    constant MeshUniformsArray &uniformsArray [[buffer(1)]],
+    constant MeshMaterialUniforms &material [[buffer(2)]]
+) {
+    MeshUniforms u = uniformsArray.values[min(int(amplificationID), 1)];
+    MeshGPUVertex v = vertices[vertexID];
+    float3 localPosition = v.position;
+    if (u.sway.x > 0.0) {
+        float weight = clamp(v.uv.y, 0.0, 1.0);
+        float phase = u.timeParams.x * u.sway.z
+            + (v.position.x + v.position.z) * u.sway.y
+            + u.sway.w;
+        float offset = sin(phase) * u.sway.x * weight;
+        localPosition.x += offset;
+        localPosition.z += offset;
+    }
+    MeshVaryings out;
+    out.position = u.viewProjectionModel * float4(localPosition, 1.0);
+    out.uv = v.uv + material.uvScroll.xy;
+    out.color = v.color;
+    return out;
+}
+
+fragment float4 meshLayerFragment(
+    MeshVaryings in [[stage_in]],
+    constant MeshMaterialUniforms &material [[buffer(0)]],
+    texture2d<float> baseColorTexture [[texture(0)]],
+    sampler baseColorSampler [[sampler(0)]]
+) {
+    float4 texel = baseColorTexture.sample(baseColorSampler, in.uv);
+    float3 rgb = material.color.rgb * in.color.rgb * texel.rgb;
+    float alpha = clamp(material.color.a * in.color.a * texel.a, 0.0, 1.0);
+    if (material.uvScroll.z > 0.5) {
+        return float4(rgb * alpha, alpha);
+    }
+    return float4(rgb, 1.0);
+}

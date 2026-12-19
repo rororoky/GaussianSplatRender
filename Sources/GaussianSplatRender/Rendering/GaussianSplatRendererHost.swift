@@ -21,6 +21,7 @@ final class GaussianSplatRendererHost {
             settings: session.settings,
             navigation: session.navigation,
             effects: session.effects,
+            meshComposition: session.meshComposition,
             stats: session.stats,
             hud: session.hud,
             logger: session.coreLogger,

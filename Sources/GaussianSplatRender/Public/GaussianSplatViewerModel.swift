@@ -25,6 +25,8 @@ public final class GaussianSplatViewerModel: ObservableObject {
     public var scene: GaussianSplatScene? { session.scene }
     public var configuration: GaussianSplatRenderConfiguration { session.configuration }
     public var effects: [any GaussianSplatEffect] { session.effects }
+    public var meshComposition: GaussianSplatSceneComposition { session.meshComposition }
+    public var meshLayers: [GaussianSplatMeshLayerRegistration] { session.meshLayers }
 
     public init(
         configuration: GaussianSplatRenderConfiguration = .init(),
@@ -67,6 +69,16 @@ public final class GaussianSplatViewerModel: ObservableObject {
 
     public func setEffects(_ effects: [any GaussianSplatEffect]) {
         session.setEffects(effects)
+        syncFromSession()
+    }
+
+    public func setMeshLayers(_ layers: [GaussianSplatMeshLayerRegistration]) throws {
+        try session.setMeshLayers(layers)
+        syncFromSession()
+    }
+
+    public func setMeshComposition(_ composition: GaussianSplatSceneComposition) {
+        session.setMeshComposition(composition)
         syncFromSession()
     }
 
