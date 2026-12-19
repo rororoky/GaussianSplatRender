@@ -39,15 +39,19 @@ struct GaussianMeshMaterialUniforms {
     /// Linear RGBA material multiplier.
     var color: SIMD4<Float>
     /// xy: computed UV scroll offset; z: 1 when output is premultiplied
-    /// (alpha/additive blend), 0 for opaque.
+    /// (alpha/additive blend), 0 for opaque; w: unused.
     var uvScroll: SIMD4<Float>
+    /// x: emissive pulse amplitude (0...1); y: phase angle
+    /// `2π * frequencyHz * t + phase`; z: 1 for `.emissive` materials, else 0;
+    /// w: unused.
+    var emissivePulse: SIMD4<Float>
 }
 
 enum GaussianMeshGPUFormat {
     static let vertexStride = 48
     static let uniformsStride = 96
     static let uniformsArrayStride = 192
-    static let materialUniformsStride = 32
+    static let materialUniformsStride = 48
 
     static func validateLayout() throws {
         guard MemoryLayout<GaussianMeshGPUVertex>.stride == vertexStride,
@@ -78,6 +82,7 @@ final class GaussianMeshSubmeshDraw {
     let color: SIMD4<Float>
     let scrollVelocity: SIMD2<Float>
     let premultiplied: Bool
+    let isEmissive: Bool
 
     init(
         indexOffset: Int,
@@ -87,7 +92,8 @@ final class GaussianMeshSubmeshDraw {
         sampler: MTLSamplerState,
         color: SIMD4<Float>,
         scrollVelocity: SIMD2<Float>,
-        premultiplied: Bool
+        premultiplied: Bool,
+        isEmissive: Bool
     ) {
         self.indexOffset = indexOffset
         self.indexCount = indexCount
@@ -97,6 +103,7 @@ final class GaussianMeshSubmeshDraw {
         self.color = color
         self.scrollVelocity = scrollVelocity
         self.premultiplied = premultiplied
+        self.isEmissive = isEmissive
     }
 }
 
@@ -108,6 +115,7 @@ final class GaussianMeshLayerGPU {
     let indexBuffer: MTLBuffer
     let submeshes: [GaussianMeshSubmeshDraw]
     let sway: GaussianMeshVertexSway?
+    let emissivePulse: GaussianMeshEmissivePulse?
 
     init(
         name: String,
@@ -116,7 +124,8 @@ final class GaussianMeshLayerGPU {
         vertexBuffer: MTLBuffer,
         indexBuffer: MTLBuffer,
         submeshes: [GaussianMeshSubmeshDraw],
-        sway: GaussianMeshVertexSway?
+        sway: GaussianMeshVertexSway?,
+        emissivePulse: GaussianMeshEmissivePulse?
     ) {
         self.name = name
         self.stage = stage
@@ -125,6 +134,7 @@ final class GaussianMeshLayerGPU {
         self.indexBuffer = indexBuffer
         self.submeshes = submeshes
         self.sway = sway
+        self.emissivePulse = emissivePulse
     }
 }
 
@@ -445,7 +455,8 @@ final class GaussianSplatMeshResources {
                 sampler: sampler,
                 color: material.color,
                 scrollVelocity: material.uvScrollVelocity ?? .zero,
-                premultiplied: mode != .opaque
+                premultiplied: mode != .opaque,
+                isEmissive: material.flags.contains(.emissive)
             ))
         }
         guard !submeshes.isEmpty else {
@@ -462,7 +473,8 @@ final class GaussianSplatMeshResources {
                 vertexBuffer: vertexBuffer,
                 indexBuffer: indexBuffer,
                 submeshes: submeshes,
-                sway: layer.vertexSway
+                sway: layer.vertexSway,
+                emissivePulse: registration.emissivePulse?.validated()
             ),
             textures: textures
         )

@@ -35,7 +35,8 @@ struct GaussianSplatFrameEncodeRequest {
     let planeDepths: [Float]
     /// Scene-local to world transform for the current frame.
     let model: simd_float4x4
-    /// Frame time in seconds for mesh UV scroll / vertex sway.
+    /// Effective Mesh-layer animation time in seconds (0 when Mesh animation
+    /// is disabled) for UV scroll, vertex sway and emissive pulse.
     let time: Float
     /// Validated lightweight post configuration for this frame.
     let post: GaussianSplatPostConfiguration
@@ -1221,6 +1222,11 @@ final class GaussianSplatFrameEncoder {
             length: MemoryLayout<GaussianMeshUniformsArray>.stride,
             index: 1
         )
+        let pulseAngle = GaussianMeshAnimationResolver.pulseAngle(
+            pulse: layer.emissivePulse,
+            time: time
+        )
+        let pulseAmplitude = layer.emissivePulse?.validated().amplitude ?? 0
         for submesh in layer.submeshes {
             var material = GaussianMeshMaterialUniforms(
                 color: submesh.color,
@@ -1228,6 +1234,12 @@ final class GaussianSplatFrameEncoder {
                     submesh.scrollVelocity.x * time,
                     submesh.scrollVelocity.y * time,
                     submesh.premultiplied ? 1 : 0,
+                    0
+                ),
+                emissivePulse: SIMD4<Float>(
+                    pulseAmplitude,
+                    pulseAngle,
+                    submesh.isEmissive ? 1 : 0,
                     0
                 )
             )

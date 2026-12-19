@@ -71,32 +71,79 @@ public enum GaussianSplatMeshLayerStage: Int, CaseIterable, Sendable, Equatable,
 
 // MARK: - Mesh layer registration
 
+/// Optional per-registration emissive pulse for HDR/emissive materials.
+///
+/// For materials carrying the `.emissive` flag, the mesh fragment shader
+/// multiplies linear RGB by
+/// `max(1 + amplitude * sin(2π * frequencyHz * t + phase), 0)`, where `t` is
+/// the gated Mesh animation time (0 when `meshAnimation.isEnabled` is false)
+/// and `amplitude` is clamped to `0...1`. Only RGB is modulated, before any
+/// premultiplied-alpha multiplication; alpha and blend behavior are unchanged.
+/// A phase of 0 gives the neutral baseline scale 1.0 at `t = 0`. `nil`
+/// (the default) leaves output unchanged.
+public struct GaussianMeshEmissivePulse: Sendable, Equatable {
+    /// Pulse depth, clamped to `0...1`; non-finite values become 0.
+    public var amplitude: Float
+    /// Pulse frequency in Hz, clamped to `>= 0`; non-finite values become 0.
+    public var frequencyHz: Float
+    /// Phase offset in radians; non-finite values become 0.
+    public var phase: Float
+
+    public init(
+        amplitude: Float = 0,
+        frequencyHz: Float = 0,
+        phase: Float = 0
+    ) {
+        self.amplitude = amplitude
+        self.frequencyHz = frequencyHz
+        self.phase = phase
+    }
+
+    /// Returns a normalized copy with finite defaults and clamped ranges.
+    public func validated() -> Self {
+        var copy = self
+        copy.amplitude = amplitude.isFinite
+            ? min(max(amplitude, 0), 1)
+            : 0
+        copy.frequencyHz = frequencyHz.isFinite
+            ? max(frequencyHz, 0)
+            : 0
+        copy.phase = phase.isFinite ? phase : 0
+        return copy
+    }
+}
+
 /// One decoded generic Mesh layer placed at a fixed scene stage.
 ///
 /// `transform` maps asset-local metres into scene-local space; the renderer
 /// applies the session's scene placement/navigation transform on top of it.
 /// `textureBaseURL` is required whenever the layer references textures; those
 /// paths were already validated to be relative and traversal-free by the GMSL
-/// decoder and are resolved beneath this directory.
+/// decoder and are resolved beneath this directory. `emissivePulse` optionally
+/// modulates the linear RGB of this layer's `.emissive` materials over the
+/// gated Mesh animation time; `nil` leaves them unchanged.
 public struct GaussianSplatMeshLayerRegistration: Sendable, Equatable {
     public var name: String
     public var stage: GaussianSplatMeshLayerStage
     public var layer: GaussianMeshLayer
     public var textureBaseURL: URL?
     public var transform: simd_float4x4
+    public var emissivePulse: GaussianMeshEmissivePulse?
 
     public init(
         name: String,
         stage: GaussianSplatMeshLayerStage = .background,
         layer: GaussianMeshLayer,
         textureBaseURL: URL? = nil,
-        transform: simd_float4x4 = matrix_identity_float4x4
+        transform: simd_float4x4 = matrix_identity_float4x4,
+        emissivePulse: GaussianMeshEmissivePulse? = nil
     ) {
         self.name = name
         self.stage = stage
         self.layer = layer
         self.textureBaseURL = textureBaseURL
         self.transform = transform
+        self.emissivePulse = emissivePulse
     }
 
     /// Loads a `.gmsl` layer and wraps it as a registration. `name` defaults
@@ -106,6 +153,7 @@ public struct GaussianSplatMeshLayerRegistration: Sendable, Equatable {
         stage: GaussianSplatMeshLayerStage = .background,
         textureBaseURL: URL? = nil,
         transform: simd_float4x4 = matrix_identity_float4x4,
+        emissivePulse: GaussianMeshEmissivePulse? = nil,
         name: String? = nil
     ) throws -> GaussianSplatMeshLayerRegistration {
         let layer = try GaussianMeshLayer.load(
@@ -117,7 +165,8 @@ public struct GaussianSplatMeshLayerRegistration: Sendable, Equatable {
             stage: stage,
             layer: layer,
             textureBaseURL: textureBaseURL,
-            transform: transform
+            transform: transform,
+            emissivePulse: emissivePulse
         )
     }
 }
@@ -180,7 +229,9 @@ public struct GaussianSplatSceneComposition: Sendable, Equatable {
                     name: registration.name
                 )
             }
-            validated.append((index, registration))
+            var normalized = registration
+            normalized.emissivePulse = registration.emissivePulse?.validated()
+            validated.append((index, normalized))
         }
 
         // Stable fixed-stage resolution: stage order first, then the caller's

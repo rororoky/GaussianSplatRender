@@ -351,31 +351,53 @@ public struct GaussianSplatPostConfiguration: Sendable, Equatable {
     }
 }
 
+/// Gates time-driven Mesh-layer animation (UV scroll, vertex sway and
+/// per-registration emissive pulse). Enabled by default, preserving the
+/// existing animated Mesh behavior. Disabling freezes every Mesh layer at
+/// time 0 (the static Gate 1 composition) without affecting splats, effects,
+/// post-processing or HUD.
+public struct GaussianSplatMeshAnimationConfiguration: Sendable, Equatable {
+    /// When false, all Mesh-layer animation sees a frozen time of 0 seconds.
+    public var isEnabled: Bool
+
+    public init(isEnabled: Bool = true) {
+        self.isEnabled = isEnabled
+    }
+
+    public func validated() -> Self {
+        self
+    }
+}
+
 /// Runtime configuration for one Metal render session.
 public struct GaussianSplatRenderConfiguration: Sendable, Equatable {
     public var quality: GaussianSplatQualityConfiguration
     public var compositor: GaussianSplatCompositorConfiguration
     public var placement: GaussianSplatPlacement
     public var post: GaussianSplatPostConfiguration
+    public var meshAnimation: GaussianSplatMeshAnimationConfiguration
 
-    /// Default configuration (no post-processing).
+    /// Default configuration (no post-processing, Mesh animation enabled).
     public init() {
         self.quality = .init()
         self.compositor = .init()
         self.placement = .automatic
         self.post = .init()
+        self.meshAnimation = .init()
     }
 
     public init(
         quality: GaussianSplatQualityConfiguration = .init(),
         compositor: GaussianSplatCompositorConfiguration = .init(),
         placement: GaussianSplatPlacement = .automatic,
-        post: GaussianSplatPostConfiguration = .init()
+        post: GaussianSplatPostConfiguration = .init(),
+        meshAnimation: GaussianSplatMeshAnimationConfiguration = .init()
     ) {
         self.quality = quality
         self.compositor = compositor
         self.placement = placement
         self.post = post
+        self.meshAnimation = meshAnimation
     }
 
     /// Convenience initializer for the common quality/placement preset.
@@ -392,7 +414,8 @@ public struct GaussianSplatRenderConfiguration: Sendable, Equatable {
                 constantDepthProxy: constantDepthProxy
             ),
             placement: placement,
-            post: .init()
+            post: .init(),
+            meshAnimation: .init()
         )
     }
 
@@ -401,6 +424,7 @@ public struct GaussianSplatRenderConfiguration: Sendable, Equatable {
         copy.quality = quality.validated()
         copy.compositor = compositor.validated()
         copy.post = post.validated()
+        copy.meshAnimation = meshAnimation.validated()
         if case .fixedInterior(let eyeHeight) = placement {
             copy.placement = .fixedInterior(
                 eyeHeight: eyeHeight.isFinite
