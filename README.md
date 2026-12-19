@@ -35,8 +35,64 @@ triangle indices, contiguous multi-material submeshes, a material table
 (`unlit`, `emissive`/HDR, `additive`, `alpha` flags with linear RGBA color and
 optional UV scroll), a relative-path texture table with wrap modes, and
 optional vertex-sway parameters. Malformed, truncated, unsupported-version or
-bad-reference inputs throw typed `GaussianMeshLayerError` values. GPU setup and
-staged rendering of loaded layers are layered on top of this API.
+bad-reference inputs throw typed `GaussianMeshLayerError` values.
+
+### Staged mesh rendering
+
+Mesh layers are generic: the package assigns no theme assets or paths. Load a
+layer, choose its fixed stage, and register it on the session before opening
+the immersive space:
+
+```swift
+let sky = try GaussianSplatMeshLayerRegistration.load(
+    from: skyURL,                    // .gmsl
+    stage: .background,              // far/background Mesh stage
+    textureBaseURL: resourceRoot
+)
+let grass = try GaussianSplatMeshLayerRegistration.load(
+    from: grassURL,
+    stage: .foreground,              // foreground Mesh stage
+    textureBaseURL: resourceRoot,
+    transform: grassTransform        // asset-local -> scene-local
+)
+try session.setMeshLayers([grass, sky]) // resolved into fixed stage order
+```
+
+- **Fixed stage order:** `GaussianSplatSceneStage.drawOrder` is
+  `backgroundMesh -> subjectSplat -> foregroundMesh -> overlay -> hud`.
+  `GaussianSplatSceneComposition` resolves registrations in any input order
+  into that order, preserving registration order within a stage. It rejects
+  empty names, non-finite transforms and textured layers without a
+  `textureBaseURL`. `GaussianSplatSession.setMeshLayers(_:)` validates and
+  stores the composition and logs a concise registration summary; existing
+  `GaussianSplatEffect` placement semantics are unchanged.
+- **Draw order per pass:** constant depth plane -> background Mesh layers ->
+  existing background effects -> unsplit scene-depth effects -> splat stream
+  (interleaved with scene-depth effects) -> foreground Mesh layers ->
+  foreground effects/overlays -> HUD. Stages are never depth-interleaved;
+  Mesh layers are double-sided (`cullMode = .none`) and draw with the portal
+  stencil compare-equal depth state without writing depth, so the constant
+  depth proxy stays intact.
+- **Materials:** output is unlit linear
+  `texture (sRGB -> linear) * vertex color * material color`. Material flags
+  choose opaque, premultiplied alpha or additive blending
+  (`additive` + `alpha` is rejected by the decoder). RGB above `1.0` linear
+  is passed through untouched for HDR emissive elements into HDR targets
+  (`RGBA16Float` on device; simulator's native LDR color format clamps as
+  expected).
+- **Animation:** only configured parameters animate. Per-material
+  `uvScrollVelocity` offsets UVs by `velocity * frameTime`; layer
+  `vertexSway` offsets local XZ by
+  `sin(time * speed + (x + z) * frequency + phase) * amplitude * weight`
+  with `weight = clamp(uv.y, 0, 1)`.
+- **Layouts and residency:** layered/progressive draws use vertex
+  amplification with `[[amplification_id]]` per-eye uniforms and never emit
+  explicit render-target/viewport indices; dedicated/full-immersion draws
+  each eye in its own pass. On device layered sessions all mesh buffers,
+  textures and pipelines are added to the per-frame `MTLResidencySet`;
+  simulator keeps skipping residency sets. Setup failures are logged once
+  through the injected `SplatLogger` and the affected layer is omitted
+  without stopping the renderer.
 
 ## Module layout
 
@@ -119,6 +175,7 @@ let scene = try GaussianSplatScene(radURL: radURL)
 session.load(scene, scopedURL: nil)
 session.apply(configuration)
 session.setEffects(effects)
+try session.setMeshLayers(meshLayers) // fixed backgroundMesh -> foregroundMesh order
 ```
 
 Useful members:
@@ -129,6 +186,9 @@ Useful members:
   (`current()`, `reset()`), no global singleton.
 - `session.hud: GaussianSplatHUDOverlay` — per-session head-following HUD
   texture/layout provider.
+- `session.meshComposition` / `session.meshLayers` — validated Mesh-layer
+  registrations resolved into fixed stage order; set through
+  `setMeshLayers(_:)` or `setMeshComposition(_:)` before opening the space.
 - `session.onUpdate` / `session.onRendererClosed` — main-actor change hooks.
 - `session.updateConfiguration { $0.quality.detailBudget = ... }` — validated
   configuration mutation; settings are applied atomically.
@@ -353,7 +413,8 @@ xcodebuild -project ../VisionSplatAR/VisionSplatAR.xcodeproj \
 
 Tests cover radix sorting (serial and parallel), placement bounds/solver,
 RAD codec primitives and path-escape rejection, GMSL mesh-layer decoding and
-validation, quality governor behavior and public configuration validation.
+validation, mesh stage composition/validation and GPU layout strides, quality
+governor behavior and public configuration validation.
 
 ## Adding it to another target
 
