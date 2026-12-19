@@ -175,6 +175,14 @@ session.updateConfiguration {
   presentation is encoded by the renderer before `commit`. Fullscreen post
   shaders select per-eye slices with `[[amplification_id]]` and never emit
   render-target/viewport indices.
+- **Foveation and fullscreen passes:** the offscreen scene pass attaches the
+  drawable's rasterization rate map and renders in logical screen space, but
+  its outputs are physical-layout textures. Bloom and composite are fullscreen
+  passes that copy physical pixels one-to-one: they must not attach the rate
+  map, must use physical-size viewports, and sample the physical textures with
+  their linear screen UVs. Leaving a rate map attached (or applying a second
+  screen-to-physical mapping) double-warps the image and breaks binocular
+  fusion.
 - **HUD:** drawn directly into the drawable after the post composite, so bloom,
   tonemapping and fog do not soften or tint interface text.
 - **Residency and diagnostics:** offscreen scene, depth/stencil, bloom textures

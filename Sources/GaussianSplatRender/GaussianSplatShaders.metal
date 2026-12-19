@@ -688,8 +688,12 @@ fragment float4 postCompositeFragment(
         address::clamp_to_edge
     );
     uint eye = min(in.eye, 1u);
-    float3 rgb = sceneColor.sample(linearSampler, in.uv, eye).rgb;
-    float depth = sceneDepth.sample(depthSampler, in.uv, eye);
+    // Both the offscreen scene and the drawable share the compositor's
+    // physical pixel layout; this pass renders at physical viewport size with
+    // no rate map and copies physical pixels one-to-one.
+    float2 sourceUV = in.uv;
+    float3 rgb = sceneColor.sample(linearSampler, sourceUV, eye).rgb;
+    float depth = sceneDepth.sample(depthSampler, sourceUV, eye);
 
     float2 ndc = float2(in.uv.x * 2.0 - 1.0, 1.0 - in.uv.y * 2.0);
     PostEyeUniforms eyeData = eyeUniforms.eyes[eye];
@@ -703,9 +707,9 @@ fragment float4 postCompositeFragment(
         1.0
     );
 
-    float3 bloom = bloom0.sample(linearSampler, in.uv, eye).rgb * 0.50
-        + bloom1.sample(linearSampler, in.uv, eye).rgb * 0.32
-        + bloom2.sample(linearSampler, in.uv, eye).rgb * 0.18;
+    float3 bloom = bloom0.sample(linearSampler, sourceUV, eye).rgb * 0.50
+        + bloom1.sample(linearSampler, sourceUV, eye).rgb * 0.32
+        + bloom2.sample(linearSampler, sourceUV, eye).rgb * 0.18;
     float exposure = max(colorUniforms.color.x, 0.0);
     rgb = max(rgb * exposure + bloom * colorUniforms.color.w, 0.0);
     rgb = mix(rgb, colorUniforms.fogColor.rgb * exposure, fogFactor);
