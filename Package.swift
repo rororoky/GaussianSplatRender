@@ -14,8 +14,18 @@ let package = Package(
     ],
     targets: [
         .target(
+            name: "GaussianSplatCore",
+            path: "Sources/GaussianSplatCore"
+        ),
+        .target(
             name: "GaussianSplatRender",
+            dependencies: ["GaussianSplatCore"],
             path: "Sources/GaussianSplatRender"
+        ),
+        .testTarget(
+            name: "GaussianSplatRenderTests",
+            dependencies: ["GaussianSplatCore", "GaussianSplatRender"],
+            path: "Tests/GaussianSplatRenderTests"
         )
     ],
     swiftLanguageModes: [.v5]

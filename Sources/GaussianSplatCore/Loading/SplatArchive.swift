@@ -16,13 +16,13 @@ import Foundation
 import Metal
 import simd
 
-nonisolated struct SplatNode: Sendable {
-    var center: SIMD3<Float>
+nonisolated package struct SplatNode: Sendable {
+    package var center: SIMD3<Float>
     /// Projected-size heuristic from gaussian-splat-lite's rad_lod.rs.
-    var radius: Float
-    var childStart: UInt32
-    var childCount: UInt16
-    var chunkIndex: UInt16
+    package var radius: Float
+    package var childStart: UInt32
+    package var childCount: UInt16
+    package var chunkIndex: UInt16
 }
 
 nonisolated struct SplatCodebooks: Sendable {
@@ -60,7 +60,7 @@ nonisolated struct SplatChunk: Sendable {
     }
 }
 
-nonisolated final class SplatArchive: @unchecked Sendable {
+nonisolated package final class SplatArchive: @unchecked Sendable {
     let meta: RADMeta
     let chunks: [SplatChunk]
     let nodes: [SplatNode]
@@ -73,11 +73,8 @@ nonisolated final class SplatArchive: @unchecked Sendable {
     let hasLOD: Bool
     let boundsMin: SIMD3<Float>
     let boundsMax: SIMD3<Float>
-    /// Outlier-trimmed bounds used for placement (0.5th/99.5th percentile).
-    let placementMin: SIMD3<Float>
-    let placementMax: SIMD3<Float>
-    let center: SIMD3<Float>
-    let extent: Float
+    /// Full and trimmed geometry computed by the shared placement analyzer.
+    package let geometry: SplatSceneGeometry
 
     private init(
         meta: RADMeta,
@@ -90,8 +87,7 @@ nonisolated final class SplatArchive: @unchecked Sendable {
         hasLOD: Bool,
         boundsMin: SIMD3<Float>,
         boundsMax: SIMD3<Float>,
-        placementMin: SIMD3<Float>,
-        placementMax: SIMD3<Float>
+        geometry: SplatSceneGeometry
     ) {
         self.meta = meta
         self.chunks = chunks
@@ -103,20 +99,19 @@ nonisolated final class SplatArchive: @unchecked Sendable {
         self.hasLOD = hasLOD
         self.boundsMin = boundsMin
         self.boundsMax = boundsMax
-        self.placementMin = placementMin
-        self.placementMax = placementMax
-        let origin = (placementMin + placementMax) * 0.5
-        self.center = origin
-        self.extent = max(
-            placementMax.x - placementMin.x,
-            max(placementMax.y - placementMin.y, placementMax.z - placementMin.z)
-        )
+        self.geometry = geometry
     }
+
+    /// Placement bounds (outlier-trimmed when possible).
+    var placementMin: SIMD3<Float> { geometry.placementBounds.min }
+    var placementMax: SIMD3<Float> { geometry.placementBounds.max }
+    var center: SIMD3<Float> { geometry.placementCenter }
+    var extent: Float { geometry.placementExtent }
 
     // MARK: - Loading
 
     /// Header-only read used by the launcher to detect external chunks.
-    nonisolated static func readHeader(radURL: URL) throws -> RADMeta {
+    nonisolated package static func readHeader(radURL: URL) throws -> RADMeta {
         let handle = try FileHandle(forReadingFrom: radURL)
         defer { try? handle.close() }
         guard let prefix = try handle.read(upToCount: 8), prefix.count == 8,
@@ -137,7 +132,7 @@ nonisolated final class SplatArchive: @unchecked Sendable {
     }
 
     /// `root` is the folder that owns the .rad and its .radc siblings.
-    nonisolated static func load(radURL: URL, root: URL) throws -> SplatArchive {
+    nonisolated package static func load(radURL: URL, root: URL) throws -> SplatArchive {
         let data = try Data(contentsOf: radURL, options: .mappedIfSafe)
         guard data.count >= 8,
               readU32LE(data, 0) == radMagic else {
@@ -163,7 +158,8 @@ nonisolated final class SplatArchive: @unchecked Sendable {
         }
 
         let chunksStart = 8 + roundUp8(metaLength)
-        let rootPath = root.standardizedFileURL.path
+        let resolvedRoot = root.standardizedFileURL.resolvingSymlinksInPath()
+        let rootPath = resolvedRoot.path
         var chunks: [SplatChunk] = []
         chunks.reserveCapacity(meta.chunks.count)
 
@@ -171,9 +167,10 @@ nonisolated final class SplatArchive: @unchecked Sendable {
             let chunkData: Data
             let chunkStart: Int
             if let filename = range.filename, !filename.isEmpty {
-                let candidate = root
+                let candidate = resolvedRoot
                     .appendingPathComponent(filename)
                     .standardizedFileURL
+                    .resolvingSymlinksInPath()
                 guard candidate.path.hasPrefix(rootPath + "/") else {
                     throw RADBinaryError.invalidData("RAD chunk escapes its folder: \(filename)")
                 }
@@ -200,10 +197,13 @@ nonisolated final class SplatArchive: @unchecked Sendable {
             )
             let chunkMeta = try JSONDecoder().decode(RADChunkMeta.self, from: chunkMetaData)
             let payloadStart = chunkStart + 8 + roundUp8(chunkMetaLength) + 8
-            let payloadEnd = payloadStart + chunkMeta.payloadBytes
-            guard payloadStart <= payloadEnd, payloadEnd <= chunkData.count else {
+            guard chunkMeta.payloadBytes >= 0,
+                  payloadStart >= 0,
+                  payloadStart <= chunkData.count,
+                  chunkMeta.payloadBytes <= chunkData.count - payloadStart else {
                 throw RADBinaryError.truncated
             }
+            let payloadEnd = payloadStart + chunkMeta.payloadBytes
             chunks.append(SplatChunk(
                 data: chunkData,
                 meta: chunkMeta,
@@ -215,6 +215,9 @@ nonisolated final class SplatArchive: @unchecked Sendable {
         // Codebooks live in chunk 0 and are small relative to the splats.
         var codebooks: SplatCodebooks?
         if let codeCount = meta.shCodeCount, codeCount > 0 {
+            guard codeCount <= 1_000_000 else {
+                throw RADBinaryError.invalidData("RAD SH codebook too large: \(codeCount)")
+            }
             guard let first = chunks.first else {
                 throw RADBinaryError.invalidData("RAD codebook missing chunk 0")
             }
@@ -309,8 +312,10 @@ nonisolated final class SplatArchive: @unchecked Sendable {
                     childCount: UInt16(clamping: childCounts[local]),
                     chunkIndex: UInt16(clamping: chunkIndex)
                 )
-                boundsMin = simd_min(boundsMin, c)
-                boundsMax = simd_max(boundsMax, c)
+                if c.x.isFinite, c.y.isFinite, c.z.isFinite {
+                    boundsMin = simd_min(boundsMin, c)
+                    boundsMax = simd_max(boundsMax, c)
+                }
             }
         }
 
@@ -353,17 +358,33 @@ nonisolated final class SplatArchive: @unchecked Sendable {
         )
 
         // Captures often contain a few flying splats far outside the scene.
-        // Use the 0.5th/99.5th percentile of sampled node centers for
-        // placement and walk-in sizing.
-        let robust = robustPlacementBounds(
-            nodes: nodes,
-            fallbackMin: boundsMin,
-            fallbackMax: boundsMax
+        // Use the shared robust/focus heuristics for placement and sizing.
+        let fullBounds = SplatBounds(min: boundsMin, max: boundsMax)
+        let robustBounds = SplatPlacementBoundsAnalyzer.robustBounds(
+            count: nodes.count,
+            center: { index in
+                let c = nodes[index].center
+                guard c.x.isFinite, c.y.isFinite, c.z.isFinite else { return nil }
+                return c
+            },
+            fallback: fullBounds
         )
-        let placement = focusPlacementBounds(
-            nodes: nodes,
-            fallbackMin: robust.min,
-            fallbackMax: robust.max
+        let detailScale: Float = 2
+        let placementBounds = SplatPlacementBoundsAnalyzer.focusBounds(
+            count: nodes.count,
+            detailCenter: { index in
+                let node = nodes[index]
+                guard node.childCount == 0,
+                      node.radius * 0.5 < detailScale else { return nil }
+                let c = node.center
+                guard c.x.isFinite, c.y.isFinite, c.z.isFinite else { return nil }
+                return c
+            },
+            fallback: robustBounds
+        )
+        let geometry = SplatPlacementBoundsAnalyzer.geometry(
+            fullBounds: fullBounds,
+            placementBounds: placementBounds
         )
         return SplatArchive(
             meta: meta,
@@ -376,8 +397,7 @@ nonisolated final class SplatArchive: @unchecked Sendable {
             hasLOD: meta.lodTree ?? false,
             boundsMin: boundsMin,
             boundsMax: boundsMax,
-            placementMin: placement.min,
-            placementMax: placement.max
+            geometry: geometry
         )
     }
 
@@ -629,96 +649,6 @@ nonisolated final class SplatArchive: @unchecked Sendable {
             count: chunk.count,
             minimum: property.minimum,
             maximum: property.maximum
-        )
-    }
-
-    /// Find the densest cluster of small detail leaves and frame that object
-    /// rather than the global bounds. A captured background shell is often
-    /// made of a few very large splats; global bounds make the main object a
-    /// tiny dot and put the camera inside that shell.
-    private nonisolated static func focusPlacementBounds(
-        nodes: [SplatNode],
-        fallbackMin: SIMD3<Float>,
-        fallbackMax: SIMD3<Float>
-    ) -> (min: SIMD3<Float>, max: SIMD3<Float>) {
-        let cellSize: Float = 5
-        let focusRadius: Float = 8
-        let detailScale: Float = 2
-        var grid: [SIMD3<Int32>: Int] = [:]
-        grid.reserveCapacity(8192)
-        for node in nodes where node.childCount == 0 && node.radius * 0.5 < detailScale {
-            let key = SIMD3<Int32>(
-                Int32(floor(node.center.x / cellSize)),
-                Int32(floor(node.center.y / cellSize)),
-                Int32(floor(node.center.z / cellSize))
-            )
-            grid[key, default: 0] += 1
-        }
-        guard let peak = grid.max(by: { $0.value < $1.value }), peak.value >= 64 else {
-            return (fallbackMin, fallbackMax)
-        }
-        let peakCenter = (SIMD3<Float>(
-            Float(peak.key.x), Float(peak.key.y), Float(peak.key.z)
-        ) + SIMD3(repeating: 0.5)) * cellSize
-
-        var xs: [Float] = []
-        var ys: [Float] = []
-        var zs: [Float] = []
-        xs.reserveCapacity(400_000)
-        ys.reserveCapacity(400_000)
-        zs.reserveCapacity(400_000)
-        for node in nodes where node.childCount == 0 && node.radius * 0.5 < detailScale {
-            guard simd_distance(node.center, peakCenter) < focusRadius else { continue }
-            xs.append(node.center.x)
-            ys.append(node.center.y)
-            zs.append(node.center.z)
-        }
-        guard xs.count >= 16 else { return (fallbackMin, fallbackMax) }
-        xs.sort(); ys.sort(); zs.sort()
-        func pick(_ values: [Float], _ fraction: Double) -> Float {
-            values[min(values.count - 1, Int(Double(values.count - 1) * fraction))]
-        }
-        let lo = SIMD3<Float>(pick(xs, 0.005), pick(ys, 0.005), pick(zs, 0.005))
-        let hi = SIMD3<Float>(pick(xs, 0.995), pick(ys, 0.995), pick(zs, 0.995))
-        let extent = hi - lo
-        guard extent.x.isFinite, extent.y.isFinite, extent.z.isFinite,
-              max(extent.x, max(extent.y, extent.z)) >= 0.01 else {
-            return (fallbackMin, fallbackMax)
-        }
-        return (lo, hi)
-    }
-
-    private nonisolated static func robustPlacementBounds(
-        nodes: [SplatNode],
-        fallbackMin: SIMD3<Float>,
-        fallbackMax: SIMD3<Float>
-    ) -> (min: SIMD3<Float>, max: SIMD3<Float>) {
-        let stride = max(1, nodes.count / 200_000)
-        var xs: [Float] = []
-        var ys: [Float] = []
-        var zs: [Float] = []
-        xs.reserveCapacity(min(nodes.count, 200_000) + 1)
-        ys.reserveCapacity(min(nodes.count, 200_000) + 1)
-        zs.reserveCapacity(min(nodes.count, 200_000) + 1)
-        var index = 0
-        while index < nodes.count {
-            let c = nodes[index].center
-            if c.x.isFinite, c.y.isFinite, c.z.isFinite {
-                xs.append(c.x)
-                ys.append(c.y)
-                zs.append(c.z)
-            }
-            index += stride
-        }
-        guard !xs.isEmpty else { return (fallbackMin, fallbackMax) }
-        xs.sort()
-        ys.sort()
-        zs.sort()
-        let low = Int(Float(xs.count - 1) * 0.005)
-        let high = xs.count - 1 - low
-        return (
-            SIMD3(xs[low], ys[low], zs[low]),
-            SIMD3(xs[high], ys[high], zs[high])
         )
     }
 

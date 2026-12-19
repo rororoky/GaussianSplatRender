@@ -14,20 +14,6 @@ import Metal
 import QuartzCore
 import simd
 
-nonisolated struct SplatCamera: Sendable {
-    /// World-space camera position.
-    var position: SIMD3<Float>
-    /// World-space forward direction (unit).
-    var forward: SIMD3<Float>
-    /// World -> view for the centre of the two eyes.
-    var viewMatrix: simd_float4x4
-    /// View -> clip for the centre of the two eyes.
-    var projectionMatrix: simd_float4x4
-    /// Approximate pixels per unit at one metre.
-    var pixelScale: Float
-    var viewportSize: SIMD2<Float>
-}
-
 /// Conservative view-frustum test in scene-local space. Each plane is from the
 /// clipped-space inequalities with the same 1.3x NDC margin the vertex shader
 /// uses, expanded by the node's bounding sphere. A node passes only when its
@@ -146,9 +132,10 @@ private struct CutScoring {
     let modelScale: Float
     let pixelScale: Float
     let orthographic: Bool
+    let sorting: SplatSortingMode
 }
 
-nonisolated final class SplatStreamer: @unchecked Sendable {
+nonisolated package final class SplatStreamer: @unchecked Sendable {
     /// Constant-time priority buckets keyed by floor(log2(projected size)).
     /// A comparison heap costs O(log n) over millions of refinements and was
     /// the dominant build cost at high budgets. Four buckets per float
@@ -158,6 +145,7 @@ nonisolated final class SplatStreamer: @unchecked Sendable {
         var node: Int32
         var prioritySquared: Float
         var distanceSquared: Float
+        var sortDistance: Float
     }
 
     private final class NodeHeap {
@@ -181,7 +169,12 @@ nonisolated final class SplatStreamer: @unchecked Sendable {
             highest = -1
         }
 
-        func push(_ node: Int, prioritySquared: Float, distanceSquared: Float) {
+        func push(
+            _ node: Int,
+            prioritySquared: Float,
+            distanceSquared: Float,
+            sortDistance: Float
+        ) {
             let bucket: Int
             if prioritySquared.isFinite, prioritySquared > 0 {
                 let bits = prioritySquared.bitPattern
@@ -197,7 +190,8 @@ nonisolated final class SplatStreamer: @unchecked Sendable {
             buckets[bucket].items.append(HeapItem(
                 node: Int32(node),
                 prioritySquared: prioritySquared,
-                distanceSquared: distanceSquared
+                distanceSquared: distanceSquared,
+                sortDistance: sortDistance
             ))
             total += 1
             if bucket > highest { highest = bucket }
@@ -216,7 +210,8 @@ nonisolated final class SplatStreamer: @unchecked Sendable {
 
     let archive: SplatArchive
     private let device: MTLDevice
-    private var budget: Int
+    private let logger: SplatLogger
+    private let stats: SplatStatsStore
     private let buildQueue = DispatchQueue(
         label: "GaussianSplat.streamer",
         qos: .userInitiated
@@ -232,17 +227,15 @@ nonisolated final class SplatStreamer: @unchecked Sendable {
     )
     private let lock = NSLock()
     private var frame: SplatFrame?
-    private var pendingCamera: SplatCamera?
-    private var lastRequestedCamera: SplatCamera?
+    private var pendingRequest: SplatFrameRequest?
+    private var lastRequestedRequest: SplatFrameRequest?
     private var lastBuildPosition = SIMD3<Float>(repeating: .greatestFiniteMagnitude)
     private var lastBuildForward = SIMD3<Float>(0, 0, -1)
-    /// Distances from the camera (far to near) at which `.sceneDepth` effects
-    /// split the sorted splat list. Empty disables splitting.
-    private var depthSplitDistances: [Float] = []
     private var lastBuildTime: CFTimeInterval = 0
     private var forceRebuild = true
     private var deferredRebuild = false
     private var isBuilding = false
+    private var shutdownRequested = false
     private var chunks: [Int: SplatChunkGPU] = [:]
     private var resident: Set<Int> = []
     private var activeChunks: Set<Int> = []
@@ -252,8 +245,7 @@ nonisolated final class SplatStreamer: @unchecked Sendable {
     private var decoding: Set<Int> = []
     private var prefetchStarted = false
     private let maxConcurrentDecodes = 2
-    private let indexRing: SplatIndexBufferRing
-    private let sorter = SplatIndexSorter()
+    private let publisher: SplatFramePublisher
     private var cutEntries = [ChunkedSplatIndex]()
     private var cutDepths = [Float]()
     /// 5% refinement hysteresis: nodes expanded by the previous cut stay
@@ -264,11 +256,6 @@ nonisolated final class SplatStreamer: @unchecked Sendable {
     private let nodeHeap = NodeHeap()
     private let chunkBases: [Int]
     private let chunkCounts: [Int]
-    /// Opt-in CPU frustum culling. Benchmarking showed the 5-plane sphere test
-    /// costs ~12 ms per 770k-splat cut on the CPU while the vertex shader's
-    /// early clip rejection already discards these splats for much less, so the
-    /// default stays off. Pass `--frustum-cull` to experiment on device.
-    private let frustumCullingEnabled = CommandLine.arguments.contains("--frustum-cull")
 
     /// A moving camera does not need a new cut and sort every display frame.
     /// 12 Hz is responsive for walk-in scenes and leaves the render thread and
@@ -279,42 +266,29 @@ nonisolated final class SplatStreamer: @unchecked Sendable {
     /// Smaller gaze shifts reuse the published frame while a still head
     /// never rebuilds; larger turns refresh the cut at the cadence above.
     private static let turnRebuildCosine: Float = 0.9994
-    /// Radial distance is stable but not the true rasterization order.
-    /// View-depth matches the perspective camera's back-to-front order.
-    private let sortByViewDepth = CommandLine.arguments.contains("--sort-view-depth")
-
-    init(archive: SplatArchive, device: MTLDevice, budget: Int = 220_000) {
+    package init(
+        archive: SplatArchive,
+        device: MTLDevice,
+        logger: SplatLogger = .disabled,
+        stats: SplatStatsStore
+    ) {
         self.archive = archive
         self.device = device
-        self.budget = max(1, budget)
+        self.logger = logger
+        self.stats = stats
         self.cacheLimit = min(archive.chunks.count, archive.maxSh == 0 ? 64 : 12)
         self.chunkBases = archive.chunks.map(\.base)
         self.chunkCounts = archive.chunks.map(\.count)
-        self.indexRing = SplatIndexBufferRing(device: device)
+        self.publisher = SplatFramePublisher(device: device)
     }
 
-    func currentFrame() -> SplatFrame? {
+    package func currentFrame() -> SplatFrame? {
         lock.lock()
         defer { lock.unlock() }
         return frame
     }
 
-    func setBudget(_ value: Int) {
-        lock.lock()
-        budget = max(1, min(2_000_000, value))
-        forceRebuild = true
-        let camera = lastRequestedCamera
-        lock.unlock()
-        if let camera { update(camera: camera) }
-    }
-
-    private func currentBudget() -> Int {
-        lock.lock()
-        defer { lock.unlock() }
-        return budget
-    }
-
-    func residentChunkCount() -> Int {
+    package func residentChunkCount() -> Int {
         lock.lock()
         defer { lock.unlock() }
         return resident.count
@@ -322,16 +296,16 @@ nonisolated final class SplatStreamer: @unchecked Sendable {
 
     /// Load the coarse root before the first frame is requested, then start
     /// the background prefetch pass.
-    func start() {
+    package func start() {
         buildQueue.async { [weak self] in
             guard let self else { return }
             _ = self.loadChunk(0)
             self.startPrefetch()
             self.lock.lock()
             self.forceRebuild = true
-            let camera = self.lastRequestedCamera
+            let request = self.lastRequestedRequest
             self.lock.unlock()
-            if let camera { self.update(camera: camera) }
+            if let request { self.update(request) }
         }
     }
 
@@ -374,22 +348,36 @@ nonisolated final class SplatStreamer: @unchecked Sendable {
                     self.noteChunkLoaded()
                 }
             }
-            SplatLog.write("prefetch finished: \(self.residentChunkCount()) chunks resident")
+            self.logger.info("prefetch finished: \(self.residentChunkCount()) chunks resident")
         }
     }
 
-    /// Called from the render thread; coalesces camera updates and limits how
+    /// Called from the render thread; coalesces request updates and limits how
     /// often the cut/sort pipeline runs.
-    func update(camera: SplatCamera) {
+    package func update(_ request: SplatFrameRequest) {
         lock.lock()
-        lastRequestedCamera = camera
-        let moved = simd_distance_squared(camera.position, lastBuildPosition)
+        guard !shutdownRequested else {
+            lock.unlock()
+            return
+        }
+        let previous = lastRequestedRequest
+        lastRequestedRequest = request
+        if let previous {
+            if previous.budget != request.budget
+                || previous.sorting != request.sorting
+                || previous.frustumCullingEnabled != request.frustumCullingEnabled
+                || !Self.sameMatrix(previous.model, request.model)
+                || !Self.sameSplits(previous.depthSplitDistances, request.depthSplitDistances) {
+                forceRebuild = true
+            }
+        } else {
+            forceRebuild = true
+        }
+        let moved = simd_distance_squared(request.camera.position, lastBuildPosition)
             > moveThresholdSquared
         // The view-weighted cut changes with gaze even when the wearer stays
-        // in place, so pure head rotation must rebuild it. Radial depth order
-        // stays rotation-invariant unless `--sort-view-depth` is set; either
-        // way the rebuild publishes the new frontier from the latest camera.
-        let turned = simd_dot(camera.forward, lastBuildForward)
+        // in place, so pure head rotation must rebuild it.
+        let turned = simd_dot(request.camera.forward, lastBuildForward)
             < Self.turnRebuildCosine
         guard forceRebuild || deferredRebuild || moved || turned else {
             lock.unlock()
@@ -400,7 +388,7 @@ nonisolated final class SplatStreamer: @unchecked Sendable {
             lock.unlock()
             return
         }
-        pendingCamera = camera
+        pendingRequest = request
         if isBuilding {
             lock.unlock()
             return
@@ -417,26 +405,26 @@ nonisolated final class SplatStreamer: @unchecked Sendable {
     private func drain() {
         while true {
             lock.lock()
-            let camera = pendingCamera
-            pendingCamera = nil
-            if camera == nil {
+            let request = pendingRequest
+            pendingRequest = nil
+            if request == nil {
                 isBuilding = false
                 lock.unlock()
                 return
             }
             lock.unlock()
 
-            guard let camera else { return }
-            build(camera: camera)
+            guard let request else { return }
+            build(request: request)
         }
     }
 
     private func noteChunkLoaded() {
         lock.lock()
         deferredRebuild = true
-        let camera = lastRequestedCamera
+        let request = lastRequestedRequest
         lock.unlock()
-        if let camera { update(camera: camera) }
+        if let request { update(request) }
     }
 
     private struct CutResult {
@@ -482,7 +470,7 @@ nonisolated final class SplatStreamer: @unchecked Sendable {
         mutating func emit(
             nodeIndex: Int,
             node: SplatNode,
-            distanceSquared: Float,
+            sortDistance: Float,
             isCoarse: Bool
         ) {
             selectedCount += 1
@@ -504,7 +492,7 @@ nonisolated final class SplatStreamer: @unchecked Sendable {
                 chunkIndex: UInt16(chunkIndex),
                 splatIndex: UInt32(local)
             ))
-            depths.append(distanceSquared)
+            depths.append(sortDistance)
             if !usedFlags[chunkIndex] {
                 usedFlags[chunkIndex] = true
                 usedChunks.append(chunkIndex)
@@ -513,8 +501,13 @@ nonisolated final class SplatStreamer: @unchecked Sendable {
         }
     }
 
-    private func build(camera: SplatCamera) {
+    private func build(request: SplatFrameRequest) {
         lock.lock()
+        guard !shutdownRequested else {
+            isBuilding = false
+            lock.unlock()
+            return
+        }
         tick &+= 1
         let buildTick = tick
         // Clear the triggers at the start of a build: anything that changes
@@ -522,16 +515,19 @@ nonisolated final class SplatStreamer: @unchecked Sendable {
         forceRebuild = false
         deferredRebuild = false
         let cache = chunks
-        let budgetLimit = max(1, budget)
-        let splitDistances = depthSplitDistances
         lock.unlock()
+        let budgetLimit = max(1, request.budget)
 
         let buildStart = CACurrentMediaTime()
-        let model = sceneModel(camera: camera)
+        let model = request.model
 
-        let frustum = frustumCuller(camera: camera, model: model)
+        let frustum = frustumCuller(
+            camera: request.camera,
+            model: model,
+            enabled: request.frustumCullingEnabled
+        )
         let cut = selectCut(
-            camera: camera,
+            request: request,
             model: model,
             cache: cache,
             frustum: frustum,
@@ -560,11 +556,14 @@ nonisolated final class SplatStreamer: @unchecked Sendable {
                     usedChunks: cut.usedChunks,
                     coarseCount: cut.coarseCount,
                     leafCount: cut.leafCount,
-                    camera: camera,
+                    camera: request.camera,
+                    model: model,
+                    budget: budgetLimit,
                     buildStart: buildStart,
                     cutMS: cutMS,
                     buildTick: buildTick,
-                    splitDistances: splitDistances
+                    splitDistances: request.depthSplitDistances,
+                    sorting: request.sorting
                 )
             }
         }
@@ -572,9 +571,10 @@ nonisolated final class SplatStreamer: @unchecked Sendable {
 
     private func frustumCuller(
         camera: SplatCamera,
-        model: simd_float4x4
+        model: simd_float4x4,
+        enabled: Bool
     ) -> SplatFrustumCuller? {
-        guard frustumCullingEnabled else { return nil }
+        guard enabled else { return nil }
         return SplatFrustumCuller(
             projection: camera.projectionMatrix,
             view: camera.viewMatrix,
@@ -591,41 +591,17 @@ nonisolated final class SplatStreamer: @unchecked Sendable {
         coarseCount: Int,
         leafCount: Int,
         camera: SplatCamera,
+        model: simd_float4x4,
+        budget: Int,
         buildStart: CFTimeInterval,
         cutMS: Double,
         buildTick: Int,
-        splitDistances: [Float]
+        splitDistances: [Float],
+        sorting: SplatSortingMode
     ) {
         guard count > 0 else { return }
-        guard let acquired = indexRing.acquire(minimumCount: count) else {
-            return
-        }
-        let indexBuffer = acquired.buffer
-        let indexPointer = acquired.pointer
-        let lease = acquired.lease
-
-        let sortStart = CACurrentMediaTime()
-        sorter.sort(
-            entries: entries,
-            depths: depths,
-            count: count,
-            into: indexPointer
-        )
-        let sortMS = (CACurrentMediaTime() - sortStart) * 1000
 
         let bufferStart = CACurrentMediaTime()
-        var splitCounts: [Int] = []
-        if !splitDistances.isEmpty, count > 0 {
-            splitCounts.reserveCapacity(splitDistances.count)
-            for distance in splitDistances {
-                let threshold = sortByViewDepth ? distance : distance * distance
-                var far = 0
-                for i in 0..<count where depths[i] > threshold {
-                    far += 1
-                }
-                splitCounts.append(far)
-            }
-        }
         let chunkInfos = buildChunkTable(cache: cache)
         guard let chunkTable = device.makeBuffer(
             bytes: chunkInfos,
@@ -634,24 +610,27 @@ nonisolated final class SplatStreamer: @unchecked Sendable {
         ) else { return }
 
         let usedChunkObjects = usedChunks.compactMap { cache[$0] }
-        let next = SplatFrame(
+        guard let published = publisher.publish(
+            entries: entries,
+            depths: depths,
+            count: count,
+            sorting: sorting,
+            splitDistances: splitDistances,
             chunkTable: chunkTable,
             chunkTableCount: chunkInfos.count,
-            indexBuffer: indexBuffer,
-            lease: lease,
             chunks: usedChunkObjects,
-            count: count,
-            indexedSplatCount: min(count, 1024),
-            splitCounts: splitCounts,
             coarseCount: coarseCount,
             leafCount: leafCount,
-            shDegree: archive.maxSh,
-            builtAt: CACurrentMediaTime()
-        )
+            shDegree: archive.maxSh
+        ) else { return }
 
         let now = CACurrentMediaTime()
         lock.lock()
-        frame = next
+        guard !shutdownRequested else {
+            lock.unlock()
+            return
+        }
+        frame = published.frame
         activeChunks = Set(usedChunks)
         lastBuildPosition = camera.position
         lastBuildForward = camera.forward
@@ -662,19 +641,20 @@ nonisolated final class SplatStreamer: @unchecked Sendable {
         evictIfNeededLocked()
         lock.unlock()
 
-        let bufferMS = (CACurrentMediaTime() - bufferStart) * 1000
+        let elapsedBufferMS = (CACurrentMediaTime() - bufferStart) * 1000
+        let bufferMS = max(0, elapsedBufferMS - published.sortMS)
         let totalMS = (CACurrentMediaTime() - buildStart) * 1000
-        SplatStats.shared.recordBuild(
+        stats.recordBuild(
             totalMS: totalMS,
             cutMS: cutMS,
-            sortMS: sortMS,
+            sortMS: published.sortMS,
             bufferMS: bufferMS,
             splats: count,
             coarse: coarseCount,
             leaves: leafCount,
-            budget: currentBudget()
+            budget: budget
         )
-        SplatStats.shared.recordChunks(
+        stats.recordChunks(
             resident: residentChunkCount(),
             total: archive.chunks.count
         )
@@ -707,6 +687,10 @@ nonisolated final class SplatStreamer: @unchecked Sendable {
     @discardableResult
     private func loadChunk(_ index: Int) -> SplatChunkGPU? {
         lock.lock()
+        if shutdownRequested {
+            lock.unlock()
+            return nil
+        }
         if let existing = chunks[index] {
             lastUsed[index] = tick
             lock.unlock()
@@ -733,7 +717,7 @@ nonisolated final class SplatStreamer: @unchecked Sendable {
             lock.lock()
             decoding.remove(index)
             lock.unlock()
-            SplatLog.write("RAD chunk \(index) decode failed: \(error)")
+            logger.error("RAD chunk \(index) decode failed: \(error.localizedDescription)")
             return nil
         }
     }
@@ -797,7 +781,7 @@ nonisolated final class SplatStreamer: @unchecked Sendable {
     private func nodeMetrics(
         _ index: Int,
         scoring: CutScoring
-    ) -> (prioritySquared: Float, distanceSquared: Float) {
+    ) -> (prioritySquared: Float, distanceSquared: Float, sortDistance: Float) {
         let node = archive.nodes[index]
         let p = node.center
         let vm = scoring.viewModel.columns
@@ -805,6 +789,11 @@ nonisolated final class SplatStreamer: @unchecked Sendable {
         let vy = vm.0.y * p.x + vm.1.y * p.y + vm.2.y * p.z + vm.3.y
         let vz = vm.0.z * p.x + vm.1.z * p.y + vm.2.z * p.z + vm.3.z
         let distanceSquared = max(vx * vx + vy * vy + vz * vz, 1e-8)
+        let sortDistance = Self.sortMetric(
+            vx: vx, vy: vy, vz: vz,
+            radialSquared: distanceSquared,
+            sorting: scoring.sorting
+        )
 
         let pixelRadius = node.radius * scoring.modelScale * scoring.pixelScale
         let rawSquared: Float
@@ -848,13 +837,29 @@ nonisolated final class SplatStreamer: @unchecked Sendable {
         } else {
             prioritySquared = 0
         }
-        return (prioritySquared, distanceSquared)
+        return (prioritySquared, distanceSquared, sortDistance)
     }
 
-    /// View-space distance squared only, for leaf splats that are emitted
-    /// directly without entering the refinement heap.
     @inline(__always)
-    private func viewDistanceSquared(
+    private static func sortMetric(
+        vx: Float,
+        vy: Float,
+        vz: Float,
+        radialSquared: Float,
+        sorting: SplatSortingMode
+    ) -> Float {
+        switch sorting {
+        case .radial:
+            return radialSquared
+        case .viewDepth:
+            return max(-vz, 0)
+        }
+    }
+
+    /// Sort key only, for leaf splats that are emitted directly without
+    /// entering the refinement heap.
+    @inline(__always)
+    private func sortDistanceForNode(
         _ index: Int,
         scoring: CutScoring
     ) -> Float {
@@ -863,7 +868,12 @@ nonisolated final class SplatStreamer: @unchecked Sendable {
         let vx = vm.0.x * p.x + vm.1.x * p.y + vm.2.x * p.z + vm.3.x
         let vy = vm.0.y * p.x + vm.1.y * p.y + vm.2.y * p.z + vm.3.y
         let vz = vm.0.z * p.x + vm.1.z * p.y + vm.2.z * p.z + vm.3.z
-        return max(vx * vx + vy * vy + vz * vz, 1e-8)
+        let radial = max(vx * vx + vy * vy + vz * vz, 1e-8)
+        return Self.sortMetric(
+            vx: vx, vy: vy, vz: vz,
+            radialSquared: radial,
+            sorting: scoring.sorting
+        )
     }
 
     @inline(__always)
@@ -881,15 +891,16 @@ nonisolated final class SplatStreamer: @unchecked Sendable {
     }
 
     private func selectCut(
-        camera: SplatCamera,
+        request: SplatFrameRequest,
         model: simd_float4x4,
         cache: [Int: SplatChunkGPU],
         frustum: SplatFrustumCuller?,
         budget: Int
     ) -> CutResult {
+        let camera = request.camera
         guard archive.hasLOD else {
             return selectFlat(
-                camera: camera,
+                request: request,
                 model: model,
                 cache: cache,
                 frustum: frustum,
@@ -917,7 +928,8 @@ nonisolated final class SplatStreamer: @unchecked Sendable {
             projection: camera.projectionMatrix,
             modelScale: simd_length(model.columns.0.xyz),
             pixelScale: camera.pixelScale,
-            orthographic: abs(camera.projectionMatrix.columns.3.w) > 0.5
+            orthographic: abs(camera.projectionMatrix.columns.3.w) > 0.5,
+            sorting: request.sorting
         )
         let budgetCap = max(1, budget)
         let coarseTarget = min(
@@ -1021,14 +1033,15 @@ nonisolated final class SplatStreamer: @unchecked Sendable {
                 heap.push(
                     ni,
                     prioritySquared: metrics.prioritySquared,
-                    distanceSquared: metrics.distanceSquared
+                    distanceSquared: metrics.distanceSquared,
+                    sortDistance: metrics.sortDistance
                 )
             } else {
                 // Leaves can never refine; emit them without a heap round-trip.
                 builder.emit(
                     nodeIndex: ni,
                     node: node,
-                    distanceSquared: viewDistanceSquared(ni, scoring: scoring),
+                    sortDistance: sortDistanceForNode(ni, scoring: scoring),
                     isCoarse: false
                 )
             }
@@ -1059,7 +1072,7 @@ nonisolated final class SplatStreamer: @unchecked Sendable {
                 builder.emit(
                     nodeIndex: nodeIndex,
                     node: node,
-                    distanceSquared: item.distanceSquared,
+                    sortDistance: item.sortDistance,
                     isCoarse: false
                 )
                 continue
@@ -1079,7 +1092,7 @@ nonisolated final class SplatStreamer: @unchecked Sendable {
                 builder.emit(
                     nodeIndex: nodeIndex,
                     node: node,
-                    distanceSquared: item.distanceSquared,
+                    sortDistance: item.sortDistance,
                     isCoarse: true
                 )
                 continue
@@ -1090,7 +1103,7 @@ nonisolated final class SplatStreamer: @unchecked Sendable {
                 builder.emit(
                     nodeIndex: nodeIndex,
                     node: node,
-                    distanceSquared: item.distanceSquared,
+                    sortDistance: item.sortDistance,
                     isCoarse: true
                 )
                 continue
@@ -1110,7 +1123,7 @@ nonisolated final class SplatStreamer: @unchecked Sendable {
                     builder.emit(
                         nodeIndex: nodeIndex,
                         node: node,
-                        distanceSquared: item.distanceSquared,
+                        sortDistance: item.sortDistance,
                         isCoarse: true
                     )
                     continue
@@ -1131,7 +1144,8 @@ nonisolated final class SplatStreamer: @unchecked Sendable {
                     heap.push(
                         child,
                         prioritySquared: metrics.prioritySquared,
-                        distanceSquared: metrics.distanceSquared
+                        distanceSquared: metrics.distanceSquared,
+                        sortDistance: metrics.sortDistance
                     )
                 } else {
                     // Leaf children are final once the parent expands; emit
@@ -1139,7 +1153,7 @@ nonisolated final class SplatStreamer: @unchecked Sendable {
                     builder.emit(
                         nodeIndex: child,
                         node: childNode,
-                        distanceSquared: viewDistanceSquared(child, scoring: scoring),
+                        sortDistance: sortDistanceForNode(child, scoring: scoring),
                         isCoarse: false
                     )
                 }
@@ -1158,12 +1172,13 @@ nonisolated final class SplatStreamer: @unchecked Sendable {
     }
 
     private func selectFlat(
-        camera: SplatCamera,
+        request: SplatFrameRequest,
         model: simd_float4x4,
         cache: [Int: SplatChunkGPU],
         frustum: SplatFrustumCuller?,
         budget: Int
     ) -> CutResult {
+        let camera = request.camera
         lock.lock()
         let residentNow = resident
         lock.unlock()
@@ -1192,7 +1207,8 @@ nonisolated final class SplatStreamer: @unchecked Sendable {
             projection: camera.projectionMatrix,
             modelScale: simd_length(model.columns.0.xyz),
             pixelScale: camera.pixelScale,
-            orthographic: abs(camera.projectionMatrix.columns.3.w) > 0.5
+            orthographic: abs(camera.projectionMatrix.columns.3.w) > 0.5,
+            sorting: request.sorting
         )
         cutEntries.removeAll(keepingCapacity: true)
         cutDepths.removeAll(keepingCapacity: true)
@@ -1228,7 +1244,7 @@ nonisolated final class SplatStreamer: @unchecked Sendable {
                 builder.emit(
                     nodeIndex: nodeIndex,
                     node: node,
-                    distanceSquared: metrics.distanceSquared,
+                    sortDistance: metrics.sortDistance,
                     isCoarse: node.childCount > 0
                 )
             }
@@ -1243,43 +1259,6 @@ nonisolated final class SplatStreamer: @unchecked Sendable {
         )
     }
 
-    // MARK: - Scene model
-
-    /// The renderer owns placement; the streamer mirrors it for cut/sort.
-    private var fixedModel: simd_float4x4?
-
-    func setDepthSplits(distances: [Float]) {
-        let sorted = distances
-            .filter { $0.isFinite && $0 > 0 }
-            .sorted(by: >)
-        lock.lock()
-        var changed = depthSplitDistances.count != sorted.count
-        if !changed {
-            for index in sorted.indices
-            where abs(depthSplitDistances[index] - sorted[index]) > 0.05 {
-                changed = true
-                break
-            }
-        }
-        if changed {
-            depthSplitDistances = sorted
-            forceRebuild = true
-        }
-        lock.unlock()
-    }
-
-    func setSceneModel(_ model: simd_float4x4) {
-        lock.lock()
-        let changed = fixedModel == nil || !Self.sameMatrix(fixedModel!, model)
-        if changed {
-            fixedModel = model
-            forceRebuild = true
-        }
-        let camera = lastRequestedCamera
-        lock.unlock()
-        if changed, let camera { update(camera: camera) }
-    }
-
     private static func sameMatrix(_ a: simd_float4x4, _ b: simd_float4x4) -> Bool {
         for column in 0..<4 {
             for row in 0..<4 where abs(a[column][row] - b[column][row]) > 1e-5 {
@@ -1289,88 +1268,30 @@ nonisolated final class SplatStreamer: @unchecked Sendable {
         return true
     }
 
-    private func sceneModel(camera: SplatCamera) -> simd_float4x4 {
-        lock.lock()
-        let model = fixedModel
-        lock.unlock()
-        if let model { return model }
-        return Self.placementModel(
-            head: simd_inverse(camera.viewMatrix),
-            center: archive.center,
-            extent: archive.extent,
-            floorY: archive.placementMin.y,
-            walkIn: archive.extent > 20
-        )
-    }
-
-    /// Small assets are shown as objects 2 m ahead. Large captures are scaled
-    /// to ~30 m and anchored with the floor at y = 0 so the wearer stands
-    /// inside the scene instead of looking at a tiny exterior blob.
-    static func placementModel(
-        head: simd_float4x4,
-        center: SIMD3<Float>,
-        extent: Float,
-        floorY: Float,
-        walkIn: Bool
-    ) -> simd_float4x4 {
-        if walkIn {
-            let scale = 30.0 / max(extent, 0.001)
-            // Start outside the capture looking at its centre. Mapping the
-            // centre onto the head puts the densest part of the scene at the
-            // wearer's face, where a few leaf splats fill the whole view.
-            let rawForward = SIMD3<Float>(-head.columns.2.x, 0, -head.columns.2.z)
-            let forward = simd_length(rawForward) > 1e-4
-                ? simd_normalize(rawForward)
-                : SIMD3<Float>(0, 0, -1)
-            let distance: Float = 40 // base units: 20 m at the default 0.5 size
-            let anchor = forward * distance
-            return simd_float4x4(translation: anchor)
-                * simd_float4x4(scale: scale)
-                * simd_float4x4(translation: SIMD3(-center.x, -floorY, -center.z))
+    private static func sameSplits(_ a: [Float], _ b: [Float]) -> Bool {
+        guard a.count == b.count else { return false }
+        for index in a.indices where abs(a[index] - b[index]) > 0.05 {
+            return false
         }
-        let scale = 2.0 / max(extent, 0.001)
-        return head
-            * simd_float4x4(translation: SIMD3(0, 0, -2))
-            * simd_float4x4(scale: scale)
-            * simd_float4x4(translation: -center)
-    }
-}
-
-private extension SIMD4 where Scalar == Float {
-    nonisolated var xyz: SIMD3<Float> { SIMD3(x, y, z) }
-}
-
-private extension simd_float4x4 {
-    nonisolated init(translation: SIMD3<Float>) {
-        self.init(
-            SIMD4(1, 0, 0, 0),
-            SIMD4(0, 1, 0, 0),
-            SIMD4(0, 0, 1, 0),
-            SIMD4(translation.x, translation.y, translation.z, 1)
-        )
-    }
-
-    nonisolated init(scale: Float) {
-        self.init(
-            SIMD4(scale, 0, 0, 0),
-            SIMD4(0, scale, 0, 0),
-            SIMD4(0, 0, scale, 0),
-            SIMD4(0, 0, 0, 1)
-        )
+        return true
     }
 }
 
 // MARK: - Frame source
 
 extension SplatStreamer: SplatFrameSource {
-    var isReady: Bool { true }
-    var placementCenter: SIMD3<Float> { archive.center }
-    var placementExtent: Float { archive.extent }
-    var placementFloorY: Float { archive.placementMin.y }
-    var boundsMin: SIMD3<Float> { archive.boundsMin }
-    var boundsMax: SIMD3<Float> { archive.boundsMax }
-    var chunkCount: Int { archive.chunks.count }
-    var statusDetail: String {
+    package var isReady: Bool { true }
+    package var geometry: SplatSceneGeometry { archive.geometry }
+    package var chunkCount: Int { archive.chunks.count }
+    package var statusDetail: String {
         "\(residentChunkCount())/\(archive.chunks.count) chunks"
+    }
+
+    package func shutdown() {
+        lock.lock()
+        shutdownRequested = true
+        pendingRequest = nil
+        frame = nil
+        lock.unlock()
     }
 }

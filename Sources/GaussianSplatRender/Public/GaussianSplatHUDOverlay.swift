@@ -1,8 +1,7 @@
 /*
- Head-following HUD texture shared between the app (which renders the SwiftUI
- HUD to an image) and the Metal renderer (which draws it as a screen-space quad
- in each eye). A texture is used instead of a Window so the HUD stays fixed in
- front of the wearer and cannot linger after the immersive space closes.
+ Head-following HUD texture drawn as a screen-space quad in each eye. The app
+ renders its SwiftUI HUD to an image and installs the texture on the session's
+ `hud` overlay; the renderer owns draw encoding.
 */
 
 import Foundation
@@ -28,14 +27,12 @@ public struct GaussianSplatHUDLayout: Sendable, Equatable {
 }
 
 public final class GaussianSplatHUDOverlay: @unchecked Sendable {
-    public static let shared = GaussianSplatHUDOverlay()
-
     private let lock = NSLock()
     private var texture: MTLTexture?
     private var visible = true
     private var layout = GaussianSplatHUDLayout()
 
-    private init() {}
+    public init() {}
 
     public func setTexture(_ texture: MTLTexture?) {
         lock.lock()
@@ -61,19 +58,13 @@ public final class GaussianSplatHUDOverlay: @unchecked Sendable {
         lock.unlock()
     }
 
-    public func currentLayout() -> GaussianSplatHUDLayout {
+    public func layoutSnapshot() -> GaussianSplatHUDLayout {
         lock.lock()
         defer { lock.unlock() }
         return layout
     }
 
-    func layoutSnapshot() -> GaussianSplatHUDLayout {
-        lock.lock()
-        defer { lock.unlock() }
-        return layout
-    }
-
-    func snapshot() -> MTLTexture? {
+    package func snapshot() -> MTLTexture? {
         lock.lock()
         defer { lock.unlock() }
         return visible ? texture : nil

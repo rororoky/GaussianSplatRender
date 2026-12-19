@@ -37,6 +37,24 @@ nonisolated struct PackedHalf4: Sendable {
     var w: Float16
 }
 
+/// Layout checks shared with the Metal shader and unit tests.
+package enum SplatGPUFormat {
+    package static func validateLayout() {
+        precondition(
+            MemoryLayout<SplatGPU>.stride == 36,
+            "SplatGPU stride must match the 36-byte Metal layout"
+        )
+        precondition(
+            MemoryLayout<ChunkedSplatIndex>.stride == 8,
+            "ChunkedSplatIndex must stay 8 bytes"
+        )
+        precondition(
+            MemoryLayout<GPUChunkInfo>.stride == 32,
+            "GPUChunkInfo must stay 32 bytes"
+        )
+    }
+}
+
 /// 36-byte splat record. Keep in sync with `SplatGPU` in the Metal shader.
 nonisolated struct SplatGPU: Sendable {
     var position: MTLPackedFloat3
@@ -144,12 +162,12 @@ nonisolated struct SplatGPU: Sendable {
 
 /// Sorted index: which chunk, and which splat within that chunk.
 /// Keep in sync with `ChunkedSplatIndex` in the Metal shader.
-nonisolated struct ChunkedSplatIndex: Sendable {
-    var chunkIndex: UInt16
-    var _padding: UInt16
-    var splatIndex: UInt32
+nonisolated package struct ChunkedSplatIndex: Sendable {
+    package var chunkIndex: UInt16
+    package var _padding: UInt16
+    package var splatIndex: UInt32
 
-    init(chunkIndex: UInt16, splatIndex: UInt32) {
+    package init(chunkIndex: UInt16, splatIndex: UInt32) {
         self.chunkIndex = chunkIndex
         self._padding = 0
         self.splatIndex = splatIndex
@@ -171,16 +189,16 @@ nonisolated struct GPUChunkInfo: Sendable {
 
 /// Decoded, GPU-resident chunk. The buffers are shared storage: decoding
 /// writes them once, and every later frame reuses them.
-nonisolated final class SplatChunkGPU: @unchecked Sendable {
-    let splatBuffer: MTLBuffer
-    let shBuffer: MTLBuffer?
-    let count: Int
+nonisolated package final class SplatChunkGPU: @unchecked Sendable {
+    package let splatBuffer: MTLBuffer
+    package let shBuffer: MTLBuffer?
+    package let count: Int
     /// Number of SH coefficient triplets per splat: 0, 3, 8 or 15.
-    let shTriplets: Int
+    package let shTriplets: Int
     /// Cumulative SH degree: 0...3.
-    let shDegree: Int
+    package let shDegree: Int
 
-    init(
+    package init(
         splatBuffer: MTLBuffer,
         shBuffer: MTLBuffer?,
         count: Int,
@@ -226,8 +244,8 @@ nonisolated func splatSHTriplets(forDegree degree: Int) -> Int {
 /// overwriting an index buffer that an in-flight pass is still reading — a
 /// race that produces exactly the sort-order flicker the old allocate-a-new-
 /// buffer-every-build code could not have.
-nonisolated final class SplatIndexBufferRing {
-    final class Lease: @unchecked Sendable {
+nonisolated package final class SplatIndexBufferRing {
+    package final class Lease: @unchecked Sendable {
         private let ring: SplatIndexBufferRing
         private let slot: Int
 

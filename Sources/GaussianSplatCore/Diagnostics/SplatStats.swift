@@ -1,60 +1,57 @@
-/*
- Gaussian Splat viewer — shared live statistics.
-
- The renderer and frame sources update this from their own threads; the stats
- window polls snapshots at 4 Hz. All values are timings in milliseconds.
-*/
-
 import Foundation
 
-nonisolated public struct SplatStatsSnapshot: Sendable {
-    public var fps: Double = 0
+/// Thread-safe render/streaming counters shared by Core sources and the public
+/// `GaussianSplatStats` wrapper in GaussianSplatRender.
+package struct SplatStatsSnapshot: Sendable {
+    package var fps: Double = 0
     /// Average frame interval over the last stats window.
-    public var frameMS: Double = 0
-    public var renderMS: Double = 0
+    package var frameMS: Double = 0
+    package var renderMS: Double = 0
     /// GPU execution time for the most recently completed command buffer.
-    public var gpuMS: Double = 0
+    package var gpuMS: Double = 0
     /// Time spent in the frame source update on the render thread.
-    public var updateMS: Double = 0
+    package var updateMS: Double = 0
     /// Time blocked waiting for the compositor's optimal input time.
-    public var waitMS: Double = 0
-    public var buildTotalMS: Double = 0
-    public var cutMS: Double = 0
-    public var sortMS: Double = 0
-    public var bufferMS: Double = 0
-    public var splats: Int = 0
-    public var coarse: Int = 0
-    public var leaves: Int = 0
-    public var budget: Int = 0
-    public var residentChunks: Int = 0
-    public var totalChunks: Int = 0
-    public var directPLY: Bool = false
-    public var reprojection: Bool = true
+    package var waitMS: Double = 0
+    package var buildTotalMS: Double = 0
+    package var cutMS: Double = 0
+    package var sortMS: Double = 0
+    package var bufferMS: Double = 0
+    package var splats: Int = 0
+    package var coarse: Int = 0
+    package var leaves: Int = 0
+    package var budget: Int = 0
+    package var residentChunks: Int = 0
+    package var totalChunks: Int = 0
+    package var directPLY: Bool = false
+    package var reprojection: Bool = true
     /// Adaptive quality state applied to the splat shader this frame.
-    public var qualityScale: Float = 1
-    public var effectiveMaxStdDev: Float = 0
-    public var minPixelRadius: Float = 1
-    public var preBlur: Float = 0.3
+    package var qualityScale: Float = 1
+    package var effectiveMaxStdDev: Float = 0
+    package var minPixelRadius: Float = 1
+    package var preBlur: Float = 0.3
     /// Adaptive detail-budget state: requested user budget, current scale, and
     /// the resulting effective budget handed to the streamer.
-    public var requestedBudget: Int = 0
-    public var effectiveBudget: Int = 0
-    public var budgetScale: Float = 1
+    package var requestedBudget: Int = 0
+    package var effectiveBudget: Int = 0
+    package var budgetScale: Float = 1
+
+    package init() {}
 }
 
-nonisolated public final class SplatStats: @unchecked Sendable {
-    public static let shared = SplatStats()
-
+package final class SplatStatsStore: @unchecked Sendable {
     private let lock = NSLock()
     private var value = SplatStatsSnapshot()
 
-    public func current() -> SplatStatsSnapshot {
+    package init() {}
+
+    package func current() -> SplatStatsSnapshot {
         lock.lock()
         defer { lock.unlock() }
         return value
     }
 
-    func recordFrame(
+    package func recordFrame(
         fps: Double,
         renderMS: Double,
         frameMS: Double = 0,
@@ -70,7 +67,7 @@ nonisolated public final class SplatStats: @unchecked Sendable {
         lock.unlock()
     }
 
-    func recordQuality(
+    package func recordQuality(
         scale: Float,
         effectiveMaxStdDev: Float,
         minPixelRadius: Float,
@@ -90,13 +87,13 @@ nonisolated public final class SplatStats: @unchecked Sendable {
         lock.unlock()
     }
 
-    func recordGPU(ms: Double) {
+    package func recordGPU(ms: Double) {
         lock.lock()
         value.gpuMS = ms
         lock.unlock()
     }
 
-    func recordBuild(
+    package func recordBuild(
         totalMS: Double,
         cutMS: Double,
         sortMS: Double,
@@ -118,26 +115,26 @@ nonisolated public final class SplatStats: @unchecked Sendable {
         lock.unlock()
     }
 
-    func recordChunks(resident: Int, total: Int) {
+    package func recordChunks(resident: Int, total: Int) {
         lock.lock()
         value.residentChunks = resident
         value.totalChunks = total
         lock.unlock()
     }
 
-    func recordDirectPLY(_ direct: Bool) {
+    package func recordDirectPLY(_ direct: Bool) {
         lock.lock()
         value.directPLY = direct
         lock.unlock()
     }
 
-    func recordReprojection(_ enabled: Bool) {
+    package func recordReprojection(_ enabled: Bool) {
         lock.lock()
         value.reprojection = enabled
         lock.unlock()
     }
 
-    func reset() {
+    package func reset() {
         lock.lock()
         value = SplatStatsSnapshot()
         lock.unlock()

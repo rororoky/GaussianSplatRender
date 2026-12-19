@@ -10,10 +10,10 @@
 import Foundation
 import simd
 
-nonisolated public final class SplatNavigationState: @unchecked Sendable {
+public final class GaussianSplatNavigationController: @unchecked Sendable {
     private let lock = NSLock()
     private var forwardVelocity: Float = 0
-    /// Right stick input now turns the virtual heading instead of strafing.
+    /// Right stick input turns the virtual heading instead of strafing.
     private var turnVelocity: Float = 0
     private var speed: Float = 4
     private var height: Float = 1.9
@@ -32,6 +32,8 @@ nonisolated public final class SplatNavigationState: @unchecked Sendable {
     private var turnSpeed: Float = 0.9
     private var smoothedTurn: Float = 0
     private let buttonTurnStep: Float = 0.12
+
+    public init() {}
 
     public func setVelocity(forward: Float, right: Float) {
         lock.lock()

@@ -225,48 +225,66 @@ public struct GaussianSplatEyeContext: Sendable {
 ///   This places an effect inside the scene without a per-splat depth buffer.
 ///   Multiple `.sceneDepth` effects each get their own split plane; the
 ///   renderer interleaves them far to near (effects at the same distance draw
-///   in registration order).
+///   in registration order). Works in dedicated and layered layouts; effects
+///   used as scene-depth in a layered layout must implement
+///   `encodeLayeredDraw(encoder:eyes:)`.
 public enum GaussianSplatEffectPlacement: Sendable {
     case background
     case foreground
     case sceneDepth
 }
 
-/// An app-owned effect injected into the renderer session.
+/// Resources and layout handed to an effect once per render session.
+public struct GaussianSplatEffectEnvironment: @unchecked Sendable {
+    public let device: MTLDevice
+    public let colorFormat: MTLPixelFormat
+    public let depthFormat: MTLPixelFormat
+    public let stencilFormat: MTLPixelFormat
+    public let sampleCount: Int
+    public let layout: GaussianSplatRenderLayout
+
+    public init(
+        device: MTLDevice,
+        colorFormat: MTLPixelFormat,
+        depthFormat: MTLPixelFormat,
+        stencilFormat: MTLPixelFormat,
+        sampleCount: Int,
+        layout: GaussianSplatRenderLayout
+    ) {
+        self.device = device
+        self.colorFormat = colorFormat
+        self.depthFormat = depthFormat
+        self.stencilFormat = stencilFormat
+        self.sampleCount = sampleCount
+        self.layout = layout
+    }
+
+    public var eyeCount: Int { layout.eyeCount }
+    public var isLayered: Bool { layout.kind == .layered }
+    public var usesPortalStencil: Bool { layout.usesPortalStencil }
+}
+
+/// An app-owned effect injected into a render session.
 ///
 /// The renderer is the only owner of drawables, command buffers, render
 /// passes and presentation. An effect must not create its own render pass,
-/// present a drawable, or change the viewport.
+/// present a drawable, or change the viewport/amplification state.
+///
+/// All callbacks run serially on the renderer thread. Implementations must be
+/// safe to prepare/teardown repeatedly across sessions.
 public protocol GaussianSplatEffect: AnyObject {
     /// Background, foreground or scene-depth insertion relative to the splat pass.
     var placement: GaussianSplatEffectPlacement { get }
 
     /// Scene-local point used to split the sorted splat stream when
-    /// `placement == .sceneDepth`. The renderer transforms it by the current
-    /// scene model and splits at its distance from the centre eye. Each
-    /// `.sceneDepth` effect with a non-nil point contributes one split plane.
+    /// `placement == .sceneDepth`. Each `.sceneDepth` effect with a non-nil
+    /// point contributes one split plane, in both dedicated and layered layouts.
     var depthSplitLocalPoint: SIMD3<Float>? { get }
 
     /// Called once when a render session starts and before the first frame.
     /// Create pipelines, buffers and textures here. May be called again on a
-    /// later session after `teardown()`; implementations must be able to
-    /// rebuild their resources.
-    func makeResources(
-        device: MTLDevice,
-        colorFormat: MTLPixelFormat,
-        depthFormat: MTLPixelFormat,
-        sampleCount: Int
-    ) throws
-
-    /// Progressive-immersion variant that also receives the compositor's
-    /// portal stencil format. The default forwards to the legacy method.
-    func makeResources(
-        device: MTLDevice,
-        colorFormat: MTLPixelFormat,
-        depthFormat: MTLPixelFormat,
-        stencilFormat: MTLPixelFormat,
-        sampleCount: Int
-    ) throws
+    /// later session after `teardown()`.
+    func prepare(environment: GaussianSplatEffectEnvironment) throws
 
     /// Called once per rendered frame, before any render encoder is created.
     /// Use it to encode compute updates into the shared command buffer.
@@ -275,32 +293,9 @@ public protocol GaussianSplatEffect: AnyObject {
         frame: GaussianSplatFrameContext
     )
 
-    /// Called once per rendered frame on the renderer thread before splat
-    /// uniforms are built. Return world-space highlight shells to modulate
-    /// splat colour and alpha for this frame. The renderer applies at most two
-    /// highlights per frame, in effect registration order, and ignores
-    /// non-finite or degenerate entries. Highlights are applied in both
-    /// dedicated and layered layouts and do not require a render pass, so a
-    /// highlight-only effect can implement just this method.
-    func splatHighlights(frame: GaussianSplatFrameContext) -> [GaussianSplatHighlight]
-
-    /// Called once per rendered frame on the renderer thread before splat
-    /// uniforms are built. Return a world-space sphere mask to hide splats
-    /// outside the sphere and fade them in across its soft inner band, or
-    /// `nil` to leave every splat visible. The renderer uses at most one mask
-    /// per frame, in effect registration order, and ignores invalid entries.
-    /// The mask is shared by both eyes and works in dedicated and layered
-    /// layouts without a render pass.
-    func splatReveal(frame: GaussianSplatFrameContext) -> GaussianSplatRevealSphere?
-
-    /// Called once per eye inside a dedicated render encoder, after the
-    /// renderer has set the pass and viewport. Set your own pipeline, depth
-    /// state, resources and buffers; do not call `endEncoding`.
-    ///
-    /// The dedicated two-pass layout calls this once per eye. The layered
-    /// (progressive or opt-in amplification) layout calls
-    /// `encodeLayeredDraw(encoder:eyes:)` instead.
-    func encodeDraw(
+    /// Dedicated-layout draw callback. The renderer has already configured the
+    /// pass and viewport for this eye. Do not call `endEncoding`.
+    func encodeDedicatedDraw(
         encoder: MTLRenderCommandEncoder,
         eye: GaussianSplatEyeContext
     )
@@ -308,14 +303,14 @@ public protocol GaussianSplatEffect: AnyObject {
     /// Layered-layout draw callback. The renderer has already configured the
     /// layered pass, viewport array and vertex amplification; the effect must
     /// emit a vertex-amplified draw (reading `amplification_id`) so both eyes
-    /// are written in one pass. Defaults to no-op.
+    /// are written in one pass. Do not call `endEncoding`.
     func encodeLayeredDraw(
         encoder: MTLRenderCommandEncoder,
         eyes: [GaussianSplatEyeContext]
     )
 
-    /// Called on the renderer thread after the render loop exits, or after a
-    /// failed `makeResources` call. Release heavy resources here.
+    /// Called on the renderer thread after the render loop exits, after a
+    /// failed `prepare` call, or when the session shuts down.
     func teardown()
 }
 
@@ -323,50 +318,43 @@ public extension GaussianSplatEffect {
     var placement: GaussianSplatEffectPlacement { .foreground }
     var depthSplitLocalPoint: SIMD3<Float>? { nil }
 
-    func makeResources(
-        device: MTLDevice,
-        colorFormat: MTLPixelFormat,
-        depthFormat: MTLPixelFormat,
-        sampleCount: Int
-    ) throws {}
-
-    func makeResources(
-        device: MTLDevice,
-        colorFormat: MTLPixelFormat,
-        depthFormat: MTLPixelFormat,
-        stencilFormat: MTLPixelFormat,
-        sampleCount: Int
-    ) throws {
-        try makeResources(
-            device: device,
-            colorFormat: colorFormat,
-            depthFormat: depthFormat,
-            sampleCount: sampleCount
-        )
-    }
-
-    func encodeDraw(
-        encoder: MTLRenderCommandEncoder,
-        eye: GaussianSplatEyeContext
-    ) {}
-
-    func encodeLayeredDraw(
-        encoder: MTLRenderCommandEncoder,
-        eyes: [GaussianSplatEyeContext]
-    ) {}
-
+    func prepare(environment: GaussianSplatEffectEnvironment) throws {}
     func encodeUpdate(
         commandBuffer: MTLCommandBuffer,
         frame: GaussianSplatFrameContext
     ) {}
+    func encodeDedicatedDraw(
+        encoder: MTLRenderCommandEncoder,
+        eye: GaussianSplatEyeContext
+    ) {}
+    func encodeLayeredDraw(
+        encoder: MTLRenderCommandEncoder,
+        eyes: [GaussianSplatEyeContext]
+    ) {}
+    func teardown() {}
+}
 
+/// Optional capability: modulate individual splats with world-space highlight
+/// shells. The renderer applies at most two highlights per frame in effect
+/// registration order.
+public protocol GaussianSplatHighlightingEffect: GaussianSplatEffect {
+    func splatHighlights(frame: GaussianSplatFrameContext) -> [GaussianSplatHighlight]
+}
+
+public extension GaussianSplatHighlightingEffect {
     func splatHighlights(frame: GaussianSplatFrameContext) -> [GaussianSplatHighlight] {
         []
     }
+}
 
+/// Optional capability: hide splats outside a world-space reveal sphere.
+/// The renderer uses the first valid sphere per frame in registration order.
+public protocol GaussianSplatRevealEffect: GaussianSplatEffect {
+    func splatReveal(frame: GaussianSplatFrameContext) -> GaussianSplatRevealSphere?
+}
+
+public extension GaussianSplatRevealEffect {
     func splatReveal(frame: GaussianSplatFrameContext) -> GaussianSplatRevealSphere? {
         nil
     }
-
-    func teardown() {}
 }

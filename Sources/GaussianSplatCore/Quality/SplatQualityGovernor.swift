@@ -18,19 +18,19 @@
 
 import Foundation
 
-nonisolated struct SplatEffectiveQuality: Sendable, Equatable {
+nonisolated package struct SplatEffectiveQuality: Sendable, Equatable {
     /// 1.0 = full user setting; lower values trim support radius / blur.
-    let scale: Float
-    let maxStdDev: Float
-    let minPixelRadius: Float
-    let preBlur: Float
+    package let scale: Float
+    package let maxStdDev: Float
+    package let minPixelRadius: Float
+    package let preBlur: Float
 }
 
-nonisolated struct SplatQualityGovernor: Sendable {
-    let qualityEnabled: Bool
-    let budgetEnabled: Bool
-    private(set) var scale: Float = 1.0
-    private(set) var budgetScale: Float = 1.0
+nonisolated package struct SplatQualityGovernor: Sendable {
+    package var qualityEnabled: Bool
+    package var budgetEnabled: Bool
+    package private(set) var scale: Float = 1.0
+    package private(set) var budgetScale: Float = 1.0
     private var smoothedFrameMS: Double = 0
     private var lastAdjustment: CFTimeInterval = 0
     private var nextInterval: CFTimeInterval = 1.0
@@ -53,12 +53,17 @@ nonisolated struct SplatQualityGovernor: Sendable {
     /// that sqrt(4) (2 sigma) to sqrt(9) (3 sigma) is visually acceptable.
     static let minimumStdDev: Float = 1.5
 
-    init(qualityEnabled: Bool = true, budgetEnabled: Bool = true) {
+    package init(qualityEnabled: Bool = true, budgetEnabled: Bool = true) {
         self.qualityEnabled = qualityEnabled
         self.budgetEnabled = budgetEnabled
     }
 
-    static func thermalCap(_ state: ProcessInfo.ThermalState) -> Float {
+    package mutating func setEnabled(quality: Bool, budget: Bool) {
+        qualityEnabled = quality
+        budgetEnabled = budget
+    }
+
+    package static func thermalCap(_ state: ProcessInfo.ThermalState) -> Float {
         switch state {
         case .nominal, .fair:
             return 1.0
@@ -74,7 +79,7 @@ nonisolated struct SplatQualityGovernor: Sendable {
     /// Call at most once per second from the render thread. Returns true when
     /// either quality or budget scale changed.
     @discardableResult
-    mutating func update(
+    package mutating func update(
         now: CFTimeInterval,
         frameMS: Double,
         waitMS: Double,
@@ -159,7 +164,7 @@ nonisolated struct SplatQualityGovernor: Sendable {
         return qualityChanged || budgetChanged
     }
 
-    mutating func adjustBudgetScale(from oldUserBudget: Int, to newUserBudget: Int) {
+    package mutating func adjustBudgetScale(from oldUserBudget: Int, to newUserBudget: Int) {
         guard oldUserBudget > 0, newUserBudget > 0 else { return }
         let ratio = Float(oldUserBudget) / Float(newUserBudget)
         budgetScale = min(1.0, max(
@@ -169,7 +174,7 @@ nonisolated struct SplatQualityGovernor: Sendable {
         smoothedFrameMS = 0
     }
 
-    func effectiveBudget(userBudget: Int) -> Int {
+    package func effectiveBudget(userBudget: Int) -> Int {
         let requested = max(1, userBudget)
         guard budgetEnabled else { return requested }
         let scaled = Int((Double(requested) * Double(budgetScale)).rounded())
@@ -177,7 +182,7 @@ nonisolated struct SplatQualityGovernor: Sendable {
         return max(1, max(floor, min(requested, scaled)))
     }
 
-    func effective(
+    package func effective(
         userMaxStdDev: Float,
         thermal: ProcessInfo.ThermalState
     ) -> SplatEffectiveQuality {

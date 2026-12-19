@@ -17,11 +17,6 @@ import Metal
 import QuartzCore
 import simd
 
-// Stub the file logger so the harness doesn't write into ~/Documents.
-nonisolated public enum SplatLog {
-    public static func write(_ message: String) {}
-}
-
 @inline(__always)
 func log(_ message: String) {
     print(message)
@@ -141,13 +136,14 @@ func padded4x4(_ m: simd_float3x3) -> simd_float4x4 {
 }
 
 func placementModel(for source: any SplatFrameSource) -> simd_float4x4 {
-    let extent = source.placementExtent
-    let walkIn = extent > 4
-    let base = SplatStreamer.placementModel(
+    let geometry = source.geometry
+    let extent = geometry.placementExtent
+    let walkIn = SplatPlacementSolver.isWalkIn(placementExtent: extent)
+    let base = SplatPlacementSolver.automaticModel(
         head: matrix_identity_float4x4,
-        center: source.placementCenter,
+        center: geometry.placementCenter,
         extent: extent,
-        floorY: source.placementFloorY,
+        floorY: geometry.placementFloorY,
         walkIn: walkIn
     )
     let scale: Float = walkIn ? 0.5 : 1.0
@@ -172,16 +168,23 @@ func waitUntil(_ timeout: TimeInterval, _ condition: () -> Bool) -> Bool {
 func waitForFrame(
     _ source: any SplatFrameSource,
     camera: SplatCamera,
+    model: simd_float4x4,
+    budget: Int,
     since: CFTimeInterval,
     timeout: TimeInterval = 30
 ) -> SplatFrame? {
     var result: SplatFrame?
     let deadline = Date().addingTimeInterval(timeout)
     var nextPump: CFTimeInterval = 0
+    let request = SplatFrameRequest(
+        camera: camera,
+        model: model,
+        budget: budget
+    )
     while Date() < deadline {
         let now = CACurrentMediaTime()
         if now >= nextPump {
-            source.update(camera: camera)
+            source.update(request)
             nextPump = now + 0.02
         }
         if let frame = source.currentFrame(), frame.builtAt > since {
@@ -193,51 +196,32 @@ func waitForFrame(
     return result ?? source.currentFrame()
 }
 
-private extension simd_float4x4 {
-    init(scale: Float) {
-        self.init(
-            SIMD4(scale, 0, 0, 0),
-            SIMD4(0, scale, 0, 0),
-            SIMD4(0, 0, scale, 0),
-            SIMD4(0, 0, 0, 1)
-        )
-    }
-
-    init(translation: SIMD3<Float>) {
-        self.init(
-            SIMD4(1, 0, 0, 0),
-            SIMD4(0, 1, 0, 0),
-            SIMD4(0, 0, 1, 0),
-            SIMD4(translation.x, translation.y, translation.z, 1)
-        )
-    }
-}
-
 // MARK: - CPU benchmark
 
 func benchmarkCPU(
     source: any SplatFrameSource,
     model: simd_float4x4,
     options: Options,
-    budget: Int
+    budget: Int,
+    statsStore: SplatStatsStore
 ) {
     let size = SIMD2<Float>(Float(options.width), Float(options.height))
     let projection = makeProjection(width: options.width, height: options.height)
     let camera = makeCamera(size: size, projection: projection)
 
     let beforeSetBudget = source.currentFrame()?.builtAt ?? 0
-    source.setBudget(budget)
-    source.setSceneModel(model)
     guard let first = waitForFrame(
         source,
         camera: camera,
+        model: model,
+        budget: budget,
         since: beforeSetBudget
     ) else {
         log("CPU budget \(budget): no frame")
         return
     }
     Thread.sleep(forTimeInterval: 0.02)
-    let stats = SplatStats.shared.current()
+    let stats = statsStore.current()
 
     // Run several moved-camera rebuilds to collect a stable median.
     var totals: [Double] = []
@@ -250,9 +234,15 @@ func benchmarkCPU(
         let shift = Float(step + 1) * 0.08
         var movedCamera = camera
         movedCamera.position = SIMD3(shift, 0, 0)
-        guard waitForFrame(source, camera: movedCamera, since: before) != nil else { break }
+        guard waitForFrame(
+            source,
+            camera: movedCamera,
+            model: model,
+            budget: budget,
+            since: before
+        ) != nil else { break }
         Thread.sleep(forTimeInterval: 0.01)
-        let s = SplatStats.shared.current()
+        let s = statsStore.current()
         totals.append(s.buildTotalMS)
         cuts.append(s.cutMS)
         sorts.append(s.sortMS)
@@ -1245,7 +1235,7 @@ if sceneURL.pathExtension.lowercased() != "ply" {
             root: sceneURL.deletingLastPathComponent()
         )
         if let archive {
-            log("RAD nodes=\(archive.nodes.count) chunks=\(archive.chunks.count) leaves=\(archive.leafEntries.count) maxSh=\(archive.maxSh) hasLOD=\(archive.hasLOD) extent=\(archive.extent) center=\(archive.center)")
+            log("RAD nodes=\(archive.nodes.count) chunks=\(archive.chunks.count) leaves=\(archive.leafEntries.count) maxSh=\(archive.maxSh) hasLOD=\(archive.hasLOD) extent=\(archive.geometry.placementExtent) center=\(archive.geometry.placementCenter)")
         }
     } catch {
         log("RAD load failed: \(error)")
@@ -1255,26 +1245,37 @@ if sceneURL.pathExtension.lowercased() != "ply" {
 
 // Build a source for each budget run. RAD budgets change the streamer cut;
 // PLY always renders every splat.
+let statsStore = SplatStatsStore()
 if sceneURL.pathExtension.lowercased() == "ply" {
-    let source = SplatPLYSource(url: sceneURL, device: device) { message in
-        if message.contains("failed") { log("PLY: \(message)") }
-    }
+    let source = SplatPLYSource(
+        url: sceneURL,
+        device: device,
+        stats: statsStore,
+        onProgress: { message in
+            if message.contains("failed") { log("PLY: \(message)") }
+        }
+    )
     source.start()
     guard waitUntil(120, { source.isReady }) else {
         log("PLY did not become ready")
         exit(1)
     }
     let model = placementModel(for: source)
-    source.setSceneModel(model)
     let size = SIMD2<Float>(Float(options.width), Float(options.height))
     let projection = makeProjection(width: options.width, height: options.height)
     let camera = makeCamera(size: size, projection: projection)
-    source.update(camera: camera)
-    guard let frame = waitForFrame(source, camera: camera, since: 0) else {
+    source.update(SplatFrameRequest(camera: camera, model: model, budget: 700_000))
+    guard let frame = waitForFrame(
+        source,
+        camera: camera,
+        model: model,
+        budget: 700_000,
+        since: 0
+    ) else {
         log("PLY no frame")
         exit(1)
     }
-    log("PLY splats=\(frame.count) shDegree=\(frame.shDegree) extent=\(source.placementExtent)")
+    log("PLY splats=\(frame.count) shDegree=\(frame.shDegree) extent=\(source.geometry.placementExtent)")
     if !options.skipGPU {
         benchmarkGPU(
             device: device,
@@ -1288,7 +1289,12 @@ if sceneURL.pathExtension.lowercased() == "ply" {
     }
 } else if let archive {
     // Share one streamer; budget changes force a rebuild.
-    let streamer = SplatStreamer(archive: archive, device: device, budget: options.budgets[0])
+    let streamer = SplatStreamer(
+        archive: archive,
+        device: device,
+        logger: .disabled,
+        stats: statsStore
+    )
     streamer.start()
     guard waitUntil(120, { streamer.residentChunkCount() >= archive.chunks.count || archive.maxSh > 0 && streamer.currentFrame() != nil }) else {
         log("RAD chunks did not load (resident \(streamer.residentChunkCount())/\(archive.chunks.count))")
@@ -1298,17 +1304,17 @@ if sceneURL.pathExtension.lowercased() == "ply" {
     let size = SIMD2<Float>(Float(options.width), Float(options.height))
     let projection = makeProjection(width: options.width, height: options.height)
     let camera = makeCamera(size: size, projection: projection)
-    streamer.update(camera: camera)
-    streamer.setSceneModel(model)
+    streamer.update(SplatFrameRequest(camera: camera, model: model, budget: options.budgets[0]))
     let modelScale = simd_length(SIMD3<Float>(model.columns.0.x, model.columns.0.y, model.columns.0.z))
-    log(String(format: "model extent=%.2f scale=%.4f", streamer.placementExtent, modelScale))
+    log(String(format: "model extent=%.2f scale=%.4f", streamer.geometry.placementExtent, modelScale))
 
     for budget in options.budgets {
         let previousFrameTime = streamer.currentFrame()?.builtAt ?? 0
-        streamer.setBudget(budget)
         guard let frame = waitForFrame(
             streamer,
             camera: camera,
+            model: model,
+            budget: budget,
             since: previousFrameTime,
             timeout: 30
         ) else {
@@ -1316,15 +1322,22 @@ if sceneURL.pathExtension.lowercased() == "ply" {
             continue
         }
         if !options.skipCPU {
-            benchmarkCPU(source: streamer, model: model, options: options, budget: budget)
+            benchmarkCPU(
+                source: streamer,
+                model: model,
+                options: options,
+                budget: budget,
+                statsStore: statsStore
+            )
         }
         if options.skipGPU { continue }
         // Re-acquire a frame for this budget after CPU benchmarks moved the camera.
         let beforeGPU = streamer.currentFrame()?.builtAt ?? 0
-        streamer.setBudget(budget)
         let renderFrame = waitForFrame(
             streamer,
             camera: camera,
+            model: model,
+            budget: budget,
             since: beforeGPU,
             timeout: 30
         ) ?? frame

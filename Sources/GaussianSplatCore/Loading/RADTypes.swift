@@ -20,7 +20,7 @@ let radMagic: UInt32 = 0x3044_4152
 /// `RADC` little-endian, the magic at the start of every chunk.
 let radChunkMagic: UInt32 = 0x4344_4152
 
-nonisolated enum RADPropertyName: String, Decodable, Sendable {
+nonisolated package enum RADPropertyName: String, Decodable, Sendable {
     case center
     case alpha
     case rgb
@@ -37,7 +37,7 @@ nonisolated enum RADPropertyName: String, Decodable, Sendable {
     case shLabel = "sh_label"
 }
 
-nonisolated enum RADPropertyEncoding: String, Decodable, Sendable {
+nonisolated package enum RADPropertyEncoding: String, Decodable, Sendable {
     case f32
     case f16
     case f32LeBytes = "f32_lebytes"
@@ -53,20 +53,20 @@ nonisolated enum RADPropertyEncoding: String, Decodable, Sendable {
     case u32
 }
 
-nonisolated enum RADCompression: String, Decodable, Sendable {
+nonisolated package enum RADCompression: String, Decodable, Sendable {
     /// Despite the "gz" name Spark writes a raw DEFLATE stream (no zlib
     /// header/checksum), so decoding uses inflateInit2(windowBits: -15).
     case gz
 }
 
-nonisolated struct RADProperty: Decodable, Sendable {
-    let offset: Int
-    let bytes: Int
-    let property: RADPropertyName
-    let encoding: RADPropertyEncoding
-    let compression: RADCompression?
-    let minimum: Float?
-    let maximum: Float?
+nonisolated package struct RADProperty: Decodable, Sendable {
+    package let offset: Int
+    package let bytes: Int
+    package let property: RADPropertyName
+    package let encoding: RADPropertyEncoding
+    package let compression: RADCompression?
+    package let minimum: Float?
+    package let maximum: Float?
 
     enum CodingKeys: String, CodingKey {
         case offset
@@ -79,30 +79,30 @@ nonisolated struct RADProperty: Decodable, Sendable {
     }
 }
 
-nonisolated struct RADSplatEncoding: Decodable, Sendable {
-    let rgbMin: Float?
-    let rgbMax: Float?
-    let lnScaleMin: Float?
-    let lnScaleMax: Float?
-    let sh1Max: Float?
-    let sh2Max: Float?
-    let sh3Max: Float?
-    let lodOpacity: Bool?
+nonisolated package struct RADSplatEncoding: Decodable, Sendable {
+    package let rgbMin: Float?
+    package let rgbMax: Float?
+    package let lnScaleMin: Float?
+    package let lnScaleMax: Float?
+    package let sh1Max: Float?
+    package let sh2Max: Float?
+    package let sh3Max: Float?
+    package let lodOpacity: Bool?
 
-    var rgbMinValue: Float { rgbMin ?? 0 }
-    var rgbMaxValue: Float { rgbMax ?? 1 }
-    var lnScaleMinValue: Float { lnScaleMin ?? -12 }
-    var lnScaleMaxValue: Float { lnScaleMax ?? 9 }
-    var sh1MaxValue: Float { sh1Max ?? 1 }
-    var sh2MaxValue: Float { sh2Max ?? 1 }
-    var sh3MaxValue: Float { sh3Max ?? 1 }
-    var lodOpacityValue: Bool { lodOpacity ?? false }
+    package var rgbMinValue: Float { rgbMin ?? 0 }
+    package var rgbMaxValue: Float { rgbMax ?? 1 }
+    package var lnScaleMinValue: Float { lnScaleMin ?? -12 }
+    package var lnScaleMaxValue: Float { lnScaleMax ?? 9 }
+    package var sh1MaxValue: Float { sh1Max ?? 1 }
+    package var sh2MaxValue: Float { sh2Max ?? 1 }
+    package var sh3MaxValue: Float { sh3Max ?? 1 }
+    package var lodOpacityValue: Bool { lodOpacity ?? false }
 }
 
-nonisolated struct RADChunkRange: Decodable, Sendable {
-    let offset: Int
-    let bytes: Int
-    let filename: String?
+nonisolated package struct RADChunkRange: Decodable, Sendable {
+    package let offset: Int
+    package let bytes: Int
+    package let filename: String?
 
     enum CodingKeys: String, CodingKey {
         case offset
@@ -110,7 +110,7 @@ nonisolated struct RADChunkRange: Decodable, Sendable {
         case filename
     }
 
-    init(from decoder: Decoder) throws {
+    package init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         offset = (try? container.decode(Int.self, forKey: .offset)) ?? 0
         bytes = (try? container.decode(Int.self, forKey: .bytes)) ?? 0
@@ -118,29 +118,29 @@ nonisolated struct RADChunkRange: Decodable, Sendable {
     }
 }
 
-nonisolated struct RADMeta: Decodable, Sendable {
-    let version: Int
-    let type: String
-    let count: Int
-    let maxSh: Int?
-    let lodTree: Bool?
-    let chunkSize: Int?
-    let allChunkBytes: Int
-    let chunks: [RADChunkRange]
-    let splatEncoding: RADSplatEncoding?
-    let shCodeCount: Int?
-    let comment: String?
+nonisolated package struct RADMeta: Decodable, Sendable {
+    package let version: Int
+    package let type: String
+    package let count: Int
+    package let maxSh: Int?
+    package let lodTree: Bool?
+    package let chunkSize: Int?
+    package let allChunkBytes: Int
+    package let chunks: [RADChunkRange]
+    package let splatEncoding: RADSplatEncoding?
+    package let shCodeCount: Int?
+    package let comment: String?
 }
 
-nonisolated struct RADChunkMeta: Decodable, Sendable {
-    let version: Int
-    let base: Int
-    let count: Int
-    let payloadBytes: Int
-    let maxSh: Int?
-    let lodTree: Bool?
-    let splatEncoding: RADSplatEncoding?
-    let properties: [RADProperty]
+nonisolated package struct RADChunkMeta: Decodable, Sendable {
+    package let version: Int
+    package let base: Int
+    package let count: Int
+    package let payloadBytes: Int
+    package let maxSh: Int?
+    package let lodTree: Bool?
+    package let splatEncoding: RADSplatEncoding?
+    package let properties: [RADProperty]
 }
 
 // MARK: - Small binary helpers
