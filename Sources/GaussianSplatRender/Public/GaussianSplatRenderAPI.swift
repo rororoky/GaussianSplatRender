@@ -252,20 +252,130 @@ public struct GaussianSplatCompositorConfiguration: Sendable, Equatable {
     }
 }
 
+/// Optional lightweight post-processing for layered/progressive rendering:
+/// HDR bloom/glow, tonemapping/color grading and distance fog. Disabled by
+/// default so the direct drawable path is unchanged.
+public struct GaussianSplatPostConfiguration: Sendable, Equatable {
+    /// Enables the offscreen scene + post + composite path on layered draws.
+    /// Has no effect on the dedicated/full-immersion layout.
+    public var isEnabled: Bool
+    /// Linear exposure multiplier applied before tonemapping.
+    public var exposure: Float
+    /// Soft linear HDR threshold above which pixels feed bloom.
+    public var bloomThreshold: Float
+    /// Strength of the summed bloom pyramid added back to the scene.
+    public var bloomIntensity: Float
+    /// Post-tonemap contrast around mid-grey.
+    public var contrast: Float
+    /// Post-tonemap saturation, 0 is greyscale and 1 is neutral.
+    public var saturation: Float
+    /// Exponential distance-fog density per metre; zero disables fog.
+    public var fogDensity: Float
+    /// Linear RGB distance-fog colour.
+    public var fogColor: SIMD3<Float>
+
+    public init(
+        isEnabled: Bool = false,
+        exposure: Float = 1.0,
+        bloomThreshold: Float = 1.0,
+        bloomIntensity: Float = 0.45,
+        contrast: Float = 1.0,
+        saturation: Float = 1.0,
+        fogDensity: Float = 0.012,
+        fogColor: SIMD3<Float> = SIMD3(0.42, 0.48, 0.58)
+    ) {
+        self.isEnabled = isEnabled
+        self.exposure = exposure
+        self.bloomThreshold = bloomThreshold
+        self.bloomIntensity = bloomIntensity
+        self.contrast = contrast
+        self.saturation = saturation
+        self.fogDensity = fogDensity
+        self.fogColor = fogColor
+    }
+
+    public func validated() -> Self {
+        var copy = self
+        copy.exposure = Self.clamp(
+            copy.exposure,
+            fallback: 1.0,
+            lower: 0.1,
+            upper: 4.0
+        )
+        copy.bloomThreshold = Self.clamp(
+            copy.bloomThreshold,
+            fallback: 1.0,
+            lower: 0.0,
+            upper: 8.0
+        )
+        copy.bloomIntensity = Self.clamp(
+            copy.bloomIntensity,
+            fallback: 0.45,
+            lower: 0.0,
+            upper: 3.0
+        )
+        copy.contrast = Self.clamp(
+            copy.contrast,
+            fallback: 1.0,
+            lower: 0.5,
+            upper: 2.0
+        )
+        copy.saturation = Self.clamp(
+            copy.saturation,
+            fallback: 1.0,
+            lower: 0.0,
+            upper: 2.0
+        )
+        copy.fogDensity = Self.clamp(
+            copy.fogDensity,
+            fallback: 0.012,
+            lower: 0.0,
+            upper: 0.2
+        )
+        copy.fogColor = SIMD3<Float>(
+            Self.clamp(copy.fogColor.x, fallback: 0.42, lower: 0.0, upper: 4.0),
+            Self.clamp(copy.fogColor.y, fallback: 0.48, lower: 0.0, upper: 4.0),
+            Self.clamp(copy.fogColor.z, fallback: 0.58, lower: 0.0, upper: 4.0)
+        )
+        return copy
+    }
+
+    private static func clamp(
+        _ value: Float,
+        fallback: Float,
+        lower: Float,
+        upper: Float
+    ) -> Float {
+        guard value.isFinite else { return fallback }
+        return min(max(value, lower), upper)
+    }
+}
+
 /// Runtime configuration for one Metal render session.
 public struct GaussianSplatRenderConfiguration: Sendable, Equatable {
     public var quality: GaussianSplatQualityConfiguration
     public var compositor: GaussianSplatCompositorConfiguration
     public var placement: GaussianSplatPlacement
+    public var post: GaussianSplatPostConfiguration
+
+    /// Default configuration (no post-processing).
+    public init() {
+        self.quality = .init()
+        self.compositor = .init()
+        self.placement = .automatic
+        self.post = .init()
+    }
 
     public init(
         quality: GaussianSplatQualityConfiguration = .init(),
         compositor: GaussianSplatCompositorConfiguration = .init(),
-        placement: GaussianSplatPlacement = .automatic
+        placement: GaussianSplatPlacement = .automatic,
+        post: GaussianSplatPostConfiguration = .init()
     ) {
         self.quality = quality
         self.compositor = compositor
         self.placement = placement
+        self.post = post
     }
 
     /// Convenience initializer for the common quality/placement preset.
@@ -281,7 +391,8 @@ public struct GaussianSplatRenderConfiguration: Sendable, Equatable {
                 maxGaussianStdDev: maxGaussianStdDev,
                 constantDepthProxy: constantDepthProxy
             ),
-            placement: placement
+            placement: placement,
+            post: .init()
         )
     }
 
@@ -289,6 +400,7 @@ public struct GaussianSplatRenderConfiguration: Sendable, Equatable {
         var copy = self
         copy.quality = quality.validated()
         copy.compositor = compositor.validated()
+        copy.post = post.validated()
         if case .fixedInterior(let eyeHeight) = placement {
             copy.placement = .fixedInterior(
                 eyeHeight: eyeHeight.isFinite
