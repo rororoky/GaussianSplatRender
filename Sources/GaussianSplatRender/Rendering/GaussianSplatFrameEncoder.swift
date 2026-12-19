@@ -52,6 +52,9 @@ final class GaussianSplatFrameEncoder {
     private let meshResources: GaussianSplatMeshResources?
     private let logger: SplatLogger
     private let indexedSplatCount = 1024
+    /// Portal mask stencil value written by `drawMaskOnStencilAttachment` and
+    /// compared with `.equal` by portal depth states in every layered pass.
+    private static let portalStencilValue: UInt8 = 200
 
     private var portalStencilTextures: [LayerRenderer.Drawable.Target: MTLTexture] = [:]
     private var frameResidencySets: [MTLResidencySet] = []
@@ -152,9 +155,9 @@ final class GaussianSplatFrameEncoder {
         request.retention.portalContext = portalContext
 
         if request.post.isEnabled, !postSetupFailed {
-            let workingFormat = GaussianSplatPostFormat.workingColorFormat(
-                drawableColorFormat: layerRenderer.configuration.colorFormat
-            )
+            // Deliberately keep the layer's native drawable colour format so
+            // scene pipelines compiled for the drawable stay valid.
+            let workingFormat = layerRenderer.configuration.colorFormat
             if let existing = postResources,
                existing.matches(
                    width: firstColor.width,
@@ -262,28 +265,9 @@ final class GaussianSplatFrameEncoder {
         request.retention.postResources = post
         let useMSAA = post.sampleCount > 1
 
-        func makeMSAA(_ pixelFormat: MTLPixelFormat) -> MTLTexture? {
-            let descriptor = MTLTextureDescriptor()
-            descriptor.textureType = .type2DMultisampleArray
-            descriptor.pixelFormat = pixelFormat
-            descriptor.width = firstColor.width
-            descriptor.height = firstColor.height
-            descriptor.arrayLength = views.count
-            descriptor.sampleCount = post.sampleCount
-            descriptor.mipmapLevelCount = 1
-            descriptor.usage = [.renderTarget]
-            descriptor.storageMode = .memoryless
-            return device.makeTexture(descriptor: descriptor)
-        }
-        if useMSAA {
-            request.retention.msaaColor = makeMSAA(layerRenderer.configuration.colorFormat)
-            request.retention.msaaDepth = makeMSAA(layerRenderer.configuration.depthFormat)
-            request.retention.msaaStencil = makeMSAA(resources.portalStencilFormat)
-        }
-
         var compositeStencil: MTLTexture?
         if resources.usesPortalMask {
-            if let msaaStencil = request.retention.msaaStencil {
+            if let msaaStencil = post.msaaStencil {
                 compositeStencil = msaaStencil
             } else if resources.portalStencilFormat == .stencil8 {
                 compositeStencil = makePortalStencilTexture(
@@ -299,12 +283,14 @@ final class GaussianSplatFrameEncoder {
         request.retention.portalStencilTexture = compositeStencil
 
         if let frameResidencySet {
-            var allocations: [any MTLAllocation] = [firstColor]
-            if let depthTexture { allocations.append(depthTexture) }
+            var allocations: [any MTLAllocation] = []
+            appendResidentTexture(firstColor, to: &allocations)
+            if let depthTexture {
+                appendResidentTexture(depthTexture, to: &allocations)
+            }
             if let stencil = compositeStencil,
-               stencil.pixelFormat == resources.portalStencilFormat,
-               stencil.storageMode != .memoryless {
-                allocations.append(stencil)
+               stencil.pixelFormat == resources.portalStencilFormat {
+                appendResidentTexture(stencil, to: &allocations)
             }
             allocations.append(contentsOf: post.residencyAllocations)
             if let meshResources {
@@ -337,7 +323,7 @@ final class GaussianSplatFrameEncoder {
         }
 
         let pass = MTLRenderPassDescriptor()
-        if let msaaColor = request.retention.msaaColor {
+        if let msaaColor = post.msaaColor {
             pass.colorAttachments[0].texture = msaaColor
             pass.colorAttachments[0].resolveTexture = firstColor
             pass.colorAttachments[0].storeAction = .multisampleResolve
@@ -353,7 +339,7 @@ final class GaussianSplatFrameEncoder {
             alpha: 1.0
         )
         if let depthTexture {
-            if let msaaDepth = request.retention.msaaDepth {
+            if let msaaDepth = post.msaaDepth {
                 pass.depthAttachment.texture = msaaDepth
                 pass.depthAttachment.resolveTexture = depthTexture
                 pass.depthAttachment.storeAction = .multisampleResolve
@@ -379,13 +365,12 @@ final class GaussianSplatFrameEncoder {
             logger.error("post composite encoder failed (nil)")
             return
         }
-        let portalStencilValue: UInt8 = 200
         if let portalContext {
             portalContext.drawMaskOnStencilAttachment(
                 commandEncoder: encoder,
-                value: portalStencilValue
+                value: Self.portalStencilValue
             )
-            encoder.setStencilReferenceValue(UInt32(portalStencilValue))
+            encoder.setStencilReferenceValue(UInt32(Self.portalStencilValue))
         }
         encoder.setViewports(views.map(\.textureMap.viewport))
         if views.count > 1 {
@@ -500,7 +485,7 @@ final class GaussianSplatFrameEncoder {
         if let stencil = post.msaaStencil ?? post.sceneStencil {
             pass.stencilAttachment.texture = stencil
             pass.stencilAttachment.loadAction = .clear
-            pass.stencilAttachment.clearStencil = 200
+            pass.stencilAttachment.clearStencil = UInt32(Self.portalStencilValue)
             pass.stencilAttachment.storeAction = (post.sampleCount > 1
                 || post.sceneStencil?.pixelFormat != .stencil8) ? .dontCare : .store
         }
@@ -510,6 +495,12 @@ final class GaussianSplatFrameEncoder {
         guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: pass) else {
             logger.error("post scene pass encoder failed (nil)")
             return
+        }
+        // Portal depth states compare stencil `.equal`; match the cleared
+        // mask value so every staged scene draw (constant depth plane, Mesh
+        // layers, splats) passes the stencil test in the offscreen pass.
+        if resources.usesPortalMask {
+            encoder.setStencilReferenceValue(UInt32(Self.portalStencilValue))
         }
         encoder.setViewports(request.views.map(\.textureMap.viewport))
         if request.views.count > 1 {
@@ -525,10 +516,14 @@ final class GaussianSplatFrameEncoder {
             )
         }
 
-        // Scene depth is written by the depth proxy and every staged scene
-        // draw so the composite can reconstruct real view distance for fog.
-        // The compositor's constant depth proxy is still written to the
-        // drawable pass as well for late-latching.
+        // Mirror the direct layered contract: when the constant depth proxy is
+        // drawn it owns depth (`depthState` compares always and never writes),
+        // so Mesh layers and splats leave the proxy depth in `sceneDepth` and
+        // the composite's distance fog is evaluated at the proxy/focus plane
+        // distance. With the proxy disabled splats write their own depth for
+        // per-pixel fog; Mesh layers still never overwrite depth. The compositor
+        // still receives a fresh constant depth proxy in the drawable pass for
+        // late-latching.
         if request.drawDepthPlane, let pipeline = resources.constantDepthPipeline {
             encodeDepthPlane(
                 encoder: encoder,
@@ -537,12 +532,15 @@ final class GaussianSplatFrameEncoder {
                 depths: request.planeDepths
             )
         }
-        let sceneDepthState = resources.depthWriteState
+        let meshDepthState = resources.depthState
+        let splatDepthState = request.drawDepthPlane
+            ? resources.depthState
+            : resources.depthWriteState
         encodeMeshLayersLayered(
             encoder: encoder,
             stage: .background,
             request: request,
-            depthState: sceneDepthState
+            depthState: meshDepthState
         )
         for effect in request.activeEffects where effect.placement == .background {
             effect.encodeLayeredDraw(encoder: encoder, eyes: request.eyeContexts)
@@ -553,13 +551,13 @@ final class GaussianSplatFrameEncoder {
         encodeSplatStreamLayered(
             encoder: encoder,
             request: request,
-            splatDepthState: sceneDepthState
+            splatDepthState: splatDepthState
         )
         encodeMeshLayersLayered(
             encoder: encoder,
             stage: .foreground,
             request: request,
-            depthState: sceneDepthState
+            depthState: meshDepthState
         )
         for effect in request.activeEffects where effect.placement == .foreground {
             effect.encodeLayeredDraw(encoder: encoder, eyes: request.eyeContexts)
@@ -664,26 +662,42 @@ final class GaussianSplatFrameEncoder {
         let drawable = request.drawable
         let views = request.views
         let device = layerRenderer.device
-        let portalStencilValue: UInt8 = 200
 
         let useMSAA = resources.usesPortalMask && resources.pipelineSampleCount > 1
-        func makeMSAA(_ pixelFormat: MTLPixelFormat) -> MTLTexture? {
-            let descriptor = MTLTextureDescriptor()
-            descriptor.textureType = .type2DMultisampleArray
-            descriptor.pixelFormat = pixelFormat
-            descriptor.width = firstColor.width
-            descriptor.height = firstColor.height
-            descriptor.arrayLength = views.count
-            descriptor.sampleCount = resources.pipelineSampleCount
-            descriptor.mipmapLevelCount = 1
-            descriptor.usage = [.renderTarget]
-            descriptor.storageMode = .memoryless
-            return device.makeTexture(descriptor: descriptor)
-        }
         if useMSAA {
-            request.retention.msaaColor = makeMSAA(layerRenderer.configuration.colorFormat)
-            request.retention.msaaDepth = makeMSAA(layerRenderer.configuration.depthFormat)
-            request.retention.msaaStencil = makeMSAA(resources.portalStencilFormat)
+            request.retention.msaaColor = GaussianSplatMultisampleTexture.make(
+                device: device,
+                name: "direct.msaaColor",
+                format: layerRenderer.configuration.colorFormat,
+                width: firstColor.width,
+                height: firstColor.height,
+                arrayLength: views.count,
+                sampleCount: resources.pipelineSampleCount
+            )
+            let depth = GaussianSplatMultisampleTexture.make(
+                device: device,
+                name: "direct.msaaDepth",
+                format: layerRenderer.configuration.depthFormat,
+                width: firstColor.width,
+                height: firstColor.height,
+                arrayLength: views.count,
+                sampleCount: resources.pipelineSampleCount
+            )
+            request.retention.msaaDepth = depth
+            if resources.portalStencilFormat == layerRenderer.configuration.depthFormat {
+                // Combined depth/stencil format: one MSAA texture serves both.
+                request.retention.msaaStencil = depth
+            } else {
+                request.retention.msaaStencil = GaussianSplatMultisampleTexture.make(
+                    device: device,
+                    name: "direct.msaaStencil",
+                    format: resources.portalStencilFormat,
+                    width: firstColor.width,
+                    height: firstColor.height,
+                    arrayLength: views.count,
+                    sampleCount: resources.pipelineSampleCount
+                )
+            }
         }
 
         let pass = MTLRenderPassDescriptor()
@@ -719,27 +733,12 @@ final class GaussianSplatFrameEncoder {
             if let msaaStencil = request.retention.msaaStencil {
                 stencilTexture = msaaStencil
             } else if resources.portalStencilFormat == .stencil8 {
-                if let existing = portalStencilTextures[drawable.target],
-                   existing.width == firstColor.width,
-                   existing.height == firstColor.height,
-                   existing.arrayLength == views.count {
-                    stencilTexture = existing
-                } else {
-                    let descriptor = MTLTextureDescriptor()
-                    descriptor.textureType = .type2DArray
-                    descriptor.pixelFormat = resources.portalStencilFormat
-                    descriptor.width = firstColor.width
-                    descriptor.height = firstColor.height
-                    descriptor.arrayLength = views.count
-                    descriptor.mipmapLevelCount = 1
-                    descriptor.usage = [.renderTarget]
-                    descriptor.storageMode = .private
-                    let created = device.makeTexture(descriptor: descriptor)
-                    if let created {
-                        portalStencilTextures[drawable.target] = created
-                    }
-                    stencilTexture = created
-                }
+                stencilTexture = makePortalStencilTexture(
+                    drawable: drawable,
+                    firstColor: firstColor,
+                    viewsCount: views.count,
+                    device: device
+                ) ?? depthTexture
             } else {
                 stencilTexture = depthTexture
             }
@@ -755,12 +754,14 @@ final class GaussianSplatFrameEncoder {
         pass.renderTargetArrayLength = views.count
 
         if let frameResidencySet {
-            var allocations: [any MTLAllocation] = [firstColor]
-            if let depthTexture { allocations.append(depthTexture) }
+            var allocations: [any MTLAllocation] = []
+            appendResidentTexture(firstColor, to: &allocations)
+            if let depthTexture {
+                appendResidentTexture(depthTexture, to: &allocations)
+            }
             if let stencil = request.retention.portalStencilTexture,
-               stencil.pixelFormat == resources.portalStencilFormat,
-               stencil.storageMode != .memoryless {
-                allocations.append(stencil)
+               stencil.pixelFormat == resources.portalStencilFormat {
+                appendResidentTexture(stencil, to: &allocations)
             }
             if let meshResources {
                 allocations.append(contentsOf: meshResources.residencyAllocations)
@@ -779,9 +780,9 @@ final class GaussianSplatFrameEncoder {
         if let portalContext {
             portalContext.drawMaskOnStencilAttachment(
                 commandEncoder: encoder,
-                value: portalStencilValue
+                value: Self.portalStencilValue
             )
-            encoder.setStencilReferenceValue(UInt32(portalStencilValue))
+            encoder.setStencilReferenceValue(UInt32(Self.portalStencilValue))
         }
         encoder.setViewports(views.map(\.textureMap.viewport))
         // Match the Apple progressive template: the vertex shaders select
@@ -1212,10 +1213,11 @@ final class GaussianSplatFrameEncoder {
         time: Float,
         depthState: MTLDepthStencilState
     ) {
-        // `resources.depthState` is depth-always / no-write with the portal
-        // stencil compare-equal state when the portal mask is active. Mesh
-        // layers are double-sided and stay in fixed staged order; they never
-        // disturb the constant depth proxy or splat depth writes.
+        // Layered direct and post scene passes pass `resources.depthState`
+        // (depth compare always, no write, portal stencil equal when active)
+        // so Mesh layers never overwrite the constant depth proxy or a splat
+        // depth write; Mesh layers are double-sided and stay in fixed staged
+        // order.
         encoder.setVertexBuffer(layer.vertexBuffer, offset: 0, index: 0)
         encoder.setVertexBytes(
             &uniforms,
@@ -1269,6 +1271,19 @@ final class GaussianSplatFrameEncoder {
     }
 
     // MARK: - Metal helpers
+
+    /// Adds a texture to a per-frame residency allocation list unless it is
+    /// memoryless (cannot be resident) or already listed.
+    private func appendResidentTexture(
+        _ texture: MTLTexture,
+        to allocations: inout [any MTLAllocation]
+    ) {
+        guard texture.storageMode != .memoryless else { return }
+        guard !allocations.contains(where: { ($0 as AnyObject) === texture }) else {
+            return
+        }
+        allocations.append(texture)
+    }
 
     private func encodeEffects(
         encoder: MTLRenderCommandEncoder,

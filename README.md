@@ -44,29 +44,30 @@ layer, choose its fixed stage, and register it on the session before opening
 the immersive space:
 
 ```swift
-let sky = try GaussianSplatMeshLayerRegistration.load(
-    from: skyURL,                    // .gmsl
+let backgroundLayer = try GaussianSplatMeshLayerRegistration.load(
+    from: backgroundURL,             // .gmsl
     stage: .background,              // far/background Mesh stage
     textureBaseURL: resourceRoot
 )
-let grass = try GaussianSplatMeshLayerRegistration.load(
-    from: grassURL,
+let foregroundLayer = try GaussianSplatMeshLayerRegistration.load(
+    from: foregroundURL,
     stage: .foreground,              // foreground Mesh stage
     textureBaseURL: resourceRoot,
-    transform: grassTransform        // asset-local -> scene-local
+    transform: foregroundTransform   // asset-local -> scene-local
 )
-let lanterns = try GaussianSplatMeshLayerRegistration.load(
-    from: lanternURL,
+let emissiveProp = try GaussianSplatMeshLayerRegistration.load(
+    from: propURL,
     stage: .foreground,
     textureBaseURL: resourceRoot,
-    transform: lanternTransform,
+    transform: propTransform,
     emissivePulse: GaussianMeshEmissivePulse( // optional, nil = unchanged
         amplitude: 0.25,             // clamped 0...1
         frequencyHz: 0.35,
         phase: 0                     // phase 0 = neutral baseline at t = 0
     )
 )
-try session.setMeshLayers([grass, sky, lanterns]) // resolved into fixed stage order
+try session.setMeshLayers([foregroundLayer, backgroundLayer, emissiveProp])
+// resolved into fixed stage order
 ```
 
 - **Fixed stage order:** `GaussianSplatSceneStage.drawOrder` is
@@ -83,7 +84,7 @@ try session.setMeshLayers([grass, sky, lanterns]) // resolved into fixed stage o
   foreground effects/overlays -> HUD. Stages are never depth-interleaved;
   Mesh layers are double-sided (`cullMode = .none`) and draw with the portal
   stencil compare-equal depth state without writing depth, so the constant
-  depth proxy stays intact.
+  depth proxy stays intact in both the direct and offscreen post scene passes.
 - **Materials:** output is unlit linear
   `texture (sRGB -> linear) * vertex color * material color`. Material flags
   choose opaque, premultiplied alpha or additive blending
@@ -157,8 +158,16 @@ session.updateConfiguration {
   bloom), falling back to the simulator's native LDR format. Scene colour,
   depth, stencil, bloom levels and post pipelines are sized and compiled for
   the same sample count and depth/stencil formats as the scene pipelines.
-  Scene depth writes feed fog reconstruction; the compositor's constant depth
-  proxy is still written into the drawable pass for late-latching.
+  MSAA textures are allocated once, owned by the post resources (combined
+  depth/stencil formats alias one texture for both attachments), preferred
+  `.memoryless` and excluded from residency; only non-memoryless resources are
+  registered. The offscreen scene pass uses the same portal stencil compare
+  value as the direct path and keeps the direct depth contract: with the
+  constant depth proxy enabled, Mesh layers and splats do not write offscreen
+  depth, so distance fog is evaluated at the proxy/focus-plane depth; with the
+  proxy disabled, splats write per-pixel depth for fog. The compositor's
+  constant depth proxy is still written into the drawable pass for
+  late-latching.
 - **Portal protocol:** the final composite owns the drawable render context
   (`addRenderContext`), draws the portal mask with `drawMaskOnStencilAttachment`
   (value/reference 200), resets viewports/amplification/depth state afterwards,
@@ -297,7 +306,7 @@ Progressive immersion is requested through configuration before opening:
 viewer.updateConfiguration {
     $0.compositor.progressiveImmersion = true
 }
-ImmersiveSpace(id: "ProgressiveShrineMetalSpace") {
+ImmersiveSpace(id: "ProgressiveMetalSpace") {
     GaussianSplatCompositorContent(session: viewer.session)
 }
 .immersionStyle(selection: .constant(.progressive), in: .progressive)
@@ -450,7 +459,7 @@ Splat rendering in this package is fill-rate bound: the offscreen benchmark in
 `Experiments/GPUWorkloadBench` measured the vertex stage at ~7-15% of the frame
 at 700k-2M splats, while transparent fragment blending over quad coverage
 dominates. With the view-aware tree cut and distance-scaled threshold, current
-Vision Pro Release logs at the default 2M request facing the shrine show
+Vision Pro Release logs at the default 2M request facing the scene show
 roughly 1.1-1.2M selected splats; the tree cut takes ~75-107 ms and frames run
 at ~45-56 ms (~94-107 ms GPU, 18-22 fps). At 700k the budget binds earlier and
 the frame cadence is substantially shorter (roughly 25-46 ms in earlier runs).

@@ -372,13 +372,6 @@ final class GaussianSplatMeshResources {
                     "textureBaseURL missing for \(layer.textures.count) textures"
                 )
             }
-            do {
-                try layer.validateTexturesExist(relativeTo: baseURL)
-            } catch {
-                throw GaussianSplatRenderError.metalInitializationFailed(
-                    error.localizedDescription
-                )
-            }
             let options: [MTKTextureLoader.Option: Any] = [
                 .SRGB: true,
                 .textureUsage: NSNumber(value: MTLTextureUsage.shaderRead.rawValue),

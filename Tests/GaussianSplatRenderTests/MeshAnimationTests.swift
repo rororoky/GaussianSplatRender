@@ -233,7 +233,7 @@ final class MeshAnimationResolverTests: XCTestCase {
         )
     }
 
-    func testEmissivePulsePhaseAndScaleFollowFormula() {
+    func testEmissivePulsePhaseAngleFollowsFormula() {
         let pulse = GaussianMeshEmissivePulse(
             amplitude: 0.4,
             frequencyHz: 0.25,
@@ -246,49 +246,35 @@ final class MeshAnimationResolverTests: XCTestCase {
             expectedAngle,
             accuracy: 1e-5
         )
-        XCTAssertEqual(
-            GaussianMeshAnimationResolver.pulseScale(pulse: pulse, time: time),
-            1.0 + 0.4 * sin(expectedAngle),
-            accuracy: 1e-5
-        )
 
-        // Frozen time evaluates at t = 0, so phase 0 yields the neutral 1.0.
+        // Frozen time evaluates at t = 0, so phase 0 yields the neutral
+        // baseline scale 1.0 (sin(0) == 0) in the shader.
         let baseline = GaussianMeshEmissivePulse(amplitude: 0.8, frequencyHz: 0.1, phase: 0)
         XCTAssertEqual(
             GaussianMeshAnimationResolver.pulseAngle(pulse: baseline, time: 0),
             0,
             accuracy: 1e-6
         )
-        XCTAssertEqual(
-            GaussianMeshAnimationResolver.pulseScale(pulse: baseline, time: 0),
-            1.0,
-            accuracy: 1e-6
-        )
 
-        // Amplitude is validated to 0...1 so the scale stays bounded in 0...2.
+        // Amplitude is validated to 0...1 so the shader's scale stays bounded
+        // in 0...2 even when a caller passes an out-of-range value.
         let extreme = GaussianMeshEmissivePulse(
             amplitude: 10,
             frequencyHz: 0.25,
             phase: Float.pi / 2
-        )
+        ).validated()
+        XCTAssertEqual(extreme.amplitude, 1.0)
         XCTAssertEqual(
-            GaussianMeshAnimationResolver.pulseScale(pulse: extreme, time: 0),
+            1.0 + extreme.amplitude * sin(
+                GaussianMeshAnimationResolver.pulseAngle(pulse: extreme, time: 0)
+            ),
             2.0,
             accuracy: 1e-6
         )
-        let trough = GaussianMeshEmissivePulse(
-            amplitude: 1,
-            frequencyHz: 0.25,
-            phase: -Float.pi / 2
-        )
+
         XCTAssertEqual(
-            GaussianMeshAnimationResolver.pulseScale(pulse: trough, time: 0),
-            0.0,
-            accuracy: 1e-6
-        )
-        XCTAssertEqual(
-            GaussianMeshAnimationResolver.pulseScale(pulse: nil, time: 3.0),
-            1.0
+            GaussianMeshAnimationResolver.pulseAngle(pulse: nil, time: 3.0),
+            0
         )
     }
 }

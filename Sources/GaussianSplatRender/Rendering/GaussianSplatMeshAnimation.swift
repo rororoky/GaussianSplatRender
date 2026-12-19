@@ -26,23 +26,13 @@ enum GaussianMeshAnimationResolver {
 
     /// Phase angle `2π * frequencyHz * t + phase` for an optional emissive
     /// pulse. Validates the descriptor so out-of-range public values cannot
-    /// reach the shader.
+    /// reach the shader, which computes the RGB scale
+    /// `max(1 + amplitude * sin(angle), 0)` for `.emissive` materials.
     static func pulseAngle(
         pulse: GaussianMeshEmissivePulse?,
         time: Float
     ) -> Float {
         guard let pulse = pulse?.validated() else { return 0 }
         return 2 * Float.pi * pulse.frequencyHz * time + pulse.phase
-    }
-
-    /// Emissive RGB multiplier `max(1 + amplitude * sin(angle), 0)` matching
-    /// the mesh fragment shader. `nil` pulse yields 1 (unchanged).
-    static func pulseScale(
-        pulse: GaussianMeshEmissivePulse?,
-        time: Float
-    ) -> Float {
-        guard let pulse = pulse?.validated() else { return 1 }
-        let angle = 2 * Float.pi * pulse.frequencyHz * time + pulse.phase
-        return max(1 + pulse.amplitude * sin(angle), 0)
     }
 }
