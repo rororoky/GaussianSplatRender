@@ -564,3 +564,148 @@ fragment float4 meshLayerFragment(
     }
     return float4(rgb, 1.0);
 }
+
+// MARK: - Stereo post processing
+//
+// Offscreen scene colour/depth are per-eye texture-array slices. Every
+// fullscreen pass selects the eye slice from amplification_id (never an
+// explicit render-target or viewport index) and emits a vertex-amplified draw
+// in the layered pass.
+
+struct PostFullscreenOut {
+    float4 position [[position]];
+    float2 uv;
+    uint eye [[flat]];
+};
+
+vertex PostFullscreenOut postFullscreenVertex(
+    uint vertexID [[vertex_id]],
+    ushort amplificationID [[amplification_id]]
+) {
+    const float2 positions[3] = {
+        float2(-1.0, -1.0),
+        float2( 3.0, -1.0),
+        float2(-1.0,  3.0)
+    };
+    const float2 uvs[3] = {
+        float2(0.0, 1.0),
+        float2(2.0, 1.0),
+        float2(0.0, -1.0)
+    };
+    PostFullscreenOut out;
+    out.position = float4(positions[vertexID], 0.0, 1.0);
+    out.uv = uvs[vertexID];
+    out.eye = uint(min(amplificationID, ushort(1)));
+    return out;
+}
+
+// Keep in sync with GaussianSplatPostBloomUniforms in
+// GaussianSplatPostResources.swift.
+struct PostBloomUniforms {
+    float4 params; // x threshold, y extract (1/0), z sourceTexelW, w sourceTexelH
+};
+
+fragment float4 postBloomFragment(
+    PostFullscreenOut in [[stage_in]],
+    texture2d_array<float> source [[texture(0)]],
+    constant PostBloomUniforms &u [[buffer(0)]]
+) {
+    constexpr sampler linearSampler(
+        coord::normalized,
+        filter::linear,
+        address::clamp_to_edge
+    );
+    float threshold = max(u.params.x, 0.0);
+    bool extract = u.params.y > 0.5;
+    float2 texel = max(u.params.zw, float2(1e-5));
+    float3 sum = float3(0.0);
+    float weightSum = 0.0;
+    // 9-tap tent downsample/blur, simultaneous per eye through the array slice.
+    for (int y = -1; y <= 1; ++y) {
+        for (int x = -1; x <= 1; ++x) {
+            float2 offset = float2(float(x), float(y)) * texel;
+            float weight = (x == 0 ? 2.0 : 1.0) * (y == 0 ? 2.0 : 1.0);
+            float3 c = source.sample(linearSampler, in.uv + offset, in.eye).rgb;
+            if (extract) {
+                float brightness = max(c.r, max(c.g, c.b));
+                float contribution = max(brightness - threshold, 0.0)
+                    / max(brightness, 1e-4);
+                c *= contribution;
+            }
+            sum += c * weight;
+            weightSum += weight;
+        }
+    }
+    return float4(sum / max(weightSum, 1e-4), 1.0);
+}
+
+// Keep in sync with GaussianSplatPostEyeUniforms /
+// GaussianSplatPostCompositeEyeUniforms / GaussianSplatPostColorUniforms in
+// GaussianSplatPostResources.swift.
+struct PostEyeUniforms {
+    float4x4 inverseViewProjection;
+    float4 cameraWorld;
+};
+
+struct PostCompositeEyeUniforms {
+    PostEyeUniforms eyes[2];
+};
+
+struct PostColorUniforms {
+    float4 color;    // x exposure, y contrast, z saturation, w bloomIntensity
+    float4 fog;      // x fogDensity, yzw unused
+    float4 fogColor; // rgb linear fog colour
+};
+
+fragment float4 postCompositeFragment(
+    PostFullscreenOut in [[stage_in]],
+    constant PostCompositeEyeUniforms &eyeUniforms [[buffer(0)]],
+    constant PostColorUniforms &colorUniforms [[buffer(1)]],
+    texture2d_array<float> sceneColor [[texture(0)]],
+    depth2d_array<float> sceneDepth [[texture(1)]],
+    texture2d_array<float> bloom0 [[texture(2)]],
+    texture2d_array<float> bloom1 [[texture(3)]],
+    texture2d_array<float> bloom2 [[texture(4)]]
+) {
+    constexpr sampler linearSampler(
+        coord::normalized,
+        filter::linear,
+        address::clamp_to_edge
+    );
+    constexpr sampler depthSampler(
+        coord::normalized,
+        filter::nearest,
+        address::clamp_to_edge
+    );
+    uint eye = min(in.eye, 1u);
+    float3 rgb = sceneColor.sample(linearSampler, in.uv, eye).rgb;
+    float depth = sceneDepth.sample(depthSampler, in.uv, eye);
+
+    float2 ndc = float2(in.uv.x * 2.0 - 1.0, 1.0 - in.uv.y * 2.0);
+    PostEyeUniforms eyeData = eyeUniforms.eyes[eye];
+    float4 world4 = eyeData.inverseViewProjection * float4(ndc, depth, 1.0);
+    float invW = abs(world4.w) > 1e-6 ? 1.0 / world4.w : 0.0;
+    float3 world = world4.xyz * invW;
+    float viewDistance = distance(world, eyeData.cameraWorld.xyz);
+    float fogFactor = clamp(
+        1.0 - exp(-max(colorUniforms.fog.x, 0.0) * viewDistance),
+        0.0,
+        1.0
+    );
+
+    float3 bloom = bloom0.sample(linearSampler, in.uv, eye).rgb * 0.50
+        + bloom1.sample(linearSampler, in.uv, eye).rgb * 0.32
+        + bloom2.sample(linearSampler, in.uv, eye).rgb * 0.18;
+    float exposure = max(colorUniforms.color.x, 0.0);
+    rgb = max(rgb * exposure + bloom * colorUniforms.color.w, 0.0);
+    rgb = mix(rgb, colorUniforms.fogColor.rgb * exposure, fogFactor);
+
+    // Filmic tonemap (ACES-style fit) into display-linear range.
+    float3 x = rgb;
+    rgb = (x * (2.51 * x + 0.03)) / max(x * (2.43 * x + 0.59) + 0.14, 1e-5);
+    rgb = clamp(rgb, 0.0, 1.0);
+    rgb = (rgb - 0.5) * colorUniforms.color.y + 0.5;
+    float luma = dot(rgb, float3(0.2126, 0.7152, 0.0722));
+    rgb = mix(float3(luma), rgb, colorUniforms.color.z);
+    return float4(clamp(rgb, 0.0, 1.0), 1.0);
+}

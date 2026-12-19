@@ -94,6 +94,57 @@ try session.setMeshLayers([grass, sky]) // resolved into fixed stage order
   through the injected `SplatLogger` and the affected layer is omitted
   without stopping the renderer.
 
+## Lightweight post-processing
+
+Optional layered/progressive post is configured through
+`GaussianSplatRenderConfiguration.post`
+(`GaussianSplatPostConfiguration`, disabled by default). When disabled the
+direct drawable path is unchanged; `GaussianSplatRenderConfiguration.validated()`
+clamps every tunable and replaces non-finite values with defaults:
+
+```swift
+session.updateConfiguration {
+    $0.post.isEnabled = true
+    $0.post.exposure = 1.0            // clamped 0.1...4
+    $0.post.bloomThreshold = 1.0      // clamped 0...8 (linear HDR)
+    $0.post.bloomIntensity = 0.45     // clamped 0...3
+    $0.post.contrast = 1.0            // clamped 0.5...2
+    $0.post.saturation = 1.0          // clamped 0...2
+    $0.post.fogDensity = 0.012        // clamped 0...0.2 per metre
+    $0.post.fogColor = SIMD3(0.42, 0.48, 0.58) // linear RGB, clamped 0...4
+}
+```
+
+- **Path:** layered/progressive frames render scene layers (`backgroundMesh`,
+  effects, subject splats, foreground mesh and overlays) to per-eye offscreen
+  colour/depth textures, run a three-level half/quarter/eighth-resolution
+  bloom pyramid, then composite bloom + exposure + ACES-style tonemapping,
+  contrast/saturation grading and view-distance fog back into the drawable.
+  Dedicated/full-immersion layers stay on the direct path; requesting post
+  there logs a one-time warning and is ignored.
+- **Formats:** offscreen colour uses the layer's native colour format:
+  `RGBA16Float` on device where available (HDR emissive layers above 1.0 feed
+  bloom), falling back to the simulator's native LDR format. Scene colour,
+  depth, stencil, bloom levels and post pipelines are sized and compiled for
+  the same sample count and depth/stencil formats as the scene pipelines.
+  Scene depth writes feed fog reconstruction; the compositor's constant depth
+  proxy is still written into the drawable pass for late-latching.
+- **Portal protocol:** the final composite owns the drawable render context
+  (`addRenderContext`), draws the portal mask with `drawMaskOnStencilAttachment`
+  (value/reference 200), resets viewports/amplification/depth state afterwards,
+  then writes the depth proxy and HUD before `endEncoding(commandEncoder:)`;
+  presentation is encoded by the renderer before `commit`. Fullscreen post
+  shaders select per-eye slices with `[[amplification_id]]` and never emit
+  render-target/viewport indices.
+- **HUD:** drawn directly into the drawable after the post composite, so bloom,
+  tonemapping and fog do not soften or tint interface text.
+- **Residency and diagnostics:** offscreen scene, depth/stencil, bloom textures
+  and post pipelines join the per-frame layered `MTLResidencySet` on device
+  (simulator keeps skipping residency sets). Setup logs one concise enabled
+  summary (`workingFormat`, HDR flag, size, eyes, samples, bloom levels);
+  failures are logged once via the injected logger and fall back to the direct
+  layered path.
+
 ## Module layout
 
 The package builds two targets:
@@ -414,7 +465,7 @@ xcodebuild -project ../VisionSplatAR/VisionSplatAR.xcodeproj \
 Tests cover radix sorting (serial and parallel), placement bounds/solver,
 RAD codec primitives and path-escape rejection, GMSL mesh-layer decoding and
 validation, mesh stage composition/validation and GPU layout strides, quality
-governor behavior and public configuration validation.
+governor behavior and public configuration/post validation.
 
 ## Adding it to another target
 

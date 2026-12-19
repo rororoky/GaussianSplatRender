@@ -585,6 +585,7 @@ nonisolated final class GaussianSplatRenderer: @unchecked Sendable {
                     planeDepths: planeDepths,
                     model: modelNow,
                     time: effectTime,
+                    post: config.post,
                     retention: retention
                 ))
 
