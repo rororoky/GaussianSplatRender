@@ -80,7 +80,7 @@ public enum GaussianSplatMeshLayerStage: Int, CaseIterable, Sendable, Equatable,
 /// premultiplied-alpha multiplication; alpha and blend behavior are unchanged.
 /// A phase of 0 gives the neutral baseline scale 1.0 at `t = 0`. `nil`
 /// (the default) leaves output unchanged.
-public struct GaussianMeshEmissivePulse: Sendable, Equatable {
+public struct GaussianSplatMeshEmissivePulse: Sendable, Equatable {
     /// Pulse depth, clamped to `0...1`; non-finite values become 0.
     public var amplitude: Float
     /// Pulse frequency in Hz, clamped to `>= 0`; non-finite values become 0.
@@ -118,24 +118,25 @@ public struct GaussianMeshEmissivePulse: Sendable, Equatable {
 /// applies the session's scene placement/navigation transform on top of it.
 /// `textureBaseURL` is required whenever the layer references textures; those
 /// paths were already validated to be relative and traversal-free by the GMSL
-/// decoder and are resolved beneath this directory. `emissivePulse` optionally
+/// decoder and are resolved beneath this directory with symlink resolution and
+/// containment checks at load/use time. `emissivePulse` optionally
 /// modulates the linear RGB of this layer's `.emissive` materials over the
 /// gated Mesh animation time; `nil` leaves them unchanged.
 public struct GaussianSplatMeshLayerRegistration: Sendable, Equatable {
     public var name: String
     public var stage: GaussianSplatMeshLayerStage
-    public var layer: GaussianMeshLayer
+    public var layer: GaussianSplatMeshLayer
     public var textureBaseURL: URL?
     public var transform: simd_float4x4
-    public var emissivePulse: GaussianMeshEmissivePulse?
+    public var emissivePulse: GaussianSplatMeshEmissivePulse?
 
     public init(
         name: String,
         stage: GaussianSplatMeshLayerStage = .background,
-        layer: GaussianMeshLayer,
+        layer: GaussianSplatMeshLayer,
         textureBaseURL: URL? = nil,
         transform: simd_float4x4 = matrix_identity_float4x4,
-        emissivePulse: GaussianMeshEmissivePulse? = nil
+        emissivePulse: GaussianSplatMeshEmissivePulse? = nil
     ) {
         self.name = name
         self.stage = stage
@@ -152,10 +153,10 @@ public struct GaussianSplatMeshLayerRegistration: Sendable, Equatable {
         stage: GaussianSplatMeshLayerStage = .background,
         textureBaseURL: URL? = nil,
         transform: simd_float4x4 = matrix_identity_float4x4,
-        emissivePulse: GaussianMeshEmissivePulse? = nil,
+        emissivePulse: GaussianSplatMeshEmissivePulse? = nil,
         name: String? = nil
     ) throws -> GaussianSplatMeshLayerRegistration {
-        let layer = try GaussianMeshLayer.load(
+        let layer = try GaussianSplatMeshLayer.load(
             from: url,
             textureBaseURL: textureBaseURL
         )

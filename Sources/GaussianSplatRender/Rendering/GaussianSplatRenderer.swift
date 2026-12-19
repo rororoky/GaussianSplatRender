@@ -192,22 +192,19 @@ nonisolated final class GaussianSplatRenderer: @unchecked Sendable {
             return
         }
 
+        let onError = onError
         let meshResources = GaussianSplatMeshResources.make(
             composition: meshComposition,
-            device: device,
-            colorFormat: layerRenderer.configuration.colorFormat,
-            depthFormat: layerRenderer.configuration.depthFormat,
-            stencilFormat: resources.pipelineStencilFormat,
-            sampleCount: resources.pipelineSampleCount,
-            maxVertexAmplificationCount: resources.amplificationAvailable
-                ? layerRenderer.properties.viewCount
-                : 1,
-            logger: logger
+            environment: resources.resourceEnvironment,
+            logger: logger,
+            onFailure: { message in
+                Task { @MainActor in onError(message) }
+            }
         )
         if !meshComposition.meshLayers.isEmpty && meshResources == nil {
-            logger.error(
-                "mesh draw disabled: GPU setup failed for \(meshComposition.meshLayers.count) registered layers"
-            )
+            let message = "mesh draw disabled: GPU setup failed for \(meshComposition.meshLayers.count) registered layers"
+            logger.error(message)
+            Task { @MainActor in onError(message) }
         }
 
         let host = GaussianSplatEffectHost(effects: effects, logger: logger)

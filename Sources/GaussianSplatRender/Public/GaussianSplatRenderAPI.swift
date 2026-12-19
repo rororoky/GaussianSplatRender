@@ -254,7 +254,8 @@ public struct GaussianSplatCompositorConfiguration: Sendable, Equatable {
 
 /// Optional lightweight post-processing for layered/progressive rendering:
 /// HDR bloom/glow, tonemapping/color grading and distance fog. Disabled by
-/// default so the direct drawable path is unchanged.
+/// default so no offscreen post resources/passes are created and the direct
+/// layered drawable path is used.
 public struct GaussianSplatPostConfiguration: Sendable, Equatable {
     /// Enables the offscreen scene + post + composite path on layered draws.
     /// Has no effect on the dedicated/full-immersion layout.
@@ -364,9 +365,6 @@ public struct GaussianSplatMeshAnimationConfiguration: Sendable, Equatable {
         self.isEnabled = isEnabled
     }
 
-    public func validated() -> Self {
-        self
-    }
 }
 
 /// Runtime configuration for one Metal render session.
@@ -424,7 +422,6 @@ public struct GaussianSplatRenderConfiguration: Sendable, Equatable {
         copy.quality = quality.validated()
         copy.compositor = compositor.validated()
         copy.post = post.validated()
-        copy.meshAnimation = meshAnimation.validated()
         if case .fixedInterior(let eyeHeight) = placement {
             copy.placement = .fixedInterior(
                 eyeHeight: eyeHeight.isFinite

@@ -235,19 +235,19 @@ final class GaussianSplatPostResources {
     }
 
     static func make(
-        device: MTLDevice,
-        drawableColorFormat: MTLPixelFormat,
-        depthFormat: MTLPixelFormat,
-        stencilFormat: MTLPixelFormat,
-        sampleCount: Int,
-        maxVertexAmplificationCount: Int,
+        environment: GaussianSplatResourceEnvironment,
         width: Int,
         height: Int,
         eyeCount: Int
     ) throws -> GaussianSplatPostResources {
         try GaussianSplatPostGPUFormat.validateLayout()
+        let device = environment.device
+        let depthFormat = environment.depthFormat
+        let stencilFormat = environment.stencilFormat
+        let sampleCount = environment.sampleCount
+        let maxVertexAmplificationCount = environment.maxVertexAmplificationCount
         // Deliberate pass-through of the layer's native drawable colour format.
-        let workingFormat = drawableColorFormat
+        let workingFormat = environment.colorFormat
         let hdr = GaussianSplatPostFormat.isHDRWorkingFormat(workingFormat)
         let resolvedSampleCount = max(1, sampleCount)
         let resolvedEyes = max(1, eyeCount)
@@ -303,7 +303,7 @@ final class GaussianSplatPostResources {
             descriptor.vertexFunction = vertexFunction
             descriptor.fragmentFunction = compositeFragment
             descriptor.inputPrimitiveTopology = .triangle
-            descriptor.colorAttachments[0].pixelFormat = drawableColorFormat
+            descriptor.colorAttachments[0].pixelFormat = environment.colorFormat
             descriptor.depthAttachmentPixelFormat = depthFormat
             descriptor.stencilAttachmentPixelFormat = stencilFormat
             descriptor.rasterSampleCount = resolvedSampleCount

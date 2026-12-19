@@ -26,7 +26,7 @@ Generic environment mesh layers load from the versioned `GMSL` v1 binary
 (`.gmsl`, documented in [`docs/mesh-layer-format.md`](docs/mesh-layer-format.md)):
 
 ```swift
-let layer = try GaussianMeshLayer.load(from: assetURL, textureBaseURL: resourceRoot)
+let layer = try GaussianSplatMeshLayer.load(from: assetURL, textureBaseURL: resourceRoot)
 // layer.vertices, .indices, .submeshes, .materials, .textures, .vertexSway, .bounds
 ```
 
@@ -35,7 +35,11 @@ triangle indices, contiguous multi-material submeshes, a material table
 (`unlit`, `emissive`/HDR, `additive`, `alpha` flags with linear RGBA color and
 optional UV scroll), a relative-path texture table with wrap modes, and
 optional vertex-sway parameters. Malformed, truncated, unsupported-version or
-bad-reference inputs throw typed `GaussianMeshLayerError` values.
+bad-reference inputs throw typed `GaussianSplatMeshLayerError` values. Texture
+paths are resolved relative to `textureBaseURL` with symlink resolution and
+root-containment validation; `.gmsl` files larger than
+`GaussianSplatMeshLayer.maximumFileSizeBytes` (512 MiB) are rejected before
+reading.
 
 ### Staged mesh rendering
 
@@ -60,7 +64,7 @@ let emissiveProp = try GaussianSplatMeshLayerRegistration.load(
     stage: .foreground,
     textureBaseURL: resourceRoot,
     transform: propTransform,
-    emissivePulse: GaussianMeshEmissivePulse( // optional, nil = unchanged
+    emissivePulse: GaussianSplatMeshEmissivePulse( // optional, nil = unchanged
         amplitude: 0.25,             // clamped 0...1
         frequencyHz: 0.35,
         phase: 0                     // phase 0 = neutral baseline at t = 0
@@ -86,12 +90,16 @@ try session.setMeshLayers([foregroundLayer, backgroundLayer, emissiveProp])
   stencil compare-equal depth state without writing depth, so the constant
   depth proxy stays intact in both the direct and offscreen post scene passes.
 - **Materials:** output is unlit linear
-  `texture (sRGB -> linear) * vertex color * material color`. Material flags
-  choose opaque, premultiplied alpha or additive blending
-  (`additive` + `alpha` is rejected by the decoder). RGB above `1.0` linear
-  is passed through untouched for HDR emissive elements into HDR targets
-  (`RGBA16Float` on device; simulator's native LDR color format clamps as
-  expected).
+  `texture (sRGB -> linear) * vertex color * material color`. `alpha` is
+  `texture.a * vertex.a * material.a`. Opaque output forces destination alpha
+  to `1`; `alpha` writes premultiplied `(rgb * alpha, alpha)` with standard
+  alpha blending; `additive` writes premultiplied `(rgb * alpha, alpha)` with
+  RGB source factor one / destination one and leaves destination alpha
+  unchanged (so alpha scales additive RGB). `additive` + `alpha` is rejected
+  by the decoder. `unlit` is validated and reserved for future lit materials;
+  current shading is always unlit. RGB above `1.0` linear is passed through
+  untouched for HDR emissive elements into HDR targets (`RGBA16Float` on
+  device; simulator's native LDR color format clamps as expected).
 - **Animation:** only configured parameters animate. Per-material
   `uvScrollVelocity` offsets UVs by `velocity * frameTime`; layer
   `vertexSway` offsets local XZ by
@@ -107,7 +115,7 @@ try session.setMeshLayers([foregroundLayer, backgroundLayer, emissiveProp])
   emissive pulse freezes at its phase). Splats, effects, post-processing and
   HUD keep their own animation time and are unaffected.
 - **Emissive pulse:** optional per-registration
-  `GaussianMeshEmissivePulse` applies only to materials carrying the
+  `GaussianSplatMeshEmissivePulse` applies only to materials carrying the
   `.emissive` flag. Linear RGB is multiplied by
   `max(1 + amplitude * sin(2π * frequencyHz * t + phase), 0)` before any
   premultiplied-alpha multiplication; alpha and blend behavior are unchanged.
@@ -122,16 +130,18 @@ try session.setMeshLayers([foregroundLayer, backgroundLayer, emissiveProp])
   each eye in its own pass. On device layered sessions all mesh buffers,
   textures and pipelines are added to the per-frame `MTLResidencySet`;
   simulator keeps skipping residency sets. Setup failures are logged once
-  through the injected `SplatLogger` and the affected layer is omitted
-  without stopping the renderer.
+  through the injected `SplatLogger`, reported through the renderer error
+  callback / session error state, and the affected layer is omitted without
+  stopping the renderer.
 
 ## Lightweight post-processing
 
 Optional layered/progressive post is configured through
 `GaussianSplatRenderConfiguration.post`
-(`GaussianSplatPostConfiguration`, disabled by default). When disabled the
-direct drawable path is unchanged; `GaussianSplatRenderConfiguration.validated()`
-clamps every tunable and replaces non-finite values with defaults:
+(`GaussianSplatPostConfiguration`, disabled by default). When disabled, no
+post resources are created and the direct layered drawable path is used;
+`GaussianSplatRenderConfiguration.validated()` clamps every tunable and
+replaces non-finite values with defaults:
 
 ```swift
 session.updateConfiguration {
@@ -288,6 +298,9 @@ Useful members:
 - `session.meshComposition` / `session.meshLayers` — validated Mesh-layer
   registrations resolved into fixed stage order; set through
   `setMeshLayers(_:)` or `setMeshComposition(_:)` before opening the space.
+  The `GaussianSplatViewerModel` SwiftUI adapter mirrors these accessors and
+  setters (`meshComposition`, `meshLayers`, `setMeshLayers(_:)`,
+  `setMeshComposition(_:)`).
 - `session.onUpdate` / `session.onRendererClosed` — main-actor change hooks.
 - `session.updateConfiguration { $0.quality.detailBudget = ... }` — validated
   configuration mutation; settings are applied atomically.
@@ -314,7 +327,7 @@ Progressive immersion is requested through configuration before opening:
 viewer.updateConfiguration {
     $0.compositor.progressiveImmersion = true
 }
-ImmersiveSpace(id: "ProgressiveMetalSpace") {
+ImmersiveSpace(id: "ProgressiveShrineMetalSpace") {
     GaussianSplatCompositorContent(session: viewer.session)
 }
 .immersionStyle(selection: .constant(.progressive), in: .progressive)

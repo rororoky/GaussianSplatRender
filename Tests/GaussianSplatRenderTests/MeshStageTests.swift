@@ -25,7 +25,7 @@ private func makeStageMeshLayer(
     texturePath: String? = nil,
     materialFlags: UInt16 = 0,
     materialColor: (Float, Float, Float, Float) = (1, 1, 1, 1)
-) -> GaussianMeshLayer {
+) -> GaussianSplatMeshLayer {
     var data = Data()
     data.append(contentsOf: Array("GMSL".utf8))
     stageAppendU16(&data, 1)
@@ -70,7 +70,7 @@ private func makeStageMeshLayer(
         stageAppendU16(&data, 0)
     }
 
-    return try! GaussianMeshLayer.load(data: data)
+    return try! GaussianSplatMeshLayer.load(data: data)
 }
 
 private final class StageRecordingLogger: GaussianSplatLogging, @unchecked Sendable {

@@ -12,7 +12,7 @@ final class SplatLayoutTests: XCTestCase {
 final class SplatSortTests: XCTestCase {
     func testRadixSortOrdersFarToNear() {
         let count = 12_345
-        var entries = (0..<count).map {
+        let entries = (0..<count).map {
             ChunkedSplatIndex(
                 chunkIndex: UInt16($0 % 17),
                 splatIndex: UInt32($0)

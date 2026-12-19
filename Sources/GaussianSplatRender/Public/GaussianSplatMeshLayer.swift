@@ -1,7 +1,7 @@
 /*
  Public generic mesh-layer asset API.
 
- `GaussianMeshLayer` is the decoded form of a versioned `.gmsl` binary asset
+ `GaussianSplatMeshLayer` is the decoded form of a versioned `.gmsl` binary asset
  (GMSL v1, documented in docs/mesh-layer-format.md). It is intentionally
  theme-agnostic: environment layers, props or overlays can be authored as mesh
  layers without app-specific naming or paths in this package.
@@ -16,7 +16,7 @@ import simd
 
 // MARK: - Errors
 
-public enum GaussianMeshLayerError: Error, LocalizedError, Equatable, Sendable {
+public enum GaussianSplatMeshLayerError: Error, LocalizedError, Equatable, Sendable {
     case fileReadFailed(String)
     case invalidMagic(String)
     case unsupportedVersion(UInt16)
@@ -25,15 +25,19 @@ public enum GaussianMeshLayerError: Error, LocalizedError, Equatable, Sendable {
     case invalidIndex(String)
     case invalidReference(String)
     case missingTexture(String)
+    /// A texture path resolves (after symlink resolution) outside its
+    /// caller-supplied `textureBaseURL` directory.
+    case textureEscapesBaseURL(String)
+    case fileTooLarge(bytes: Int)
 
     public var errorDescription: String? {
         switch self {
         case .fileReadFailed(let detail):
             "Failed to read mesh layer file: \(detail)"
         case .invalidMagic(let found):
-            "Invalid mesh layer magic '\(found)' (expected '\(GaussianMeshLayer.magic)')"
+            "Invalid mesh layer magic '\(found)' (expected '\(GaussianSplatMeshLayer.magic)')"
         case .unsupportedVersion(let version):
-            "Unsupported mesh layer format version \(version) (supported: \(GaussianMeshLayer.formatVersion))"
+            "Unsupported mesh layer format version \(version) (supported: \(GaussianSplatMeshLayer.formatVersion))"
         case .truncated(let offset, let needed, let available):
             "Truncated mesh layer data at offset \(offset): needed \(needed) bytes, \(available) available"
         case .invalidData(let detail):
@@ -44,6 +48,10 @@ public enum GaussianMeshLayerError: Error, LocalizedError, Equatable, Sendable {
             "Invalid mesh layer reference: \(detail)"
         case .missingTexture(let path):
             "Missing mesh layer texture: \(path)"
+        case .textureEscapesBaseURL(let path):
+            "Mesh layer texture '\(path)' resolves outside its texture base directory"
+        case .fileTooLarge(let bytes):
+            "Mesh layer file is too large: \(bytes) bytes exceeds the \(GaussianSplatMeshLayer.maximumFileSizeBytes)-byte limit"
         }
     }
 
@@ -68,7 +76,7 @@ public enum GaussianMeshLayerError: Error, LocalizedError, Equatable, Sendable {
 // MARK: - Value types
 
 /// Per-material shading/blending flags from the GMSL material table.
-public struct GaussianMeshMaterialFlags: OptionSet, Sendable, Equatable, Hashable {
+public struct GaussianSplatMeshMaterialFlags: OptionSet, Sendable, Equatable, Hashable {
     public let rawValue: UInt16
 
     public init(rawValue: UInt16) {
@@ -76,32 +84,33 @@ public struct GaussianMeshMaterialFlags: OptionSet, Sendable, Equatable, Hashabl
     }
 
     /// Pre-baked unlit shading: use texture and vertex/material color directly.
-    public static let unlit = GaussianMeshMaterialFlags(rawValue: 1 << 0)
+    /// Validated and reserved; the current renderer always uses unlit shading.
+    public static let unlit = GaussianSplatMeshMaterialFlags(rawValue: 1 << 0)
     /// Output linear HDR color; color components above 1.0 are valid and feed
     /// the HDR emissive/post pipeline.
-    public static let emissive = GaussianMeshMaterialFlags(rawValue: 1 << 1)
+    public static let emissive = GaussianSplatMeshMaterialFlags(rawValue: 1 << 1)
     /// Additive blending. Mutually exclusive with `alpha`.
-    public static let additive = GaussianMeshMaterialFlags(rawValue: 1 << 2)
+    public static let additive = GaussianSplatMeshMaterialFlags(rawValue: 1 << 2)
     /// Alpha blending using source alpha. Mutually exclusive with `additive`.
-    public static let alpha = GaussianMeshMaterialFlags(rawValue: 1 << 3)
+    public static let alpha = GaussianSplatMeshMaterialFlags(rawValue: 1 << 3)
 }
 
-public enum GaussianMeshTextureWrap: UInt8, Sendable, Equatable {
+public enum GaussianSplatMeshTextureWrap: UInt8, Sendable, Equatable {
     case clampToEdge = 0
     case `repeat` = 1
     case mirroredRepeat = 2
 }
 
-public struct GaussianMeshTexture: Sendable, Equatable {
+public struct GaussianSplatMeshTexture: Sendable, Equatable {
     /// Relative path using `/` separators. Never absolute or containing `.`/`..`.
     public var path: String
-    public var wrapU: GaussianMeshTextureWrap
-    public var wrapV: GaussianMeshTextureWrap
+    public var wrapU: GaussianSplatMeshTextureWrap
+    public var wrapV: GaussianSplatMeshTextureWrap
 
     public init(
         path: String,
-        wrapU: GaussianMeshTextureWrap = .clampToEdge,
-        wrapV: GaussianMeshTextureWrap = .clampToEdge
+        wrapU: GaussianSplatMeshTextureWrap = .clampToEdge,
+        wrapV: GaussianSplatMeshTextureWrap = .clampToEdge
     ) {
         self.path = path
         self.wrapU = wrapU
@@ -109,19 +118,19 @@ public struct GaussianMeshTexture: Sendable, Equatable {
     }
 }
 
-public struct GaussianMeshMaterial: Sendable, Equatable {
-    public var flags: GaussianMeshMaterialFlags
+public struct GaussianSplatMeshMaterial: Sendable, Equatable {
+    public var flags: GaussianSplatMeshMaterialFlags
     /// Linear RGBA multiplier. RGB may exceed 1.0 for HDR emissive surfaces;
     /// alpha is in 0...1.
     public var color: SIMD4<Float>
-    /// Index into `GaussianMeshLayer.textures`, or nil when untextured.
+    /// Index into `GaussianSplatMeshLayer.textures`, or nil when untextured.
     public var textureIndex: Int?
     /// UV scroll velocity in UV units per second. Present when the asset sets
     /// the UV-scroll header flag; zero disables motion for this material.
     public var uvScrollVelocity: SIMD2<Float>?
 
     public init(
-        flags: GaussianMeshMaterialFlags = [],
+        flags: GaussianSplatMeshMaterialFlags = [],
         color: SIMD4<Float> = SIMD4(1, 1, 1, 1),
         textureIndex: Int? = nil,
         uvScrollVelocity: SIMD2<Float>? = nil
@@ -133,7 +142,7 @@ public struct GaussianMeshMaterial: Sendable, Equatable {
     }
 }
 
-public struct GaussianMeshVertex: Sendable, Equatable {
+public struct GaussianSplatMeshVertex: Sendable, Equatable {
     public var position: SIMD3<Float>
     public var uv: SIMD2<Float>
     /// Linear RGBA vertex color, or nil when the asset has no vertex colors.
@@ -150,12 +159,12 @@ public struct GaussianMeshVertex: Sendable, Equatable {
     }
 }
 
-public struct GaussianMeshSubmesh: Sendable, Equatable {
+public struct GaussianSplatMeshSubmesh: Sendable, Equatable {
     /// Offset in indices (always a multiple of 3).
     public var indexOffset: Int
     /// Number of indices (always a positive multiple of 3).
     public var indexCount: Int
-    /// Index into `GaussianMeshLayer.materials`.
+    /// Index into `GaussianSplatMeshLayer.materials`.
     public var materialIndex: Int
 
     public init(indexOffset: Int, indexCount: Int, materialIndex: Int) {
@@ -176,7 +185,7 @@ public struct GaussianMeshSubmesh: Sendable, Equatable {
 /// where `weight` can be derived from UV.y (0 at root, 1 at tip) so anchored
 /// geometry stays planted. Values are unitless except amplitude (metres) and
 /// frequency (radians per metre).
-public struct GaussianMeshVertexSway: Sendable, Equatable {
+public struct GaussianSplatMeshVertexSway: Sendable, Equatable {
     public var amplitude: Float
     public var frequency: Float
     public var speed: Float
@@ -190,7 +199,7 @@ public struct GaussianMeshVertexSway: Sendable, Equatable {
     }
 }
 
-public struct GaussianMeshBounds: Sendable, Equatable {
+public struct GaussianSplatMeshBounds: Sendable, Equatable {
     public let min: SIMD3<Float>
     public let max: SIMD3<Float>
 
@@ -210,24 +219,26 @@ public struct GaussianMeshBounds: Sendable, Equatable {
 // MARK: - Asset
 
 /// Decoded GMSL v1 mesh-layer asset.
-public struct GaussianMeshLayer: Sendable, Equatable {
+public struct GaussianSplatMeshLayer: Sendable, Equatable {
     public static let magic = "GMSL"
     public static let formatVersion: UInt16 = 1
     public static let fileExtension = "gmsl"
+    /// Upper bound checked before reading a `.gmsl` file into memory.
+    public static let maximumFileSizeBytes = 512 * 1024 * 1024
 
     public let version: UInt16
-    public let vertices: [GaussianMeshVertex]
+    public let vertices: [GaussianSplatMeshVertex]
     /// Triangle-list indices into `vertices`.
     public let indices: [UInt32]
     /// Ordered triangle ranges. Submeshes partition `indices` contiguously and
     /// draw in table order, each using one material.
-    public let submeshes: [GaussianMeshSubmesh]
-    public let materials: [GaussianMeshMaterial]
+    public let submeshes: [GaussianSplatMeshSubmesh]
+    public let materials: [GaussianSplatMeshMaterial]
     /// Texture reference table; paths are relative to a caller-supplied root.
-    public let textures: [GaussianMeshTexture]
-    public let vertexSway: GaussianMeshVertexSway?
+    public let textures: [GaussianSplatMeshTexture]
+    public let vertexSway: GaussianSplatMeshVertexSway?
     /// Axis-aligned bounds computed from vertex positions (metres, asset space).
-    public let bounds: GaussianMeshBounds
+    public let bounds: GaussianSplatMeshBounds
 
     public var hasVertexColors: Bool {
         vertices.contains { $0.color != nil }
@@ -240,31 +251,41 @@ public struct GaussianMeshLayer: Sendable, Equatable {
     // MARK: Loading
 
     /// Decodes and validates a GMSL binary payload.
-    public static func load(data: Data) throws -> GaussianMeshLayer {
+    public static func load(data: Data) throws -> GaussianSplatMeshLayer {
         do {
             let decoded = try MeshLayerBinary.decode(data)
-            return GaussianMeshLayer(decoded: decoded)
+            return GaussianSplatMeshLayer(decoded: decoded)
         } catch let error as MeshLayerBinaryError {
-            throw GaussianMeshLayerError(error)
+            throw GaussianSplatMeshLayerError(error)
         }
     }
 
     /// Reads, decodes and validates a `.gmsl` file.
     ///
     /// When `textureBaseURL` is provided every referenced texture path is
-    /// resolved relative to it and must exist as a regular file; otherwise
-    /// only structural references inside the binary are validated.
+    /// resolved relative to it (with symlink resolution and containment
+    /// checks), must remain inside that directory, and must exist as a regular
+    /// file; otherwise only structural references inside the binary are
+    /// validated. Files larger than `maximumFileSizeBytes` are rejected before
+    /// reading.
     public static func load(
         from url: URL,
         textureBaseURL: URL? = nil
-    ) throws -> GaussianMeshLayer {
+    ) throws -> GaussianSplatMeshLayer {
+        if let fileSize = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+           fileSize > maximumFileSizeBytes {
+            throw GaussianSplatMeshLayerError.fileTooLarge(bytes: fileSize)
+        }
         let data: Data
         do {
             data = try Data(contentsOf: url)
         } catch {
-            throw GaussianMeshLayerError.fileReadFailed(
+            throw GaussianSplatMeshLayerError.fileReadFailed(
                 "\(url.lastPathComponent): \(error.localizedDescription)"
             )
+        }
+        guard data.count <= maximumFileSizeBytes else {
+            throw GaussianSplatMeshLayerError.fileTooLarge(bytes: data.count)
         }
         let layer = try load(data: data)
         if let textureBaseURL {
@@ -274,26 +295,56 @@ public struct GaussianMeshLayer: Sendable, Equatable {
     }
 
     /// Verifies that every referenced texture exists as a regular file under
-    /// `baseURL`. Paths were already checked to be relative and traversal-free.
+    /// `baseURL`. Lexical validation happens in the decoder; this also resolves
+    /// symlinks and rejects targets that escape the base directory.
     public func validateTexturesExist(relativeTo baseURL: URL) throws {
         let manager = FileManager.default
         for index in textures.indices {
-            guard let resolved = textureURL(for: index, relativeTo: baseURL) else {
-                continue
-            }
+            let resolved = try validatedTextureURL(for: index, relativeTo: baseURL)
             var isDirectory: ObjCBool = false
             let exists = manager.fileExists(
                 atPath: resolved.path,
                 isDirectory: &isDirectory
             )
             guard exists, !isDirectory.boolValue else {
-                throw GaussianMeshLayerError.missingTexture(textures[index].path)
+                throw GaussianSplatMeshLayerError.missingTexture(textures[index].path)
             }
         }
     }
 
-    /// Resolves a texture reference to a file URL under `baseURL`.
+    /// Resolves a texture reference to a file URL under `baseURL`, rejecting
+    /// paths whose resolved symlink target is outside `baseURL`.
+    public func validatedTextureURL(
+        for index: Int,
+        relativeTo baseURL: URL
+    ) throws -> URL {
+        guard let candidate = lexicalTextureURL(for: index, relativeTo: baseURL) else {
+            throw GaussianSplatMeshLayerError.invalidReference(
+                "texture index \(index) is out of range"
+            )
+        }
+        guard Self.isContained(candidate, in: baseURL) else {
+            throw GaussianSplatMeshLayerError.textureEscapesBaseURL(
+                textures[index].path
+            )
+        }
+        return candidate
+    }
+
+    /// Resolves a texture reference to a file URL under `baseURL`. Returns nil
+    /// for an out-of-range index or a path whose resolved target escapes
+    /// `baseURL`; use `validatedTextureURL` when the reason matters.
     public func textureURL(for index: Int, relativeTo baseURL: URL) -> URL? {
+        guard let candidate = lexicalTextureURL(for: index, relativeTo: baseURL) else {
+            return nil
+        }
+        guard Self.isContained(candidate, in: baseURL) else {
+            return nil
+        }
+        return candidate
+    }
+
+    private func lexicalTextureURL(for index: Int, relativeTo baseURL: URL) -> URL? {
         guard textures.indices.contains(index) else { return nil }
         return textures[index].path
             .split(separator: "/")
@@ -302,43 +353,50 @@ public struct GaussianMeshLayer: Sendable, Equatable {
             }
     }
 
+    private static func isContained(_ candidate: URL, in baseURL: URL) -> Bool {
+        let root = baseURL.standardizedFileURL.resolvingSymlinksInPath()
+        let target = candidate.standardizedFileURL.resolvingSymlinksInPath()
+        let rootPath = root.path.hasSuffix("/") ? root.path : root.path + "/"
+        return target.path.hasPrefix(rootPath)
+    }
+
     private init(decoded: MeshLayerBinaryData) {
-        self.version = GaussianMeshLayer.formatVersion
+        self.version = GaussianSplatMeshLayer.formatVersion
         self.vertices = decoded.vertices.map {
-            GaussianMeshVertex(position: $0.position, uv: $0.uv, color: $0.color)
+            GaussianSplatMeshVertex(position: $0.position, uv: $0.uv, color: $0.color)
         }
         self.indices = decoded.indices
         self.submeshes = decoded.submeshes.map {
-            GaussianMeshSubmesh(
+            GaussianSplatMeshSubmesh(
                 indexOffset: $0.indexOffset,
                 indexCount: $0.indexCount,
                 materialIndex: $0.materialIndex
             )
         }
         self.materials = decoded.materials.map { material in
-            GaussianMeshMaterial(
-                flags: GaussianMeshMaterialFlags(rawValue: material.flags),
+            GaussianSplatMeshMaterial(
+                flags: GaussianSplatMeshMaterialFlags(rawValue: material.flags),
                 color: material.color,
                 textureIndex: material.textureIndex >= 0 ? Int(material.textureIndex) : nil,
                 uvScrollVelocity: material.scrollVelocity
             )
         }
         self.textures = decoded.textures.map { texture in
-            GaussianMeshTexture(
+            GaussianSplatMeshTexture(
                 path: texture.path,
-                wrapU: GaussianMeshTextureWrap(rawValue: texture.wrapU) ?? .clampToEdge,
-                wrapV: GaussianMeshTextureWrap(rawValue: texture.wrapV) ?? .clampToEdge
+                wrapU: GaussianSplatMeshTextureWrap(rawValue: texture.wrapU) ?? .clampToEdge,
+                wrapV: GaussianSplatMeshTextureWrap(rawValue: texture.wrapV) ?? .clampToEdge
             )
         }
         self.vertexSway = decoded.sway.map {
-            GaussianMeshVertexSway(
+            GaussianSplatMeshVertexSway(
                 amplitude: $0.amplitude,
                 frequency: $0.frequency,
                 speed: $0.speed,
                 phase: $0.phase
             )
         }
-        self.bounds = GaussianMeshBounds(
+        self.bounds = GaussianSplatMeshBounds(
             min: decoded.boundsMin,
             max: decoded.boundsMax
         )

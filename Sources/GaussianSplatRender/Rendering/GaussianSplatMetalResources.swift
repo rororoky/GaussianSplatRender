@@ -11,6 +11,7 @@ final class GaussianSplatMetalResources {
     let pipelineSampleCount: Int
     let amplificationAvailable: Bool
     let renderLayout: GaussianSplatRenderLayout
+    let resourceEnvironment: GaussianSplatResourceEnvironment
 
     let splatPipeline: MTLRenderPipelineState
     let depthState: MTLDepthStencilState
@@ -27,6 +28,7 @@ final class GaussianSplatMetalResources {
         pipelineSampleCount: Int,
         amplificationAvailable: Bool,
         renderLayout: GaussianSplatRenderLayout,
+        resourceEnvironment: GaussianSplatResourceEnvironment,
         splatPipeline: MTLRenderPipelineState,
         depthState: MTLDepthStencilState,
         depthWriteState: MTLDepthStencilState,
@@ -41,6 +43,7 @@ final class GaussianSplatMetalResources {
         self.pipelineSampleCount = pipelineSampleCount
         self.amplificationAvailable = amplificationAvailable
         self.renderLayout = renderLayout
+        self.resourceEnvironment = resourceEnvironment
         self.splatPipeline = splatPipeline
         self.depthState = depthState
         self.depthWriteState = depthWriteState
@@ -229,6 +232,17 @@ final class GaussianSplatMetalResources {
             eyeCount: max(1, layerRenderer.properties.viewCount)
         )
 
+        let resourceEnvironment = GaussianSplatResourceEnvironment(
+            device: device,
+            colorFormat: configuration.colorFormat,
+            depthFormat: configuration.depthFormat,
+            stencilFormat: pipelineStencilFormat,
+            sampleCount: pipelineSampleCount,
+            maxVertexAmplificationCount: amplificationAvailable
+                ? layerRenderer.properties.viewCount
+                : 1
+        )
+
         return GaussianSplatMetalResources(
             usesPortalMask: usesPortalMask,
             portalStencilFormat: portalStencilFormat,
@@ -236,6 +250,7 @@ final class GaussianSplatMetalResources {
             pipelineSampleCount: pipelineSampleCount,
             amplificationAvailable: amplificationAvailable,
             renderLayout: renderLayout,
+            resourceEnvironment: resourceEnvironment,
             splatPipeline: splatPipeline,
             depthState: depthState,
             depthWriteState: depthWriteState,

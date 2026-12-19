@@ -178,14 +178,7 @@ final class GaussianSplatFrameEncoder {
             }
             do {
                 let created = try GaussianSplatPostResources.make(
-                    device: layerRenderer.device,
-                    drawableColorFormat: layerRenderer.configuration.colorFormat,
-                    depthFormat: layerRenderer.configuration.depthFormat,
-                    stencilFormat: resources.pipelineStencilFormat,
-                    sampleCount: resources.pipelineSampleCount,
-                    maxVertexAmplificationCount: resources.amplificationAvailable
-                        ? layerRenderer.properties.viewCount
-                        : 1,
+                    environment: resources.resourceEnvironment,
                     width: firstColor.width,
                     height: firstColor.height,
                     eyeCount: request.views.count
@@ -270,13 +263,21 @@ final class GaussianSplatFrameEncoder {
             if let msaaStencil = post.msaaStencil {
                 compositeStencil = msaaStencil
             } else if resources.portalStencilFormat == .stencil8 {
-                compositeStencil = makePortalStencilTexture(
+                guard let stencil = makePortalStencilTexture(
                     drawable: drawable,
                     firstColor: firstColor,
                     viewsCount: views.count,
                     device: device
-                ) ?? depthTexture
+                ) else {
+                    logger.error("portal stencil allocation failed; skipping post composite pass")
+                    return
+                }
+                compositeStencil = stencil
             } else {
+                guard let depthTexture else {
+                    logger.error("combined depth/stencil attachment missing; skipping post composite pass")
+                    return
+                }
                 compositeStencil = depthTexture
             }
         }
@@ -284,6 +285,10 @@ final class GaussianSplatFrameEncoder {
 
         if let frameResidencySet {
             var allocations: [any MTLAllocation] = []
+            allocations.append(contentsOf: post.residencyAllocations)
+            if let meshResources {
+                allocations.append(contentsOf: meshResources.residencyAllocations)
+            }
             appendResidentTexture(firstColor, to: &allocations)
             if let depthTexture {
                 appendResidentTexture(depthTexture, to: &allocations)
@@ -291,10 +296,6 @@ final class GaussianSplatFrameEncoder {
             if let stencil = compositeStencil,
                stencil.pixelFormat == resources.portalStencilFormat {
                 appendResidentTexture(stencil, to: &allocations)
-            }
-            allocations.append(contentsOf: post.residencyAllocations)
-            if let meshResources {
-                allocations.append(contentsOf: meshResources.residencyAllocations)
             }
             frameResidencySet.addAllocations(allocations)
             frameResidencySet.commit()
@@ -323,32 +324,17 @@ final class GaussianSplatFrameEncoder {
         }
 
         let pass = MTLRenderPassDescriptor()
-        if let msaaColor = post.msaaColor {
-            pass.colorAttachments[0].texture = msaaColor
-            pass.colorAttachments[0].resolveTexture = firstColor
-            pass.colorAttachments[0].storeAction = .multisampleResolve
-        } else {
-            pass.colorAttachments[0].texture = firstColor
-            pass.colorAttachments[0].storeAction = .store
-        }
-        pass.colorAttachments[0].loadAction = .clear
-        pass.colorAttachments[0].clearColor = MTLClearColor(
-            red: 0.0,
-            green: 0.0,
-            blue: 0.0,
-            alpha: 1.0
+        configureColorAttachment(
+            pass.colorAttachments[0],
+            msaa: post.msaaColor,
+            resolve: firstColor
         )
         if let depthTexture {
-            if let msaaDepth = post.msaaDepth {
-                pass.depthAttachment.texture = msaaDepth
-                pass.depthAttachment.resolveTexture = depthTexture
-                pass.depthAttachment.storeAction = .multisampleResolve
-            } else {
-                pass.depthAttachment.texture = depthTexture
-                pass.depthAttachment.storeAction = .store
-            }
-            pass.depthAttachment.loadAction = .clear
-            pass.depthAttachment.clearDepth = 0.0
+            configureDepthAttachment(
+                pass.depthAttachment,
+                msaa: post.msaaDepth,
+                resolve: depthTexture
+            )
         }
         if resources.usesPortalMask, let compositeStencil {
             pass.stencilAttachment.texture = compositeStencil
@@ -387,18 +373,7 @@ final class GaussianSplatFrameEncoder {
         encoder.setViewports(
             Array(repeating: physicalViewport, count: max(1, views.count))
         )
-        if views.count > 1 {
-            var mappings = (0..<views.count).map {
-                MTLVertexAmplificationViewMapping(
-                    viewportArrayIndexOffset: UInt32($0),
-                    renderTargetArrayIndexOffset: UInt32($0)
-                )
-            }
-            encoder.setVertexAmplificationCount(
-                views.count,
-                viewMappings: &mappings
-            )
-        }
+        setLayeredAmplification(encoder: encoder, eyeCount: views.count)
 
         var eyeUniforms = makePostCompositeEyeUniforms(request.eyeContexts)
         var colorUniforms = GaussianSplatPostColorUniforms(
@@ -471,31 +446,16 @@ final class GaussianSplatFrameEncoder {
         commandBuffer: MTLCommandBuffer
     ) {
         let pass = MTLRenderPassDescriptor()
-        if let msaaColor = post.msaaColor {
-            pass.colorAttachments[0].texture = msaaColor
-            pass.colorAttachments[0].resolveTexture = post.sceneColor
-            pass.colorAttachments[0].storeAction = .multisampleResolve
-        } else {
-            pass.colorAttachments[0].texture = post.sceneColor
-            pass.colorAttachments[0].storeAction = .store
-        }
-        pass.colorAttachments[0].loadAction = .clear
-        pass.colorAttachments[0].clearColor = MTLClearColor(
-            red: 0.0,
-            green: 0.0,
-            blue: 0.0,
-            alpha: 1.0
+        configureColorAttachment(
+            pass.colorAttachments[0],
+            msaa: post.msaaColor,
+            resolve: post.sceneColor
         )
-        if let msaaDepth = post.msaaDepth {
-            pass.depthAttachment.texture = msaaDepth
-            pass.depthAttachment.resolveTexture = post.sceneDepth
-            pass.depthAttachment.storeAction = .multisampleResolve
-        } else {
-            pass.depthAttachment.texture = post.sceneDepth
-            pass.depthAttachment.storeAction = .store
-        }
-        pass.depthAttachment.loadAction = .clear
-        pass.depthAttachment.clearDepth = 0.0
+        configureDepthAttachment(
+            pass.depthAttachment,
+            msaa: post.msaaDepth,
+            resolve: post.sceneDepth
+        )
         if let stencil = post.msaaStencil ?? post.sceneStencil {
             pass.stencilAttachment.texture = stencil
             pass.stencilAttachment.loadAction = .clear
@@ -517,18 +477,7 @@ final class GaussianSplatFrameEncoder {
             encoder.setStencilReferenceValue(UInt32(Self.portalStencilValue))
         }
         encoder.setViewports(request.views.map(\.textureMap.viewport))
-        if request.views.count > 1 {
-            var mappings = (0..<request.views.count).map {
-                MTLVertexAmplificationViewMapping(
-                    viewportArrayIndexOffset: UInt32($0),
-                    renderTargetArrayIndexOffset: UInt32($0)
-                )
-            }
-            encoder.setVertexAmplificationCount(
-                request.views.count,
-                viewMappings: &mappings
-            )
-        }
+        setLayeredAmplification(encoder: encoder, eyeCount: request.views.count)
 
         // Mirror the direct layered contract: when the constant depth proxy is
         // drawn it owns depth (`depthState` compares always and never writes),
@@ -609,18 +558,7 @@ final class GaussianSplatFrameEncoder {
             zfar: 1
         )
         encoder.setViewports(Array(repeating: viewport, count: max(1, viewsCount)))
-        if viewsCount > 1 {
-            var mappings = (0..<viewsCount).map {
-                MTLVertexAmplificationViewMapping(
-                    viewportArrayIndexOffset: UInt32($0),
-                    renderTargetArrayIndexOffset: UInt32($0)
-                )
-            }
-            encoder.setVertexAmplificationCount(
-                viewsCount,
-                viewMappings: &mappings
-            )
-        }
+        setLayeredAmplification(encoder: encoder, eyeCount: viewsCount)
         var uniforms = GaussianSplatPostBloomUniforms(
             params: SIMD4<Float>(
                 threshold,
@@ -715,45 +653,38 @@ final class GaussianSplatFrameEncoder {
         }
 
         let pass = MTLRenderPassDescriptor()
-        if let msaaColor = request.retention.msaaColor {
-            pass.colorAttachments[0].texture = msaaColor
-            pass.colorAttachments[0].resolveTexture = firstColor
-            pass.colorAttachments[0].storeAction = .multisampleResolve
-        } else {
-            pass.colorAttachments[0].texture = firstColor
-            pass.colorAttachments[0].storeAction = .store
-        }
-        pass.colorAttachments[0].loadAction = .clear
-        pass.colorAttachments[0].clearColor = MTLClearColor(
-            red: 0.0,
-            green: 0.0,
-            blue: 0.0,
-            alpha: 1.0
+        configureColorAttachment(
+            pass.colorAttachments[0],
+            msaa: request.retention.msaaColor,
+            resolve: firstColor
         )
         if let depthTexture {
-            if let msaaDepth = request.retention.msaaDepth {
-                pass.depthAttachment.texture = msaaDepth
-                pass.depthAttachment.resolveTexture = depthTexture
-                pass.depthAttachment.storeAction = .multisampleResolve
-            } else {
-                pass.depthAttachment.texture = depthTexture
-                pass.depthAttachment.storeAction = .store
-            }
-            pass.depthAttachment.loadAction = .clear
-            pass.depthAttachment.clearDepth = 0.0
+            configureDepthAttachment(
+                pass.depthAttachment,
+                msaa: request.retention.msaaDepth,
+                resolve: depthTexture
+            )
         }
         if resources.usesPortalMask {
-            let stencilTexture: MTLTexture?
+            let stencilTexture: MTLTexture
             if let msaaStencil = request.retention.msaaStencil {
                 stencilTexture = msaaStencil
             } else if resources.portalStencilFormat == .stencil8 {
-                stencilTexture = makePortalStencilTexture(
+                guard let stencil = makePortalStencilTexture(
                     drawable: drawable,
                     firstColor: firstColor,
                     viewsCount: views.count,
                     device: device
-                ) ?? depthTexture
+                ) else {
+                    logger.error("portal stencil allocation failed; skipping layered pass")
+                    return
+                }
+                stencilTexture = stencil
             } else {
+                guard let depthTexture else {
+                    logger.error("combined depth/stencil attachment missing; skipping layered pass")
+                    return
+                }
                 stencilTexture = depthTexture
             }
             request.retention.portalStencilTexture = stencilTexture
@@ -802,18 +733,7 @@ final class GaussianSplatFrameEncoder {
         // Match the Apple progressive template: the vertex shaders select
         // per-eye uniforms with amplification_id and let the amplification
         // view mapping route each pass to its own viewport/render-target slice.
-        if views.count > 1 {
-            var mappings = (0..<views.count).map {
-                MTLVertexAmplificationViewMapping(
-                    viewportArrayIndexOffset: UInt32($0),
-                    renderTargetArrayIndexOffset: UInt32($0)
-                )
-            }
-            encoder.setVertexAmplificationCount(
-                views.count,
-                viewMappings: &mappings
-            )
-        }
+        setLayeredAmplification(encoder: encoder, eyeCount: views.count)
 
         let splatDepthState = request.drawDepthPlane
             ? resources.depthState
@@ -1242,7 +1162,7 @@ final class GaussianSplatFrameEncoder {
             pulse: layer.emissivePulse,
             time: time
         )
-        let pulseAmplitude = layer.emissivePulse?.validated().amplitude ?? 0
+        let pulseAmplitude = layer.emissivePulse?.amplitude ?? 0
         for submesh in layer.submeshes {
             var material = GaussianMeshMaterialUniforms(
                 color: submesh.color,
@@ -1285,6 +1205,61 @@ final class GaussianSplatFrameEncoder {
     }
 
     // MARK: - Metal helpers
+
+    /// Configures a colour attachment as either a direct store or an MSAA
+    /// render target resolved into the drawable/offscreen texture.
+    private func configureColorAttachment(
+        _ attachment: MTLRenderPassColorAttachmentDescriptor,
+        msaa: MTLTexture?,
+        resolve: MTLTexture
+    ) {
+        if let msaa {
+            attachment.texture = msaa
+            attachment.resolveTexture = resolve
+            attachment.storeAction = .multisampleResolve
+        } else {
+            attachment.texture = resolve
+            attachment.storeAction = .store
+        }
+        attachment.loadAction = .clear
+        attachment.clearColor = MTLClearColor(red: 0.0, green: 0.0, blue: 0.0, alpha: 1.0)
+    }
+
+    /// Configures a depth attachment as either a direct store or an MSAA
+    /// render target resolved into the persistent depth texture.
+    private func configureDepthAttachment(
+        _ attachment: MTLRenderPassDepthAttachmentDescriptor,
+        msaa: MTLTexture?,
+        resolve: MTLTexture
+    ) {
+        if let msaa {
+            attachment.texture = msaa
+            attachment.resolveTexture = resolve
+            attachment.storeAction = .multisampleResolve
+        } else {
+            attachment.texture = resolve
+            attachment.storeAction = .store
+        }
+        attachment.loadAction = .clear
+        attachment.clearDepth = 0.0
+    }
+
+    /// Routes each amplified pass to its own viewport/render-target slice.
+    /// Vertex shaders select per-eye uniforms via `amplification_id`; they
+    /// must not emit explicit viewport/render-target array indices.
+    private func setLayeredAmplification(
+        encoder: MTLRenderCommandEncoder,
+        eyeCount: Int
+    ) {
+        guard eyeCount > 1 else { return }
+        var mappings = (0..<eyeCount).map {
+            MTLVertexAmplificationViewMapping(
+                viewportArrayIndexOffset: UInt32($0),
+                renderTargetArrayIndexOffset: UInt32($0)
+            )
+        }
+        encoder.setVertexAmplificationCount(eyeCount, viewMappings: &mappings)
+    }
 
     /// Adds a texture to a per-frame residency allocation list unless it is
     /// memoryless (cannot be resident) or already listed.

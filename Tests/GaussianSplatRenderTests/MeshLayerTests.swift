@@ -201,12 +201,12 @@ private func assertThrowsMeshError<T>(
     _ expression: @autoclosure () throws -> T,
     file: StaticString = #filePath,
     line: UInt = #line,
-    _ check: (GaussianMeshLayerError) -> Void
+    _ check: (GaussianSplatMeshLayerError) -> Void
 ) {
     do {
         _ = try expression()
-        XCTFail("Expected GaussianMeshLayerError", file: file, line: line)
-    } catch let error as GaussianMeshLayerError {
+        XCTFail("Expected GaussianSplatMeshLayerError", file: file, line: line)
+    } catch let error as GaussianSplatMeshLayerError {
         check(error)
     } catch {
         XCTFail("Unexpected error type: \(error)", file: file, line: line)
@@ -217,10 +217,10 @@ private func assertThrowsMeshLayerError(
     _ fixture: MeshFixture,
     file: StaticString = #filePath,
     line: UInt = #line,
-    _ check: (GaussianMeshLayerError) -> Void
+    _ check: (GaussianSplatMeshLayerError) -> Void
 ) {
     assertThrowsMeshError(
-        try GaussianMeshLayer.load(data: fixture.encoded()),
+        try GaussianSplatMeshLayer.load(data: fixture.encoded()),
         file: file,
         line: line,
         check
@@ -232,25 +232,25 @@ private func assertThrowsMeshLayerError(
 
 final class MeshLayerFormatTests: XCTestCase {
     func testFormatConstants() {
-        XCTAssertEqual(GaussianMeshLayer.magic, "GMSL")
-        XCTAssertEqual(GaussianMeshLayer.formatVersion, 1)
-        XCTAssertEqual(GaussianMeshLayer.fileExtension, "gmsl")
-        XCTAssertEqual(GaussianMeshMaterialFlags.unlit.rawValue, 1 << 0)
-        XCTAssertEqual(GaussianMeshMaterialFlags.emissive.rawValue, 1 << 1)
-        XCTAssertEqual(GaussianMeshMaterialFlags.additive.rawValue, 1 << 2)
-        XCTAssertEqual(GaussianMeshMaterialFlags.alpha.rawValue, 1 << 3)
+        XCTAssertEqual(GaussianSplatMeshLayer.magic, "GMSL")
+        XCTAssertEqual(GaussianSplatMeshLayer.formatVersion, 1)
+        XCTAssertEqual(GaussianSplatMeshLayer.fileExtension, "gmsl")
+        XCTAssertEqual(GaussianSplatMeshMaterialFlags.unlit.rawValue, 1 << 0)
+        XCTAssertEqual(GaussianSplatMeshMaterialFlags.emissive.rawValue, 1 << 1)
+        XCTAssertEqual(GaussianSplatMeshMaterialFlags.additive.rawValue, 1 << 2)
+        XCTAssertEqual(GaussianSplatMeshMaterialFlags.alpha.rawValue, 1 << 3)
         XCTAssertEqual(
-            GaussianMeshMaterialFlags([.unlit, .emissive]).rawValue,
+            GaussianSplatMeshMaterialFlags([.unlit, .emissive]).rawValue,
             0x3
         )
-        XCTAssertEqual(GaussianMeshTextureWrap.clampToEdge.rawValue, 0)
-        XCTAssertEqual(GaussianMeshTextureWrap.repeat.rawValue, 1)
-        XCTAssertEqual(GaussianMeshTextureWrap.mirroredRepeat.rawValue, 2)
+        XCTAssertEqual(GaussianSplatMeshTextureWrap.clampToEdge.rawValue, 0)
+        XCTAssertEqual(GaussianSplatMeshTextureWrap.repeat.rawValue, 1)
+        XCTAssertEqual(GaussianSplatMeshTextureWrap.mirroredRepeat.rawValue, 2)
     }
 
     func testDecodesFullAssetWithEveryFieldAndFlag() throws {
         let data = fullFixture().encoded()
-        let layer = try GaussianMeshLayer.load(data: data)
+        let layer = try GaussianSplatMeshLayer.load(data: data)
 
         XCTAssertEqual(layer.version, 1)
         XCTAssertEqual(layer.hasVertexColors, true)
@@ -333,7 +333,7 @@ final class MeshLayerFormatTests: XCTestCase {
     }
 
     func testDecodesMinimalAssetWithoutOptionalSections() throws {
-        let layer = try GaussianMeshLayer.load(data: minimalFixture().encoded())
+        let layer = try GaussianSplatMeshLayer.load(data: minimalFixture().encoded())
         XCTAssertEqual(layer.version, 1)
         XCTAssertFalse(layer.hasVertexColors)
         XCTAssertEqual(layer.vertices.count, 3)
@@ -360,7 +360,7 @@ final class MeshLayerFormatTests: XCTestCase {
         fixture.vertices[0].position = (-2, -3, -4)
         fixture.vertices[1].position = (5, 1, 2)
         fixture.vertices[2].position = (0, 7, -1)
-        let layer = try GaussianMeshLayer.load(data: fixture.encoded())
+        let layer = try GaussianSplatMeshLayer.load(data: fixture.encoded())
         XCTAssertEqual(layer.bounds.min, SIMD3(-2, -3, -4))
         XCTAssertEqual(layer.bounds.max, SIMD3(5, 7, 2))
         XCTAssertEqual(layer.bounds.center, SIMD3(1.5, 2, -1))
@@ -377,9 +377,9 @@ final class MeshLayerValidationTests: XCTestCase {
         for length in 0..<full.count {
             let truncated = full.prefix(length)
             do {
-                _ = try GaussianMeshLayer.load(data: Data(truncated))
+                _ = try GaussianSplatMeshLayer.load(data: Data(truncated))
                 XCTFail("Prefix of \(length) bytes should be rejected")
-            } catch let error as GaussianMeshLayerError {
+            } catch let error as GaussianSplatMeshLayerError {
                 guard case .truncated = error else {
                     XCTFail("Prefix \(length) gave \(error), expected truncated")
                     continue
@@ -388,13 +388,13 @@ final class MeshLayerValidationTests: XCTestCase {
                 XCTFail("Unexpected error type at prefix \(length): \(error)")
             }
         }
-        XCTAssertNoThrow(try GaussianMeshLayer.load(data: full))
+        XCTAssertNoThrow(try GaussianSplatMeshLayer.load(data: full))
     }
 
     func testTruncatedTexturePathAndSwayAreRejected() {
         var fixture = fullFixture()
         fixture.rawTexturePath = (length: 100, bytes: Array("env/sky/nebula.png".utf8))
-        assertThrowsMeshError(try GaussianMeshLayer.load(data: fixture.encoded())) { error in
+        assertThrowsMeshError(try GaussianSplatMeshLayer.load(data: fixture.encoded())) { error in
             guard case .truncated = error else {
                 return XCTFail("Expected truncated, got \(error)")
             }
@@ -402,7 +402,7 @@ final class MeshLayerValidationTests: XCTestCase {
 
         let full = fullFixture().encoded()
         let withoutSwayTail = full.dropLast(4)
-        assertThrowsMeshError(try GaussianMeshLayer.load(data: Data(withoutSwayTail))) { error in
+        assertThrowsMeshError(try GaussianSplatMeshLayer.load(data: Data(withoutSwayTail))) { error in
             guard case .truncated = error else {
                 return XCTFail("Expected truncated, got \(error)")
             }
@@ -412,7 +412,7 @@ final class MeshLayerValidationTests: XCTestCase {
     func testTrailingBytesRejected() {
         var fixture = fullFixture()
         fixture.trailing = [0]
-        assertThrowsMeshError(try GaussianMeshLayer.load(data: fixture.encoded())) { error in
+        assertThrowsMeshError(try GaussianSplatMeshLayer.load(data: fixture.encoded())) { error in
             guard case .invalidData(let message) = error else {
                 return XCTFail("Expected invalidData, got \(error)")
             }
@@ -424,7 +424,7 @@ final class MeshLayerValidationTests: XCTestCase {
         for magic in ["GSLM", "GML1", "\0\0\0\0"] {
             var fixture = minimalFixture()
             fixture.magic = Array(magic.utf8)
-            assertThrowsMeshError(try GaussianMeshLayer.load(data: fixture.encoded())) { error in
+            assertThrowsMeshError(try GaussianSplatMeshLayer.load(data: fixture.encoded())) { error in
                 guard case .invalidMagic = error else {
                     return XCTFail("Expected invalidMagic for \(magic), got \(error)")
                 }
@@ -437,7 +437,7 @@ final class MeshLayerValidationTests: XCTestCase {
         for version: UInt16 in [0, 2, 99] {
             var fixture = minimalFixture()
             fixture.version = version
-            assertThrowsMeshError(try GaussianMeshLayer.load(data: fixture.encoded())) { error in
+            assertThrowsMeshError(try GaussianSplatMeshLayer.load(data: fixture.encoded())) { error in
                 guard case .unsupportedVersion(let reported) = error else {
                     return XCTFail("Expected unsupportedVersion, got \(error)")
                 }
@@ -451,7 +451,7 @@ final class MeshLayerValidationTests: XCTestCase {
         for bit in 3..<16 {
             var fixture = minimalFixture()
             fixture.flagsOverride = 1 << UInt16(bit)
-            assertThrowsMeshError(try GaussianMeshLayer.load(data: fixture.encoded())) { error in
+            assertThrowsMeshError(try GaussianSplatMeshLayer.load(data: fixture.encoded())) { error in
                 guard case .invalidData = error else {
                     return XCTFail("Expected invalidData for bit \(bit), got \(error)")
                 }
@@ -464,7 +464,7 @@ final class MeshLayerValidationTests: XCTestCase {
         noVertices.vertices = []
         noVertices.indices = []
         noVertices.submeshes = []
-        assertThrowsMeshError(try GaussianMeshLayer.load(data: noVertices.encoded())) { error in
+        assertThrowsMeshError(try GaussianSplatMeshLayer.load(data: noVertices.encoded())) { error in
             guard case .invalidData = error else {
                 return XCTFail("Expected invalidData, got \(error)")
             }
@@ -668,7 +668,7 @@ final class MeshLayerValidationTests: XCTestCase {
         var hdr = minimalFixture()
         hdr.materials[0].flags = 0x3
         hdr.materials[0].color = (12.5, 6, 2, 1)
-        XCTAssertNoThrow(try GaussianMeshLayer.load(data: hdr.encoded()))
+        XCTAssertNoThrow(try GaussianSplatMeshLayer.load(data: hdr.encoded()))
     }
 
     func testInvalidTextureReferencesRejected() {
@@ -783,11 +783,11 @@ final class MeshLayerLoadingTests: XCTestCase {
 
         // Structural load without a texture base succeeds even before the
         // referenced texture exists.
-        XCTAssertNoThrow(try GaussianMeshLayer.load(from: assetURL))
+        XCTAssertNoThrow(try GaussianSplatMeshLayer.load(from: assetURL))
 
         // With a texture base, a missing referenced file is a clear error.
         assertThrowsMeshError(
-            try GaussianMeshLayer.load(from: assetURL, textureBaseURL: root)
+            try GaussianSplatMeshLayer.load(from: assetURL, textureBaseURL: root)
         ) { error in
             guard case .missingTexture(let path) = error else {
                 return XCTFail("Expected missingTexture, got \(error)")
@@ -802,7 +802,7 @@ final class MeshLayerLoadingTests: XCTestCase {
             withIntermediateDirectories: true
         )
         try Data([0]).write(to: textureURL)
-        let loaded = try GaussianMeshLayer.load(from: assetURL, textureBaseURL: root)
+        let loaded = try GaussianSplatMeshLayer.load(from: assetURL, textureBaseURL: root)
         XCTAssertEqual(loaded.textures.map(\.path), ["env/tex/albedo.png"])
     }
 
@@ -810,7 +810,7 @@ final class MeshLayerLoadingTests: XCTestCase {
         var fixture = minimalFixture()
         fixture.materials[0].textureIndex = 0
         fixture.textures = [.init(path: "env/tex/albedo.png", wrapFlags: 0)]
-        let layer = try GaussianMeshLayer.load(data: fixture.encoded())
+        let layer = try GaussianSplatMeshLayer.load(data: fixture.encoded())
         let root = URL(fileURLWithPath: "/tmp/mesh-layer-root", isDirectory: true)
 
         XCTAssertEqual(
@@ -828,7 +828,7 @@ final class MeshLayerLoadingTests: XCTestCase {
         var fixture = minimalFixture()
         fixture.materials[0].textureIndex = 0
         fixture.textures = [.init(path: "textures/a.png", wrapFlags: 0)]
-        let layer = try GaussianMeshLayer.load(data: fixture.encoded())
+        let layer = try GaussianSplatMeshLayer.load(data: fixture.encoded())
 
         assertThrowsMeshError(try layer.validateTexturesExist(relativeTo: root)) { error in
             guard case .missingTexture = error else {
@@ -851,7 +851,7 @@ final class MeshLayerLoadingTests: XCTestCase {
     func testLoadFromMissingURLReportsFileReadFailure() {
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("does-not-exist-\(UUID().uuidString).gmsl")
-        assertThrowsMeshError(try GaussianMeshLayer.load(from: url)) { error in
+        assertThrowsMeshError(try GaussianSplatMeshLayer.load(from: url)) { error in
             guard case .fileReadFailed = error else {
                 return XCTFail("Expected fileReadFailed, got \(error)")
             }
@@ -864,11 +864,86 @@ final class MeshLayerLoadingTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: root) }
         let url = root.appendingPathComponent("bad.gmsl")
         try Data("not a mesh".utf8).write(to: url)
-        assertThrowsMeshError(try GaussianMeshLayer.load(from: url)) { error in
+        assertThrowsMeshError(try GaussianSplatMeshLayer.load(from: url)) { error in
             guard case .truncated = error else {
                 return XCTFail("Expected truncated, got \(error)")
             }
         }
+    }
+
+    func testTextureResolutionRejectsSymlinkEscape() throws {
+        let root = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let outside = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: outside) }
+        try Data([0]).write(to: outside.appendingPathComponent("secret.png"))
+        try FileManager.default.createSymbolicLink(
+            at: root.appendingPathComponent("textures"),
+            withDestinationURL: outside
+        )
+
+        var fixture = minimalFixture()
+        fixture.materials[0].textureIndex = 0
+        fixture.textures = [.init(path: "textures/secret.png", wrapFlags: 0)]
+        let assetURL = root.appendingPathComponent("layer.gmsl")
+        try fixture.encoded().write(to: assetURL)
+        let layer = try GaussianSplatMeshLayer.load(data: fixture.encoded())
+
+        assertThrowsMeshError(try layer.validateTexturesExist(relativeTo: root)) { error in
+            guard case .textureEscapesBaseURL(let path) = error else {
+                return XCTFail("Expected textureEscapesBaseURL, got \(error)")
+            }
+            XCTAssertEqual(path, "textures/secret.png")
+        }
+        XCTAssertNil(layer.textureURL(for: 0, relativeTo: root))
+        assertThrowsMeshError(
+            try GaussianSplatMeshLayer.load(from: assetURL, textureBaseURL: root)
+        ) { error in
+            guard case .textureEscapesBaseURL = error else {
+                return XCTFail("Expected textureEscapesBaseURL, got \(error)")
+            }
+        }
+    }
+
+    func testLoadRejectsOversizedFileBeforeReading() throws {
+        let root = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appendingPathComponent("huge.gmsl")
+        FileManager.default.createFile(atPath: url.path, contents: nil)
+        let handle = try FileHandle(forWritingTo: url)
+        defer { try? handle.close() }
+        try handle.truncate(
+            atOffset: UInt64(GaussianSplatMeshLayer.maximumFileSizeBytes + 1)
+        )
+
+        assertThrowsMeshError(try GaussianSplatMeshLayer.load(from: url)) { error in
+            guard case .fileTooLarge(let bytes) = error else {
+                return XCTFail("Expected fileTooLarge, got \(error)")
+            }
+            XCTAssertGreaterThan(bytes, GaussianSplatMeshLayer.maximumFileSizeBytes)
+        }
+    }
+
+    func testTextureResolutionAllowsSymlinkInsideBase() throws {
+        let root = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let real = root.appendingPathComponent("real", isDirectory: true)
+        try FileManager.default.createDirectory(at: real, withIntermediateDirectories: true)
+        try Data([0]).write(to: real.appendingPathComponent("albedo.png"))
+        try FileManager.default.createSymbolicLink(
+            at: root.appendingPathComponent("env"),
+            withDestinationURL: real
+        )
+
+        var fixture = minimalFixture()
+        fixture.materials[0].textureIndex = 0
+        fixture.textures = [.init(path: "env/albedo.png", wrapFlags: 0)]
+        let layer = try GaussianSplatMeshLayer.load(data: fixture.encoded())
+        XCTAssertNoThrow(try layer.validateTexturesExist(relativeTo: root))
+        XCTAssertEqual(
+            layer.textureURL(for: 0, relativeTo: root)?.lastPathComponent,
+            "albedo.png"
+        )
     }
 
 }

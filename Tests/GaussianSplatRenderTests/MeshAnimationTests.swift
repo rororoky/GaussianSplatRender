@@ -8,7 +8,7 @@ private func makeAnimationTestMeshLayer(
     flags: UInt16 = 0x3,
     scrollVelocity: (Float, Float)? = nil,
     sway: (Float, Float, Float, Float)? = nil
-) -> GaussianMeshLayer {
+) -> GaussianSplatMeshLayer {
     func appendU16(_ data: inout Data, _ value: UInt16) {
         data.append(UInt8(value & 0xFF))
         data.append(UInt8((value >> 8) & 0xFF))
@@ -73,7 +73,7 @@ private func makeAnimationTestMeshLayer(
         appendF32(&data, sway.2)
         appendF32(&data, sway.3)
     }
-    return try! GaussianMeshLayer.load(data: data)
+    return try! GaussianSplatMeshLayer.load(data: data)
 }
 
 // MARK: - Configuration
@@ -114,13 +114,13 @@ final class MeshAnimationConfigurationTests: XCTestCase {
 
 final class MeshEmissivePulseValidationTests: XCTestCase {
     func testPulseDefaultsAndValidationClampsAmplitudeAndSanitizesNonFinite() {
-        let pulse = GaussianMeshEmissivePulse()
+        let pulse = GaussianSplatMeshEmissivePulse()
         XCTAssertEqual(pulse.amplitude, 0)
         XCTAssertEqual(pulse.frequencyHz, 0)
         XCTAssertEqual(pulse.phase, 0)
         XCTAssertEqual(pulse.validated(), pulse)
 
-        let high = GaussianMeshEmissivePulse(
+        let high = GaussianSplatMeshEmissivePulse(
             amplitude: 4,
             frequencyHz: 0.35,
             phase: 1.2
@@ -129,7 +129,7 @@ final class MeshEmissivePulseValidationTests: XCTestCase {
         XCTAssertEqual(high.frequencyHz, 0.35)
         XCTAssertEqual(high.phase, 1.2)
 
-        let low = GaussianMeshEmissivePulse(
+        let low = GaussianSplatMeshEmissivePulse(
             amplitude: -2,
             frequencyHz: -3,
             phase: -0.5
@@ -138,7 +138,7 @@ final class MeshEmissivePulseValidationTests: XCTestCase {
         XCTAssertEqual(low.frequencyHz, 0.0)
         XCTAssertEqual(low.phase, -0.5)
 
-        let nonFinite = GaussianMeshEmissivePulse(
+        let nonFinite = GaussianSplatMeshEmissivePulse(
             amplitude: .nan,
             frequencyHz: .infinity,
             phase: -.infinity
@@ -161,7 +161,7 @@ final class MeshEmissivePulseValidationTests: XCTestCase {
             name: "lantern",
             stage: .foreground,
             layer: layer,
-            emissivePulse: GaussianMeshEmissivePulse(
+            emissivePulse: GaussianSplatMeshEmissivePulse(
                 amplitude: 9,
                 frequencyHz: .nan,
                 phase: .infinity
@@ -184,7 +184,7 @@ final class MeshEmissivePulseValidationTests: XCTestCase {
                 name: "glow",
                 stage: .foreground,
                 layer: makeAnimationTestMeshLayer(flags: 0x3),
-                emissivePulse: GaussianMeshEmissivePulse(amplitude: -4, frequencyHz: 0.5, phase: 0)
+                emissivePulse: GaussianSplatMeshEmissivePulse(amplitude: -4, frequencyHz: 0.5, phase: 0)
             )
         ])
         let pulse = try XCTUnwrap(session.meshLayers.first?.emissivePulse)
@@ -234,7 +234,7 @@ final class MeshAnimationResolverTests: XCTestCase {
     }
 
     func testEmissivePulsePhaseAngleFollowsFormula() {
-        let pulse = GaussianMeshEmissivePulse(
+        let pulse = GaussianSplatMeshEmissivePulse(
             amplitude: 0.4,
             frequencyHz: 0.25,
             phase: 0.5
@@ -249,7 +249,7 @@ final class MeshAnimationResolverTests: XCTestCase {
 
         // Frozen time evaluates at t = 0, so phase 0 yields the neutral
         // baseline scale 1.0 (sin(0) == 0) in the shader.
-        let baseline = GaussianMeshEmissivePulse(amplitude: 0.8, frequencyHz: 0.1, phase: 0)
+        let baseline = GaussianSplatMeshEmissivePulse(amplitude: 0.8, frequencyHz: 0.1, phase: 0)
         XCTAssertEqual(
             GaussianMeshAnimationResolver.pulseAngle(pulse: baseline, time: 0),
             0,
@@ -258,7 +258,7 @@ final class MeshAnimationResolverTests: XCTestCase {
 
         // Amplitude is validated to 0...1 so the shader's scale stays bounded
         // in 0...2 even when a caller passes an out-of-range value.
-        let extreme = GaussianMeshEmissivePulse(
+        let extreme = GaussianSplatMeshEmissivePulse(
             amplitude: 10,
             frequencyHz: 0.25,
             phase: Float.pi / 2

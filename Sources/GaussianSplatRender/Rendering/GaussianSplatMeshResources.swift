@@ -1,11 +1,12 @@
 /*
  GPU resources and shader-layout contract for generic Mesh environment layers.
 
- Each registered `GaussianMeshLayerRegistration` is decoded CPU-side
- (`GaussianMeshLayer`), converted once into a GPU vertex/index pair, its
+ Each registered `GaussianSplatMeshLayerRegistration` is decoded CPU-side
+ (`GaussianSplatMeshLayer`), converted once into a GPU vertex/index pair, its
  material textures/samplers and blend-mode pipelines, and drawn in fixed stage
  order without depth interleaving. Setup failures are logged once through the
- injected logger and the affected layer is omitted; the renderer keeps running.
+ injected logger, reported through the renderer error callback, and the
+ affected layer is omitted; the renderer keeps running.
 */
 
 import Foundation
@@ -114,8 +115,8 @@ final class GaussianMeshLayerGPU {
     let vertexBuffer: MTLBuffer
     let indexBuffer: MTLBuffer
     let submeshes: [GaussianMeshSubmeshDraw]
-    let sway: GaussianMeshVertexSway?
-    let emissivePulse: GaussianMeshEmissivePulse?
+    let sway: GaussianSplatMeshVertexSway?
+    let emissivePulse: GaussianSplatMeshEmissivePulse?
 
     init(
         name: String,
@@ -124,8 +125,8 @@ final class GaussianMeshLayerGPU {
         vertexBuffer: MTLBuffer,
         indexBuffer: MTLBuffer,
         submeshes: [GaussianMeshSubmeshDraw],
-        sway: GaussianMeshVertexSway?,
-        emissivePulse: GaussianMeshEmissivePulse?
+        sway: GaussianSplatMeshVertexSway?,
+        emissivePulse: GaussianSplatMeshEmissivePulse?
     ) {
         self.name = name
         self.stage = stage
@@ -160,23 +161,29 @@ final class GaussianSplatMeshResources {
 
     /// Builds GPU resources for a validated composition. Returns nil when the
     /// composition has no layers or shared setup fails; failed individual
-    /// layers are logged and skipped.
+    /// layers are logged, reported through `onFailure`, and skipped.
     static func make(
         composition: GaussianSplatSceneComposition,
-        device: MTLDevice,
-        colorFormat: MTLPixelFormat,
-        depthFormat: MTLPixelFormat,
-        stencilFormat: MTLPixelFormat,
-        sampleCount: Int,
-        maxVertexAmplificationCount: Int,
-        logger: SplatLogger
+        environment: GaussianSplatResourceEnvironment,
+        logger: SplatLogger,
+        onFailure: (String) -> Void = { _ in }
     ) -> GaussianSplatMeshResources? {
         guard !composition.meshLayers.isEmpty else { return nil }
+        let device = environment.device
+        let colorFormat = environment.colorFormat
+        let depthFormat = environment.depthFormat
+        let stencilFormat = environment.stencilFormat
+        let sampleCount = environment.sampleCount
+        let maxVertexAmplificationCount = environment.maxVertexAmplificationCount
+        func report(_ message: String) {
+            logger.error(message)
+            onFailure(message)
+        }
 
         do {
             try GaussianMeshGPUFormat.validateLayout()
         } catch {
-            logger.error("mesh GPU layout validation failed: \(error.localizedDescription)")
+            report("mesh GPU layout validation failed: \(error.localizedDescription)")
             return nil
         }
 
@@ -184,12 +191,12 @@ final class GaussianSplatMeshResources {
         do {
             library = try device.makeDefaultLibrary(bundle: Bundle.module)
         } catch {
-            logger.error("mesh shader library unavailable: \(error.localizedDescription)")
+            report("mesh shader library unavailable: \(error.localizedDescription)")
             return nil
         }
         guard let vertexFunction = library.makeFunction(name: "meshLayerVertex"),
               let fragmentFunction = library.makeFunction(name: "meshLayerFragment") else {
-            logger.error("mesh shader functions not found")
+            report("mesh shader functions not found")
             return nil
         }
 
@@ -206,13 +213,13 @@ final class GaussianSplatMeshResources {
                 maxVertexAmplificationCount: maxVertexAmplificationCount
             )
         } catch {
-            logger.error("mesh pipeline setup failed: \(error.localizedDescription)")
+            report("mesh pipeline setup failed: \(error.localizedDescription)")
             return nil
         }
 
         guard let whiteTexture = makeWhiteTexture(device: device),
               let whiteSampler = makeSamplerState(device: device, wrapU: .clampToEdge, wrapV: .clampToEdge) else {
-            logger.error("mesh shared fallback texture/sampler setup failed")
+            report("mesh shared fallback texture/sampler setup failed")
             return nil
         }
 
@@ -245,14 +252,14 @@ final class GaussianSplatMeshResources {
                     "mesh layer ready name=\(registration.name) stage=\(registration.stage == .background ? "background" : "foreground") submeshes=\(built.layer.submeshes.count) textures=\(built.textures.count) hdr=\(hdr) sway=\(built.layer.sway != nil)"
                 )
             } catch {
-                logger.error(
+                report(
                     "mesh layer setup failed name=\(registration.name) stage=\(registration.stage == .background ? "background" : "foreground") error=\(error.localizedDescription)"
                 )
             }
         }
 
         if gpuLayers.isEmpty {
-            logger.error("mesh setup produced no drawable layers (\(composition.meshLayers.count) registered)")
+            report("mesh setup produced no drawable layers (\(composition.meshLayers.count) registered)")
             return nil
         }
 
@@ -379,9 +386,15 @@ final class GaussianSplatMeshResources {
                 .generateMipmaps: false,
             ]
             for (index, textureInfo) in layer.textures.enumerated() {
-                guard let url = layer.textureURL(for: index, relativeTo: baseURL) else {
+                let url: URL
+                do {
+                    url = try layer.validatedTextureURL(
+                        for: index,
+                        relativeTo: baseURL
+                    )
+                } catch {
                     throw GaussianSplatRenderError.metalInitializationFailed(
-                        "invalid texture reference \(textureInfo.path)"
+                        "texture \(textureInfo.path): \(error.localizedDescription)"
                     )
                 }
                 let texture: MTLTexture
@@ -500,8 +513,8 @@ final class GaussianSplatMeshResources {
 
     private static func makeSamplerState(
         device: MTLDevice,
-        wrapU: GaussianMeshTextureWrap,
-        wrapV: GaussianMeshTextureWrap
+        wrapU: GaussianSplatMeshTextureWrap,
+        wrapV: GaussianSplatMeshTextureWrap
     ) -> MTLSamplerState? {
         let descriptor = MTLSamplerDescriptor()
         descriptor.minFilter = .linear
@@ -514,7 +527,7 @@ final class GaussianSplatMeshResources {
     }
 
     private static func addressMode(
-        _ wrap: GaussianMeshTextureWrap
+        _ wrap: GaussianSplatMeshTextureWrap
     ) -> MTLSamplerAddressMode {
         switch wrap {
         case .clampToEdge: return .clampToEdge

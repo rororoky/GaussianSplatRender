@@ -3,10 +3,10 @@
 `GMSL` ("Gaussian Mesh Layer") is the package's versioned, deterministic,
 lightweight runtime format for generic environment mesh layers. It is designed
 for offline export (Blender/Python scripts) and one-shot loading into
-`GaussianMeshLayer`:
+`GaussianSplatMeshLayer`:
 
 ```swift
-let layer = try GaussianMeshLayer.load(from: assetURL, textureBaseURL: resourceRoot)
+let layer = try GaussianSplatMeshLayer.load(from: assetURL, textureBaseURL: resourceRoot)
 ```
 
 - File extension: `.gmsl`
@@ -65,7 +65,7 @@ Each vertex is 20 bytes without vertex colors, 24 bytes with them.
 | 4 | 4 × `u8` | `color` | present only when `flags` bit 0 is set: R, G, B, A linear values normalized by `/ 255` |
 
 Vertex colors are **linear** RGBA in `0...1` (alpha included). When bit 0 is
-clear, `GaussianMeshVertex.color` is `nil` for every vertex.
+clear, `GaussianSplatMeshVertex.color` is `nil` for every vertex.
 
 ## Index buffer
 
@@ -106,19 +106,28 @@ Semantics:
 
 - `unlit` — shading is fully baked; the renderer multiplies texture sample,
   vertex color and material `color` without realtime lighting. All GMSL
-  environment surfaces are expected to be unlit/emissive in this iteration.
+  environment surfaces are expected to be unlit/emissive in this iteration;
+  the flag is validated and reserved, and current shading is always unlit.
 - `emissive` — output is linear HDR color; `color` RGB components above `1.0`
   are valid and intended to feed the HDR emissive/post pipeline (bloom/glow).
   `color` RGB above `1.0` is accepted regardless of the flag so exporters can
   choose; the flag records intent.
-- `additive` — additive blending (RGB adds). `alpha` — alpha blending using
-  the product of texture alpha, vertex alpha and material color alpha.
-  Neither flag means opaque. `additive` and `alpha` together are rejected.
+- Source alpha is the product of texture alpha, vertex alpha and material
+  color alpha, clamped to `0...1`.
+- `alpha` — premultiplied alpha blending: output `(rgb * alpha, alpha)` with
+  source factor one and destination factor one-minus-source-alpha.
+- `additive` — additive blending: output `(rgb * alpha, alpha)` with RGB
+  source factor one and destination one, and alpha blend factors zero/one so
+  destination alpha is unchanged. Alpha therefore scales the added RGB (use
+  material/vertex/texture alpha below 1 to dim additive light).
+- Neither blend flag means opaque: output RGB uses the full multiplier and
+  output alpha is forced to `1` (source alpha is ignored for opaque output).
+  `additive` and `alpha` together are rejected.
 - Texture pixels are authored in sRGB (standard PNG/JPEG); the renderer is
   expected to sample them into linear space. Material `color` and vertex
   colors are already linear.
 - `uvScrollVelocity` scrolls UVs over time: `uv + velocity * timeSeconds`.
-  When bit 1 is clear, `GaussianMeshMaterial.uvScrollVelocity` is `nil` for
+  When bit 1 is clear, `GaussianSplatMeshMaterial.uvScrollVelocity` is `nil` for
   every material; when set it is non-nil (possibly zero) for every material.
 
 ## Texture table
@@ -142,9 +151,13 @@ Path rules (validated on load):
 - No empty, `.` or `..` components (no `a//b`, no traversal).
 - Resolved relative to the caller-supplied texture base directory.
 
-`GaussianMeshLayer.load(from:)` only validates these rules structurally unless
+`GaussianSplatMeshLayer.load(from:)` only validates these rules structurally unless
 `textureBaseURL` is provided; with `textureBaseURL`, every referenced file must
-exist as a regular file or loading throws `.missingTexture(path)`.
+resolve (after symlink resolution) inside the base directory and exist as a
+regular file, otherwise loading throws `.missingTexture(path)` or
+`.textureEscapesBaseURL(path)`. Files larger than
+`GaussianSplatMeshLayer.maximumFileSizeBytes` (512 MiB) are rejected with
+`.fileTooLarge(bytes:)` before reading into memory.
 
 ## Optional vertex sway block
 
@@ -162,7 +175,7 @@ Suggested shader displacement (renderer detail, not part of validation):
 offset XZ by
 `sin(time * speed + (position.x + position.z) * frequency + phase) * amplitude * weight`,
 where `weight` is derived from UV.y (`0` at rooted base, `1` at tip) so anchored
-geometry stays planted. When bit 2 is clear, `GaussianMeshLayer.vertexSway` is
+geometry stays planted. When bit 2 is clear, `GaussianSplatMeshLayer.vertexSway` is
 `nil`.
 
 ## Runtime animation gating and emissive pulse
@@ -174,7 +187,7 @@ not GMSL v1 binary fields:
   gates Mesh-layer time. When `false`, UV scroll, vertex sway and emissive
   pulse all receive `t = 0`; splats/effects/post keep running normally.
 - `GaussianSplatMeshLayerRegistration.emissivePulse` optionally takes a
-  `GaussianMeshEmissivePulse(amplitude:frequencyHz:phase:)`, validated to
+  `GaussianSplatMeshEmissivePulse(amplitude:frequencyHz:phase:)`, validated to
   `amplitude in 0...1`, `frequencyHz >= 0` and finite `phase` (non-finite
   values become `0`). Only `.emissive` materials are affected; linear RGB is
   scaled by `max(1 + amplitude * sin(2π * frequencyHz * t + phase), 0)`
@@ -184,12 +197,12 @@ not GMSL v1 binary fields:
 
 The Mesh material GPU uniform is 48 bytes (`color`, `uvScroll`, and
 `emissivePulse` with amplitude, phase angle and emissive flag) and stays in
-sync with `GaussianMeshMaterialUniforms` / `MeshMaterialUniforms` layout
-validation.
+sync with the internal `GaussianMeshMaterialUniforms` / `MeshMaterialUniforms`
+layout validation.
 
 ## Errors
 
-`GaussianMeshLayer.load` throws `GaussianMeshLayerError` with:
+`GaussianSplatMeshLayer.load` throws `GaussianSplatMeshLayerError` with:
 
 - `.fileReadFailed(detail)` — file missing/unreadable at the URL seam.
 - `.invalidMagic(found)` — first four bytes are not `GMSL`.
@@ -204,6 +217,10 @@ validation.
   out of range, invalid texture path, empty texture path.
 - `.missingTexture(path)` — referenced texture file not found (only with
   `textureBaseURL` or `validateTexturesExist(relativeTo:)`).
+- `.textureEscapesBaseURL(path)` — a texture path resolves through symlinks to
+  a target outside its `textureBaseURL` directory.
+- `.fileTooLarge(bytes)` — file exceeds `maximumFileSizeBytes` (512 MiB),
+  checked from filesystem metadata before reading.
 
 ## Python packer sketch
 
