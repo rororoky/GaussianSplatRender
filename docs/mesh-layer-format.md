@@ -1,0 +1,241 @@
+# GMSL v1 — Mesh Layer Binary Format
+
+`GMSL` ("Gaussian Mesh Layer") is the package's versioned, deterministic,
+lightweight runtime format for generic environment mesh layers. It is designed
+for offline export (Blender/Python scripts) and one-shot loading into
+`GaussianMeshLayer`:
+
+```swift
+let layer = try GaussianMeshLayer.load(from: assetURL, textureBaseURL: resourceRoot)
+```
+
+- File extension: `.gmsl`
+- Magic: ASCII `GMSL` (`47 4D 53 4C`)
+- Version: `1` (little-endian `UInt16`)
+- Encoding: every integer is unsigned little-endian; every float is an
+  IEEE-754 binary32 little-endian value. There is no padding or alignment
+  between records.
+- One file describes exactly **one** mesh layer (one vertex/index buffer,
+  partitioned into submeshes and materials). Multi-layer scenes are expressed
+  by multiple `.gmsl` assets plus an app-side manifest.
+- Trailing bytes after the last section are rejected.
+
+All values are in metres, asset-local coordinates, right-handed Y-up (the same
+convention as the rest of the package / USD assets). The renderer applies the
+layer transform.
+
+## Layout overview
+
+Sections appear in this fixed order:
+
+1. Header (28 bytes)
+2. Vertex records (`vertexCount` records)
+3. Index buffer (`indexCount` × `UInt32`)
+4. Submesh table (`submeshCount` × 12 bytes)
+5. Material table (`materialCount` variable records)
+6. Texture table (`textureCount` variable records)
+7. Optional vertex sway block (16 bytes, only when header flag bit 2 is set)
+
+## Header (28 bytes)
+
+| Offset | Size | Type | Field | Notes |
+|---:|---:|---|---|---|
+| 0 | 4 | bytes | `magic` | `"GMSL"` |
+| 4 | 2 | `u16` | `version` | must be `1`; other values return `.unsupportedVersion` |
+| 6 | 2 | `u16` | `flags` | bit 0 `hasVertexColors`, bit 1 `hasUVScroll`, bit 2 `hasVertexSway`; bits 3–15 must be 0 |
+| 8 | 4 | `u32` | `vertexCount` | ≥ 1 |
+| 12 | 4 | `u32` | `indexCount` | ≥ 3, multiple of 3 |
+| 16 | 4 | `u32` | `materialCount` | ≥ 1 |
+| 20 | 4 | `u32` | `textureCount` | ≥ 0 |
+| 24 | 4 | `u32` | `submeshCount` | ≥ 1 |
+
+`bounds` is not stored on disk: the decoder computes the axis-aligned bounds
+from the vertex positions and exposes `min`, `max`, `center`, `size` and
+`maxExtent`. This keeps the file free of redundant data that could disagree
+with geometry.
+
+## Vertex records
+
+Each vertex is 20 bytes without vertex colors, 24 bytes with them.
+
+| Size | Type | Field | Notes |
+|---:|---|---|---|
+| 12 | 3 × `f32` | `position` | x, y, z; must be finite |
+| 8 | 2 × `f32` | `uv` | u, v; must be finite |
+| 4 | 4 × `u8` | `color` | present only when `flags` bit 0 is set: R, G, B, A linear values normalized by `/ 255` |
+
+Vertex colors are **linear** RGBA in `0...1` (alpha included). When bit 0 is
+clear, `GaussianMeshVertex.color` is `nil` for every vertex.
+
+## Index buffer
+
+`indexCount` little-endian `UInt32` values. Triangles are listed three indices
+at a time (triangle list); every index must be `< vertexCount`. Winding is not
+significant because mesh layers draw double-sided (no back-face culling).
+
+## Submesh table
+
+Each submesh is 12 bytes:
+
+| Size | Type | Field | Notes |
+|---:|---|---|---|
+| 4 | `u32` | `indexOffset` | offset in indices; multiple of 3 |
+| 4 | `u32` | `indexCount` | positive, multiple of 3 |
+| 4 | `u32` | `materialIndex` | must be `< materialCount` |
+
+Submeshes must **partition the index buffer contiguously in table order**:
+the first starts at 0, each next starts where the previous ended, and the last
+ends exactly at `indexCount`. The table order is the draw order within the
+layer. This gives deterministic multi-material assignment and lets a renderer
+draw the whole index buffer with per-submesh ranges.
+
+## Material table
+
+Each material record is 24 bytes without UV scroll, 32 bytes when header flag
+bit 1 (`hasUVScroll`) is set.
+
+| Size | Type | Field | Notes |
+|---:|---|---|---|
+| 2 | `u16` | `flags` | bit 0 `unlit`, bit 1 `emissive`, bit 2 `additive`, bit 3 `alpha`; bits 4–15 must be 0 |
+| 2 | `u16` | `reserved` | must be 0 |
+| 16 | 4 × `f32` | `color` | linear RGBA multiplier: R, G, B finite and ≥ 0; A finite in `0...1` |
+| 4 | `i32` | `textureIndex` | `-1` = untextured; otherwise `0 <= textureIndex < textureCount` |
+| 8 | 2 × `f32` | `uvScrollVelocity` | present only when `hasUVScroll`: du/dt, dv/dt in UV units per second; finite |
+
+Semantics:
+
+- `unlit` — shading is fully baked; the renderer multiplies texture sample,
+  vertex color and material `color` without realtime lighting. All GMSL
+  environment surfaces are expected to be unlit/emissive in this iteration.
+- `emissive` — output is linear HDR color; `color` RGB components above `1.0`
+  are valid and intended to feed the HDR emissive/post pipeline (bloom/glow).
+  `color` RGB above `1.0` is accepted regardless of the flag so exporters can
+  choose; the flag records intent.
+- `additive` — additive blending (RGB adds). `alpha` — alpha blending using
+  the product of texture alpha, vertex alpha and material color alpha.
+  Neither flag means opaque. `additive` and `alpha` together are rejected.
+- Texture pixels are authored in sRGB (standard PNG/JPEG); the renderer is
+  expected to sample them into linear space. Material `color` and vertex
+  colors are already linear.
+- `uvScrollVelocity` scrolls UVs over time: `uv + velocity * timeSeconds`.
+  When bit 1 is clear, `GaussianMeshMaterial.uvScrollVelocity` is `nil` for
+  every material; when set it is non-nil (possibly zero) for every material.
+
+## Texture table
+
+Each texture record is variable-length:
+
+| Size | Type | Field | Notes |
+|---:|---|---|---|
+| 2 | `u16` | `pathLength` | UTF-8 byte length, > 0 |
+| `pathLength` | bytes | `path` | relative POSIX path with `/` separators |
+| 2 | `u16` | `wrapFlags` | bits 0–1 wrapU, bits 2–3 wrapV, bits 4–15 must be 0 |
+
+Wrap mode values (for both axes): `0` clamp-to-edge, `1` repeat, `2`
+mirror-repeat; `3` is invalid. `repeat` is the normal choice for scrolling
+textures.
+
+Path rules (validated on load):
+
+- Valid UTF-8, may not contain NUL or `\`.
+- Must be relative (no leading `/`).
+- No empty, `.` or `..` components (no `a//b`, no traversal).
+- Resolved relative to the caller-supplied texture base directory.
+
+`GaussianMeshLayer.load(from:)` only validates these rules structurally unless
+`textureBaseURL` is provided; with `textureBaseURL`, every referenced file must
+exist as a regular file or loading throws `.missingTexture(path)`.
+
+## Optional vertex sway block
+
+Present only when header flag bit 2 (`hasVertexSway`) is set, at the very end
+of the file. Four `f32` values in this order:
+
+| Field | Notes |
+|---|---|
+| `amplitude` | metres, finite, ≥ 0 |
+| `frequency` | radians per metre, finite, ≥ 0 |
+| `speed` | radians per second, finite |
+| `phase` | radians, finite |
+
+Suggested shader displacement (renderer detail, not part of validation):
+offset XZ by
+`sin(time * speed + (position.x + position.z) * frequency + phase) * amplitude * weight`,
+where `weight` is derived from UV.y (`0` at rooted base, `1` at tip) so anchored
+geometry stays planted. When bit 2 is clear, `GaussianMeshLayer.vertexSway` is
+`nil`.
+
+## Errors
+
+`GaussianMeshLayer.load` throws `GaussianMeshLayerError` with:
+
+- `.fileReadFailed(detail)` — file missing/unreadable at the URL seam.
+- `.invalidMagic(found)` — first four bytes are not `GMSL`.
+- `.unsupportedVersion(version)` — version is not `1`.
+- `.truncated(offset, needed, available)` — header or any section shorter than
+  declared; checked before allocating arrays.
+- `.invalidData(detail)` — reserved bits set, non-finite floats, out-of-range
+  color/alpha, misaligned or non-partitioning submeshes, invalid wrap mode,
+  trailing bytes, etc.
+- `.invalidIndex(detail)` — index buffer references a vertex ≥ `vertexCount`.
+- `.invalidReference(detail)` — submesh/material texture or material references
+  out of range, invalid texture path, empty texture path.
+- `.missingTexture(path)` — referenced texture file not found (only with
+  `textureBaseURL` or `validateTexturesExist(relativeTo:)`).
+
+## Python packer sketch
+
+```python
+import struct
+
+def u16(v): return struct.pack('<H', v)
+def u32(v): return struct.pack('<I', v)
+def f32(v): return struct.pack('<f', v)
+
+def pack_gmsl(vertices, indices, submeshes, materials, textures, sway=None):
+    """vertices: [(x,y,z,u,v,rgba_bytes_or_None)]
+       submeshes: [(index_offset, index_count, material_index)]
+       materials: [(flags, (r,g,b,a), texture_index, (scroll_u, scroll_v) or None)]
+       textures: [(path, wrap_u, wrap_v)]"""
+    has_colors = any(v[5] is not None for v in vertices)
+    has_scroll = any(m[3] is not None for m in materials)
+    flags = (1 if has_colors else 0) | (2 if has_scroll else 0) | (4 if sway else 0)
+    out = bytearray(b'GMSL')
+    out += u16(1) + u16(flags)
+    out += u32(len(vertices)) + u32(len(indices)) + u32(len(materials))
+    out += u32(len(textures)) + u32(len(submeshes))
+    for x, y, z, u, v, rgba in vertices:
+        out += f32(x) + f32(y) + f32(z) + f32(u) + f32(v)
+        if has_colors:
+            out += bytes(rgba or (255, 255, 255, 255))
+    for i in indices:
+        out += u32(i)
+    for offset, count, material in submeshes:
+        out += u32(offset) + u32(count) + u32(material)
+    for mflags, (r, g, b, a), tex, scroll in materials:
+        out += u16(mflags) + u16(0)
+        out += f32(r) + f32(g) + f32(b) + f32(a)
+        out += struct.pack('<i', tex)
+        if has_scroll:
+            out += f32(scroll[0] if scroll else 0) + f32(scroll[1] if scroll else 0)
+    for path, wrap_u, wrap_v in textures:
+        raw = path.encode('utf-8')
+        out += u16(len(raw)) + raw + u16((wrap_u & 3) | ((wrap_v & 3) << 2))
+    if sway:
+        out += f32(sway['amplitude']) + f32(sway['frequency'])
+        out += f32(sway['speed']) + f32(sway['phase'])
+    return bytes(out)
+```
+
+Export determinism: emit vertices/indices/submeshes/materials/textures in a
+stable order (e.g. sorted collection/material names), write textures with
+linear-space vertex/material values and sRGB image files, and compute the same
+partition order every run so asset checksums are reproducible.
+
+## Versioning
+
+Any change to the byte layout, flag meanings or record sizes requires a new
+`version` value and a corresponding decoder update. Version 1 decoders reject
+unknown versions rather than guessing. Header/material/texture reserved bits
+are reserved for forward-compatible flag additions only within a version when
+explicitly documented; currently they must be zero.
