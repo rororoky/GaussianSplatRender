@@ -57,6 +57,17 @@ public struct GaussianSplatScene: Sendable, Equatable {
     public var displayName: String { url.lastPathComponent }
 }
 
+/// How the renderer positions the scene relative to the wearer.
+public enum GaussianSplatPlacement: Sendable, Equatable {
+    /// Existing behaviour: frame the capture automatically (object or walk-in).
+    case automatic
+    /// Treat the scene as an interior already authored in scene-local metres:
+    /// world = scene-local + (0, -eyeHeight, 0), so a wearer at the world
+    /// origin starts at local (0, eyeHeight, 0) facing -Z. Navigation does not
+    /// move or rescale the fixed scene.
+    case fixedInterior(eyeHeight: Float)
+}
+
 /// Runtime configuration for one Metal render session.
 ///
 /// Defaults match the verified device baseline: constant depth proxy on,
@@ -65,15 +76,18 @@ public struct GaussianSplatRenderConfiguration: Sendable, Equatable {
     public var detailBudget: Int
     public var maxGaussianStdDev: Float
     public var constantDepthProxy: Bool
+    public var placement: GaussianSplatPlacement
 
     public init(
         detailBudget: Int = 700_000,
         maxGaussianStdDev: Float = 2.8284271,
-        constantDepthProxy: Bool = true
+        constantDepthProxy: Bool = true,
+        placement: GaussianSplatPlacement = .automatic
     ) {
         self.detailBudget = detailBudget
         self.maxGaussianStdDev = maxGaussianStdDev
         self.constantDepthProxy = constantDepthProxy
+        self.placement = placement
     }
 }
 
@@ -98,13 +112,23 @@ public extension GaussianSplatViewerModel {
         viewSettings.setBudget(configuration.detailBudget)
         viewSettings.setMaxStdDev(configuration.maxGaussianStdDev)
         viewSettings.setConstantDepth(configuration.constantDepthProxy)
+        switch configuration.placement {
+        case .automatic:
+            viewSettings.setFixedEyeHeight(nil)
+        case .fixedInterior(let eyeHeight):
+            viewSettings.setFixedEyeHeight(eyeHeight)
+        }
     }
 
     func configuration() -> GaussianSplatRenderConfiguration {
-        GaussianSplatRenderConfiguration(
+        let placement: GaussianSplatPlacement = viewSettings.currentFixedEyeHeight().map {
+            .fixedInterior(eyeHeight: $0)
+        } ?? .automatic
+        return GaussianSplatRenderConfiguration(
             detailBudget: viewSettings.currentBudget(),
             maxGaussianStdDev: viewSettings.currentMaxStdDev(),
-            constantDepthProxy: viewSettings.constantDepthEnabled()
+            constantDepthProxy: viewSettings.constantDepthEnabled(),
+            placement: placement
         )
     }
 }

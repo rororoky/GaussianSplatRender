@@ -16,7 +16,11 @@ public struct GaussianSplatCompositorContent: CompositorContent {
     }
 
     public var body: some CompositorContent {
-        CompositorLayer(configuration: GaussianSplatLayerConfiguration()) { layerRenderer in
+        CompositorLayer(
+            configuration: GaussianSplatLayerConfiguration(
+                preferProgressive: model.preferProgressiveImmersion
+            )
+        ) { layerRenderer in
             GaussianSplatRendererHost.shared.start(
                 layerRenderer: layerRenderer,
                 model: model

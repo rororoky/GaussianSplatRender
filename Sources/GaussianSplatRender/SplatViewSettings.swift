@@ -14,6 +14,7 @@ nonisolated public final class SplatViewSettings: @unchecked Sendable {
     private var maxStdDev: Float = 2.8284271
     private var renderQuality: Float = 0.7
     private var constantDepth = true
+    private var fixedEyeHeight: Float?
 
     public func currentBudget() -> Int {
         lock.lock()
@@ -72,6 +73,18 @@ nonisolated public final class SplatViewSettings: @unchecked Sendable {
     public func setConstantDepth(_ value: Bool) {
         lock.lock()
         constantDepth = value
+        lock.unlock()
+    }
+
+    public func currentFixedEyeHeight() -> Float? {
+        lock.lock()
+        defer { lock.unlock() }
+        return fixedEyeHeight
+    }
+
+    public func setFixedEyeHeight(_ value: Float?) {
+        lock.lock()
+        fixedEyeHeight = value.map { max(0.0, min($0, 5.0)) }
         lock.unlock()
     }
 }

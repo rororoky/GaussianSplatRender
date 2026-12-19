@@ -641,8 +641,9 @@ private struct PLYLayout {
         // Higher-order SH lives in consecutive f_rest_0..N-1 properties,
         // stored channel-by-channel (all R, then all G, then all B). Collect
         // the run and interleave it into RGB coefficient triplets.
+        // `vertexOffsets` stores byte offsets within a vertex record.
         func byteOffset(_ name: String) -> Int {
-            vertexOffsets[name]! * MemoryLayout<Float>.size
+            vertexOffsets[name]!
         }
         var restCount = 0
         while vertexOffsets["f_rest_\(restCount)"] != nil { restCount += 1 }
@@ -712,8 +713,9 @@ private struct PLYLayout {
     ) throws {
         // Resolve property offsets once; the hot loop below only does typed
         // unaligned loads.
+        // `offsets` stores byte offsets within a vertex record.
         func byteOffset(_ name: String) -> Int {
-            offsets[name]! * MemoryLayout<Float>.size
+            offsets[name]!
         }
         let ox = byteOffset("x")
         let oy = byteOffset("y")

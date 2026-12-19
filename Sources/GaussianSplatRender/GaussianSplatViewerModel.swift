@@ -15,6 +15,9 @@ public final class GaussianSplatViewerModel: ObservableObject {
     @Published public var status: String = "Choose a scene to open the Gaussian Splat viewer."
     @Published public var error: String?
     @Published public var isSpaceOpen = false
+    /// Set before opening the space to request the layered progressive-
+    /// immersion Metal configuration.
+    public var preferProgressiveImmersion = false
 
     public let navigation = SplatNavigationState()
     public let viewSettings = SplatViewSettings()

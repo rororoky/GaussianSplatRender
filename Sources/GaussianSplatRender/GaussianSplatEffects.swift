@@ -258,6 +258,16 @@ public protocol GaussianSplatEffect: AnyObject {
         sampleCount: Int
     ) throws
 
+    /// Progressive-immersion variant that also receives the compositor's
+    /// portal stencil format. The default forwards to the legacy method.
+    func makeResources(
+        device: MTLDevice,
+        colorFormat: MTLPixelFormat,
+        depthFormat: MTLPixelFormat,
+        stencilFormat: MTLPixelFormat,
+        sampleCount: Int
+    ) throws
+
     /// Called once per rendered frame, before any render encoder is created.
     /// Use it to encode compute updates into the shared command buffer.
     func encodeUpdate(
@@ -294,6 +304,15 @@ public protocol GaussianSplatEffect: AnyObject {
         eye: GaussianSplatEyeContext
     )
 
+    /// Layered-layout draw callback. The renderer has already configured the
+    /// layered pass, viewport array and vertex amplification; the effect must
+    /// emit a vertex-amplified draw (reading `amplification_id`) so both eyes
+    /// are written in one pass. Defaults to no-op.
+    func encodeLayeredDraw(
+        encoder: MTLRenderCommandEncoder,
+        eyes: [GaussianSplatEyeContext]
+    )
+
     /// Called on the renderer thread after the render loop exits, or after a
     /// failed `makeResources` call. Release heavy resources here.
     func teardown()
@@ -310,9 +329,29 @@ public extension GaussianSplatEffect {
         sampleCount: Int
     ) throws {}
 
+    func makeResources(
+        device: MTLDevice,
+        colorFormat: MTLPixelFormat,
+        depthFormat: MTLPixelFormat,
+        stencilFormat: MTLPixelFormat,
+        sampleCount: Int
+    ) throws {
+        try makeResources(
+            device: device,
+            colorFormat: colorFormat,
+            depthFormat: depthFormat,
+            sampleCount: sampleCount
+        )
+    }
+
     func encodeDraw(
         encoder: MTLRenderCommandEncoder,
         eye: GaussianSplatEyeContext
+    ) {}
+
+    func encodeLayeredDraw(
+        encoder: MTLRenderCommandEncoder,
+        eyes: [GaussianSplatEyeContext]
     ) {}
 
     func encodeUpdate(

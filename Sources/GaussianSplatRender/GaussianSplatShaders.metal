@@ -133,10 +133,6 @@ static float3 evalSH(
 
 struct Varyings {
     float4 position [[position]];
-    // Layer/viewport routing is explicit: the amplification view mapping
-    // offsets are added to these base indices by the rasterizer.
-    ushort renderTargetIndex [[render_target_array_index]];
-    ushort viewportIndex [[viewport_array_index]];
     half2 uv;
     half4 color;            // linear rgb, alpha
     half supportSquared;
@@ -147,8 +143,6 @@ struct Varyings {
 static Varyings culledSplat() {
     Varyings out;
     out.position = float4(0.0, 0.0, 2.0, 1.0);
-    out.renderTargetIndex = 0;
-    out.viewportIndex = 0;
     out.uv = half2(0.0);
     out.color = half4(0.0);
     out.supportSquared = 0.0;
@@ -364,8 +358,6 @@ vertex Varyings splatVertex(
     }
 
     Varyings out;
-    out.renderTargetIndex = amplificationID;
-    out.viewportIndex = amplificationID;
     out.uv = half2(corner * supportRadius);
     out.supportSquared = half(supportSquared);
     out.kernelPower = half(kernelPower);
@@ -429,8 +421,6 @@ fragment float4 splatFragment(
 
 struct ConstantDepthVaryings {
     float4 position [[position]];
-    ushort renderTargetIndex [[render_target_array_index]];
-    ushort viewportIndex [[viewport_array_index]];
 };
 
 vertex ConstantDepthVaryings constantDepthVertex(
@@ -449,8 +439,6 @@ vertex ConstantDepthVaryings constantDepthVertex(
         depths[min(int(amplificationID), 1)],
         1.0
     );
-    out.renderTargetIndex = amplificationID;
-    out.viewportIndex = amplificationID;
     return out;
 }
 
@@ -462,8 +450,6 @@ fragment float4 constantDepthFragment() {
 
 struct GaussianSplatHUDVertexOut {
     float4 position [[position]];
-    ushort renderTargetIndex [[render_target_array_index]];
-    ushort viewportIndex [[viewport_array_index]];
     float2 uv;
 };
 
@@ -489,8 +475,6 @@ vertex GaussianSplatHUDVertexOut gaussianSplatHUDVertex(
         depth,
         1.0
     );
-    out.renderTargetIndex = amplificationID;
-    out.viewportIndex = amplificationID;
     out.uv = float2(corner.x * 0.5 + 0.5, 0.5 - corner.y * 0.5);
     return out;
 }

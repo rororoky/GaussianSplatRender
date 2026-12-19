@@ -40,7 +40,8 @@ let ply = GaussianSplatScene(plyURL: plyURL)
 let configuration = GaussianSplatRenderConfiguration(
     detailBudget: 700_000,
     maxGaussianStdDev: 2.8284271,
-    constantDepthProxy: true
+    constantDepthProxy: true,
+    placement: .automatic   // 或 .fixedInterior(eyeHeight: 1.6)
 )
 ```
 
@@ -53,7 +54,8 @@ model.load(scene, scopedURL: nil)
 model.apply(configuration)
 ```
 
-Inside an `ImmersiveSpace`, use the public compositor content:
+Inside an `ImmersiveSpace`, use the public compositor content. Full immersion
+uses the dedicated two-pass + foveation layout by default:
 
 ```swift
 ImmersiveSpace(id: "GaussianSplatSpace") {
@@ -62,15 +64,42 @@ ImmersiveSpace(id: "GaussianSplatSpace") {
 .immersionStyle(selection: .constant(.full), in: .full)
 ```
 
+Progressive immersion is opt-in per session. Set `preferProgressiveImmersion`
+before opening the space; the layer uses `.layered`, portal stencil, the layer's
+native color format (`RGBA16Float` on device), one sample, vertex amplification
+with view-mapping offsets `(0, 1)`, a persistent per-drawable stencil texture
+registered with residency sets, frame pacing and `.paused` handling:
+
+```swift
+model.preferProgressiveImmersion = true
+ImmersiveSpace(id: "ProgressiveShrineMetalSpace") {
+    GaussianSplatCompositorContent(model: model)
+}
+.immersionStyle(selection: .constant(.progressive), in: .progressive)
+```
+
+Progressive notes for host apps:
+- Do not open another window (or manipulate the main window) immediately after
+  `openImmersiveSpace` on device; wait or open auxiliary windows beforehand.
+- Keep `constantDepthProxy` enabled for compositor late-latching reprojection.
+- `fixedInterior(eyeHeight:)` places an already authored scene-local interior
+  at `world = scene-local + (0, -eyeHeight, 0)` without auto-fitting.
+- All built-in shaders select per-eye uniforms with `[[amplification_id]]` and
+  must not write `[[render_target_array_index]]` / `[[viewport_array_index]]`.
+
 The app-side window/controls/stats views are intentionally not part of this
 package. They depend on the public API above and can be replaced independently.
 
 ## App-owned effects and per-splat highlights
 
 `GaussianSplatEffect` is the app-owned injection interface used by
-`GaussianSplatViewerModel.setEffects(_:)`. Besides drawing its own foreground,
-background or scene-depth passes, an effect can optionally modulate individual
-splats through a generic world-space highlight hook:
+`GaussianSplatViewerModel.setEffects(_:)`. Draw effects implement `encodeDraw`
+(dedicated layout) or `encodeLayeredDraw(encoder:eyes:)` (progressive/layered
+single pass) and may accept the portal stencil format through the
+`makeResources(device:colorFormat:depthFormat:stencilFormat:sampleCount:)`
+variant. Besides drawing its own foreground, background or scene-depth passes,
+an effect can optionally modulate individual splats through a generic
+world-space highlight hook:
 
 ```swift
 public extension GaussianSplatEffect {

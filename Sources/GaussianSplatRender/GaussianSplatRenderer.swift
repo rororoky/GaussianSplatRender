@@ -28,11 +28,19 @@ import SwiftUI
 
 @MainActor
 struct GaussianSplatLayerConfiguration: CompositorLayerConfiguration {
+    let preferProgressive: Bool
+
+    init(preferProgressive: Bool = false) {
+        self.preferProgressive = preferProgressive
+    }
+
     func makeConfiguration(
         capabilities: LayerRenderer.Capabilities,
         configuration: inout LayerRenderer.Configuration
     ) {
-        configuration.colorFormat = .bgra8Unorm_srgb
+        // Leave colorFormat at the layer default (RGBA16Float). Apple's
+        // Compositor Services template never overrides it; the progressive
+        // portal compositor expects draws in the layer's native format.
         configuration.depthFormat = .depth32Float
 
         // Foveation is the single largest fill-rate lever for alpha-blended
@@ -46,17 +54,45 @@ struct GaussianSplatLayerConfiguration: CompositorLayerConfiguration {
         let options: LayerRenderer.Capabilities.SupportedLayoutsOptions =
             foveationEnabled ? [.foveationEnabled] : []
         let supportedLayouts = capabilities.supportedLayouts(options: options)
-        // A two-pass renderer must use one texture per eye: rendering a
-        // single array slice at a time with a per-layer rasterization rate
-        // map gives the second eye the wrong foveation mapping. Layered is
-        // only used with the amplified single-pass path, which is opt-in.
-        let allowAmplification = CommandLine.arguments.contains("--amplification")
-            && !CommandLine.arguments.contains("--no-amplification")
-        if !allowAmplification, supportedLayouts.contains(.dedicated) {
-            configuration.layout = .dedicated
+        if preferProgressive {
+            // Progressive immersion requires layered layout and a portal
+            // stencil attachment supplied by the drawable render context.
+            var progressiveOptions: LayerRenderer.Capabilities.SupportedLayoutsOptions =
+                foveationEnabled ? [.foveationEnabled] : []
+            progressiveOptions.insert(.progressiveImmersionEnabled)
+            let progressiveLayouts = capabilities.supportedLayouts(
+                options: progressiveOptions
+            )
+            if progressiveLayouts.contains(.layered) || supportedLayouts.contains(.layered) {
+                configuration.layout = .layered
+                configuration.drawableRenderContextRasterSampleCount = 1
+                if capabilities.drawableRenderContextSupportedStencilFormats.contains(.stencil8) {
+                    configuration.drawableRenderContextStencilFormat = .stencil8
+                } else if capabilities.drawableRenderContextSupportedStencilFormats.contains(
+                    .depth32Float_stencil8
+                ) {
+                    configuration.drawableRenderContextStencilFormat = .depth32Float_stencil8
+                    configuration.depthFormat = .depth32Float_stencil8
+                }
+            } else if supportedLayouts.contains(.dedicated) {
+                configuration.layout = .dedicated
+            }
         } else {
-            configuration.layout = supportedLayouts.contains(.layered) ? .layered : .dedicated
+            // A two-pass renderer must use one texture per eye: rendering a
+            // single array slice at a time with a per-layer rasterization rate
+            // map gives the second eye the wrong foveation mapping. Layered is
+            // only used with the amplified single-pass path, which is opt-in.
+            let allowAmplification = CommandLine.arguments.contains("--amplification")
+                && !CommandLine.arguments.contains("--no-amplification")
+            if !allowAmplification, supportedLayouts.contains(.dedicated) {
+                configuration.layout = .dedicated
+            } else {
+                configuration.layout = supportedLayouts.contains(.layered) ? .layered : .dedicated
+            }
         }
+        SplatLog.write(
+            "layer config preferProgressive=\(preferProgressive) layout=\(configuration.layout) stencilCaps=\(capabilities.drawableRenderContextSupportedStencilFormats.map(\.rawValue)) stencilFmt=\(configuration.drawableRenderContextStencilFormat.rawValue) depthFmt=\(configuration.depthFormat.rawValue) ctxSamples=\(configuration.drawableRenderContextRasterSampleCount) foveation=\(configuration.isFoveationEnabled)"
+        )
 
         // This renderer encodes Metal 3 command buffers and calls
         // drawable.encodePresent(commandBuffer:). The Metal 4 path uses a
@@ -237,6 +273,10 @@ nonisolated final class GaussianSplatRenderer: @unchecked Sendable {
     /// axis slides with them. The pivot is reset on placement/recenter.
     private var navigationPivot: SIMD3<Float>?
     private var lastNavigationTime: CFTimeInterval = 0
+    private let maxBuffersInFlight = 3
+    private let endFrameEvent: MTLSharedEvent
+    private var committedFrameIndex: UInt64
+    private var portalStencilTextures = [LayerRenderer.Drawable.Target: MTLTexture]()
 
     /// Shared quad index pattern: 1024 quads as two triangles each. Instancing
     /// this pattern keeps the per-draw instance count low while the vertex
@@ -265,6 +305,10 @@ nonisolated final class GaussianSplatRenderer: @unchecked Sendable {
         self.effects = effects
         self.onStatus = onStatus
         self.onClosed = onClosed
+        let event = layerRenderer.device.makeSharedEvent()!
+        event.signaledValue = UInt64(3)
+        self.endFrameEvent = event
+        self.committedFrameIndex = UInt64(3)
     }
 
     private static let maxHighlights = 2
@@ -429,11 +473,7 @@ nonisolated final class GaussianSplatRenderer: @unchecked Sendable {
         }
         report("Opening \(plyURL?.lastPathComponent ?? radURL?.lastPathComponent ?? "scene")…")
 
-        guard let device = MTLCreateSystemDefaultDevice() else {
-            report("Metal device unavailable.")
-            closed()
-            return
-        }
+        let device = layerRenderer.device
         guard let queue = device.makeCommandQueue() else {
             report("Metal command queue unavailable.")
             closed()
@@ -469,6 +509,13 @@ nonisolated final class GaussianSplatRenderer: @unchecked Sendable {
 
         report("Loaded \(plyURL?.lastPathComponent ?? radURL?.lastPathComponent ?? "scene"). Preparing Metal…")
 
+        let portalStencilFormat = layerRenderer.configuration.drawableRenderContextStencilFormat
+        let usesPortalMask = layerRenderer.configuration.layout == .layered
+            && portalStencilFormat != .invalid
+        let pipelineStencilFormat: MTLPixelFormat = usesPortalMask ? portalStencilFormat : .invalid
+        let pipelineSampleCount = usesPortalMask
+            ? max(1, layerRenderer.configuration.drawableRenderContextRasterSampleCount)
+            : 1
         let library: MTLLibrary
         let pipeline: MTLRenderPipelineState
         let depthState: MTLDepthStencilState
@@ -493,7 +540,9 @@ nonisolated final class GaussianSplatRenderer: @unchecked Sendable {
             descriptor.inputPrimitiveTopology = .triangle
             descriptor.colorAttachments[0].pixelFormat = layerRenderer.configuration.colorFormat
             descriptor.depthAttachmentPixelFormat = layerRenderer.configuration.depthFormat
-            descriptor.maxVertexAmplificationCount = 2
+            descriptor.stencilAttachmentPixelFormat = pipelineStencilFormat
+            descriptor.rasterSampleCount = pipelineSampleCount
+            descriptor.maxVertexAmplificationCount = layerRenderer.properties.viewCount
 
             let attachment = descriptor.colorAttachments[0]!
             attachment.isBlendingEnabled = true
@@ -525,8 +574,10 @@ nonisolated final class GaussianSplatRenderer: @unchecked Sendable {
                 constantDescriptor.colorAttachments[0].writeMask = []
                 constantDescriptor.depthAttachmentPixelFormat =
                     layerRenderer.configuration.depthFormat
+                constantDescriptor.stencilAttachmentPixelFormat = pipelineStencilFormat
+                constantDescriptor.rasterSampleCount = pipelineSampleCount
                 constantDescriptor.maxVertexAmplificationCount =
-                    amplificationAvailable ? 2 : 1
+                    amplificationAvailable ? layerRenderer.properties.viewCount : 1
                 constantDepthPipeline = try? device.makeRenderPipelineState(
                     descriptor: constantDescriptor
                 )
@@ -544,8 +595,10 @@ nonisolated final class GaussianSplatRenderer: @unchecked Sendable {
                     layerRenderer.configuration.colorFormat
                 hudDescriptor.depthAttachmentPixelFormat =
                     layerRenderer.configuration.depthFormat
+                hudDescriptor.stencilAttachmentPixelFormat = pipelineStencilFormat
+                hudDescriptor.rasterSampleCount = pipelineSampleCount
                 hudDescriptor.maxVertexAmplificationCount =
-                    amplificationAvailable ? 2 : 1
+                    amplificationAvailable ? layerRenderer.properties.viewCount : 1
                 let hudAttachment = hudDescriptor.colorAttachments[0]!
                 hudAttachment.isBlendingEnabled = true
                 hudAttachment.rgbBlendOperation = .add
@@ -561,20 +614,36 @@ nonisolated final class GaussianSplatRenderer: @unchecked Sendable {
                 hudPipeline = nil
             }
 
+            let portalStencil: MTLStencilDescriptor? = {
+                guard usesPortalMask else { return nil }
+                let stencil = MTLStencilDescriptor()
+                stencil.stencilCompareFunction = .equal
+                stencil.stencilFailureOperation = .keep
+                stencil.depthFailureOperation = .keep
+                stencil.depthStencilPassOperation = .keep
+                return stencil
+            }()
+
             let colorDepth = MTLDepthStencilDescriptor()
             // Color splats never occlude each other; the depth plane owns depth.
             colorDepth.depthCompareFunction = .always
             colorDepth.isDepthWriteEnabled = false
+            colorDepth.frontFaceStencil = portalStencil
+            colorDepth.backFaceStencil = portalStencil
             depthState = device.makeDepthStencilState(descriptor: colorDepth)!
 
             let fallbackDepth = MTLDepthStencilDescriptor()
             fallbackDepth.depthCompareFunction = .always
             fallbackDepth.isDepthWriteEnabled = true
+            fallbackDepth.frontFaceStencil = portalStencil
+            fallbackDepth.backFaceStencil = portalStencil
             depthWriteState = device.makeDepthStencilState(descriptor: fallbackDepth)!
 
             let constantDepth = MTLDepthStencilDescriptor()
             constantDepth.depthCompareFunction = .greater
             constantDepth.isDepthWriteEnabled = true
+            constantDepth.frontFaceStencil = portalStencil
+            constantDepth.backFaceStencil = portalStencil
             constantDepthState = device.makeDepthStencilState(descriptor: constantDepth)!
 
             // Corner order: 0=(-1,-1), 1=(-1,+1), 2=(+1,-1), 3=(+1,+1).
@@ -615,7 +684,8 @@ nonisolated final class GaussianSplatRenderer: @unchecked Sendable {
                     device: device,
                     colorFormat: layerRenderer.configuration.colorFormat,
                     depthFormat: layerRenderer.configuration.depthFormat,
-                    sampleCount: 1
+                    stencilFormat: pipelineStencilFormat,
+                    sampleCount: pipelineSampleCount
                 )
                 activeEffects.append(effect)
             } catch {
@@ -633,10 +703,25 @@ nonisolated final class GaussianSplatRenderer: @unchecked Sendable {
 
         report(plyURL == nil ? "Streaming scene. Waiting for the first cut…" : "Parsing PLY…")
 
-        let disableAmplification = !CommandLine.arguments.contains("--amplification")
-            || CommandLine.arguments.contains("--no-amplification")
+        let disableAmplification = CommandLine.arguments.contains("--no-amplification")
             || !amplificationAvailable
-        SplatLog.write("stereo path layered-capable=\(amplificationAvailable) disabled=\(disableAmplification) foveation=\(layerRenderer.configuration.isFoveationEnabled) layout=\(layerRenderer.configuration.layout)")
+            || (layerRenderer.configuration.layout != .layered
+                && !CommandLine.arguments.contains("--amplification"))
+        SplatLog.write("stereo path layered-capable=\(amplificationAvailable) disabled=\(disableAmplification) foveation=\(layerRenderer.configuration.isFoveationEnabled) layout=\(layerRenderer.configuration.layout) portalStencilFmt=\(portalStencilFormat.rawValue) portalSamples=\(pipelineSampleCount) usesPortalMask=\(usesPortalMask)")
+
+        // Per-frame residency sets for the layered/portal path, mirroring the
+        // Apple Compositor Services template and the minimal probe.
+        var frameResidencySets: [MTLResidencySet] = []
+        #if !targetEnvironment(simulator)
+        if layerRenderer.configuration.layout == .layered {
+            let residencyDescriptor = MTLResidencySetDescriptor()
+            residencyDescriptor.initialCapacity = 2
+            frameResidencySets = (0..<3).compactMap { _ in
+                try? device.makeResidencySet(descriptor: residencyDescriptor)
+            }
+        }
+        #endif
+        var frameResidencyIndex = 0
         var lastStatusTime: CFTimeInterval = 0
         var lastUserBudget = Self.launchBudgetOverride ?? settings.currentBudget()
         var lastBudget = lastUserBudget
@@ -668,8 +753,16 @@ nonisolated final class GaussianSplatRenderer: @unchecked Sendable {
         )
 
         while layerRenderer.state != .invalidated && !shouldStop {
+            if layerRenderer.state == .paused {
+                layerRenderer.waitUntilRunning()
+                continue
+            }
             autoreleasepool {
                 guard let frame = layerRenderer.queryNextFrame() else { return }
+                guard endFrameEvent.wait(
+                    untilSignaledValue: committedFrameIndex - UInt64(maxBuffersInFlight),
+                    timeoutMS: 10000
+                ) else { return }
                 frame.startUpdate()
                 frame.endUpdate()
 
@@ -679,7 +772,7 @@ nonisolated final class GaussianSplatRenderer: @unchecked Sendable {
                     waitAccumMS += (CACurrentMediaTime() - waitStart) * 1000
                 }
 
-                frame.startSubmission()
+                guard let commandBuffer = queue.makeCommandBuffer() else { return }
                 let drawables: [LayerRenderer.Drawable]
                 if #available(visionOS 26.0, *) {
                     drawables = frame.queryDrawables()
@@ -692,9 +785,16 @@ nonisolated final class GaussianSplatRenderer: @unchecked Sendable {
                     return
                 }
 
-                guard let commandBuffer = queue.makeCommandBuffer() else {
-                    frame.endSubmission()
-                    return
+                frame.startSubmission()
+
+                var frameResidencySet: MTLResidencySet?
+                if !frameResidencySets.isEmpty {
+                    frameResidencyIndex = (frameResidencyIndex + 1) % frameResidencySets.count
+                    let set = frameResidencySets[frameResidencyIndex]
+                    set.removeAllAllocations()
+                    set.commit()
+                    commandBuffer.useResidencySet(set)
+                    frameResidencySet = set
                 }
 
                 // Compositor Services expects the predicted ARKit device anchor
@@ -722,6 +822,19 @@ nonisolated final class GaussianSplatRenderer: @unchecked Sendable {
                     return
                 }
 
+                if baseSceneModel == nil, let eyeHeight = settings.currentFixedEyeHeight() {
+                    let model = simd_float4x4(
+                        translation: SIMD3<Float>(0, -eyeHeight, 0)
+                    )
+                    baseSceneModel = model
+                    navigationPivot = SIMD3(
+                        head.columns.3.x, head.columns.3.y, head.columns.3.z
+                    )
+                    navigation.setScale(1)
+                    SplatLog.write(
+                        "scene placement fixedInterior eyeHeight=\(eyeHeight)"
+                    )
+                }
                 if baseSceneModel == nil, source.isReady {
                     let center = source.placementCenter
                     let extent = source.placementExtent
@@ -827,28 +940,48 @@ nonisolated final class GaussianSplatRenderer: @unchecked Sendable {
                     forwardDirection: horizontalForward
                 )
                 if navigation.consumeRecenter(), source.isReady {
-                    let center = source.placementCenter
-                    let extent = source.placementExtent
-                    let floorY = source.placementFloorY
-                    let recentered = SplatStreamer.placementModel(
-                        head: head,
-                        center: center,
-                        extent: extent,
-                        floorY: floorY,
-                        walkIn: extent > 4
-                    )
-                    baseSceneModel = recentered
-                    navigationPivot = SIMD3(
-                        head.columns.3.x,
-                        head.columns.3.y,
-                        head.columns.3.z
-                    )
-                    navigation.reset()
-                    navigationOffset = .zero
-                    SplatLog.write("recentered scene in front of the current head")
+                    if let eyeHeight = settings.currentFixedEyeHeight() {
+                        baseSceneModel = simd_float4x4(
+                            translation: SIMD3<Float>(0, -eyeHeight, 0)
+                        )
+                        navigationPivot = SIMD3(
+                            head.columns.3.x,
+                            head.columns.3.y,
+                            head.columns.3.z
+                        )
+                        navigation.reset()
+                        navigationOffset = .zero
+                        SplatLog.write("recentered fixed interior scene")
+                    } else {
+                        let center = source.placementCenter
+                        let extent = source.placementExtent
+                        let floorY = source.placementFloorY
+                        let recentered = SplatStreamer.placementModel(
+                            head: head,
+                            center: center,
+                            extent: extent,
+                            floorY: floorY,
+                            walkIn: extent > 4
+                        )
+                        baseSceneModel = recentered
+                        navigationPivot = SIMD3(
+                            head.columns.3.x,
+                            head.columns.3.y,
+                            head.columns.3.z
+                        )
+                        navigation.reset()
+                        navigationOffset = .zero
+                        SplatLog.write("recentered scene in front of the current head")
+                    }
                 }
 
-                if let baseSceneModel {
+                if let eyeHeight = settings.currentFixedEyeHeight() {
+                    let model = simd_float4x4(
+                        translation: SIMD3<Float>(0, -eyeHeight, 0)
+                    )
+                    sceneModel = model
+                    source.setSceneModel(model)
+                } else if let baseSceneModel {
                     let scale = navigation.currentScale()
                     // Forward/back translates the scene opposite the virtual
                     // heading. Left/right yaws it about the fixed placement
@@ -944,7 +1077,8 @@ nonisolated final class GaussianSplatRenderer: @unchecked Sendable {
                     || (depthTexture?.arrayLength ?? 1) >= views.count
                 let usesLayered = layerRenderer.configuration.layout == .layered
                     && !disableAmplification
-                    && views.count == 2
+                    && views.count >= 1
+                    && views.count == layerRenderer.properties.viewCount
                     && sharedTexture
                     && firstColor.arrayLength >= views.count
                     && depthCoversViews
@@ -1086,42 +1220,141 @@ nonisolated final class GaussianSplatRenderer: @unchecked Sendable {
                     ))
                 }
 
+                var retainedPortalStencilTexture: MTLTexture?
+                var retainedPortalContext: LayerRenderer.Drawable.RenderContext?
+                var retainedMSAAColor: MTLTexture?
+                var retainedMSAADepth: MTLTexture?
+                var retainedMSAAStencil: MTLTexture?
                 if usesLayered {
-                    if !activeEffects.isEmpty, !loggedLayeredEffectSkip {
-                        loggedLayeredEffectSkip = true
-                        SplatLog.write("effect draw passes skipped: layered layout is not supported")
+                    let portalStencilValue: UInt8 = 200
+                    let portalContext: LayerRenderer.Drawable.RenderContext? = usesPortalMask
+                        ? drawable.addRenderContext(commandBuffer: commandBuffer)
+                        : nil
+                    retainedPortalContext = portalContext
+                    let useMSAA = usesPortalMask && pipelineSampleCount > 1
+                    func makeMSAA(_ pixelFormat: MTLPixelFormat) -> MTLTexture? {
+                        let descriptor = MTLTextureDescriptor()
+                        descriptor.textureType = .type2DMultisampleArray
+                        descriptor.pixelFormat = pixelFormat
+                        descriptor.width = firstColor.width
+                        descriptor.height = firstColor.height
+                        descriptor.arrayLength = views.count
+                        descriptor.sampleCount = pipelineSampleCount
+                        descriptor.mipmapLevelCount = 1
+                        descriptor.usage = [.renderTarget]
+                        descriptor.storageMode = .memoryless
+                        return device.makeTexture(descriptor: descriptor)
+                    }
+                    if useMSAA {
+                        retainedMSAAColor = makeMSAA(layerRenderer.configuration.colorFormat)
+                        retainedMSAADepth = makeMSAA(layerRenderer.configuration.depthFormat)
+                        retainedMSAAStencil = makeMSAA(portalStencilFormat)
                     }
                     let pass = MTLRenderPassDescriptor()
-                    pass.colorAttachments[0].texture = firstColor
+                    if let msaaColor = retainedMSAAColor {
+                        pass.colorAttachments[0].texture = msaaColor
+                        pass.colorAttachments[0].resolveTexture = firstColor
+                        pass.colorAttachments[0].storeAction = .multisampleResolve
+                    } else {
+                        pass.colorAttachments[0].texture = firstColor
+                        pass.colorAttachments[0].storeAction = .store
+                    }
                     pass.colorAttachments[0].loadAction = .clear
-                    pass.colorAttachments[0].storeAction = .store
                     pass.colorAttachments[0].clearColor = MTLClearColor(
-                        red: 0.0, green: 0.0, blue: 0.0, alpha: 1
+                        red: 0.0,
+                        green: 0.0,
+                        blue: 0.0,
+                        alpha: 1.0
                     )
                     if let depthTexture {
-                        pass.depthAttachment.texture = depthTexture
+                        if let msaaDepth = retainedMSAADepth {
+                            pass.depthAttachment.texture = msaaDepth
+                            pass.depthAttachment.resolveTexture = depthTexture
+                            pass.depthAttachment.storeAction = .multisampleResolve
+                        } else {
+                            pass.depthAttachment.texture = depthTexture
+                            pass.depthAttachment.storeAction = .store
+                        }
                         pass.depthAttachment.loadAction = .clear
-                        pass.depthAttachment.storeAction = .store
                         pass.depthAttachment.clearDepth = 0.0
+                    }
+                    if usesPortalMask {
+                        let stencilTexture: MTLTexture?
+                        if let msaaStencil = retainedMSAAStencil {
+                            stencilTexture = msaaStencil
+                        } else if portalStencilFormat == .stencil8 {
+                            if let existing = portalStencilTextures[drawable.target],
+                               existing.width == firstColor.width,
+                               existing.height == firstColor.height,
+                               existing.arrayLength == views.count {
+                                stencilTexture = existing
+                            } else {
+                                let descriptor = MTLTextureDescriptor()
+                                descriptor.textureType = .type2DArray
+                                descriptor.pixelFormat = portalStencilFormat
+                                descriptor.width = firstColor.width
+                                descriptor.height = firstColor.height
+                                descriptor.arrayLength = views.count
+                                descriptor.mipmapLevelCount = 1
+                                descriptor.usage = [.renderTarget]
+                                descriptor.storageMode = .private
+                                let created = device.makeTexture(descriptor: descriptor)
+                                if let created {
+                                    portalStencilTextures[drawable.target] = created
+                                }
+                                stencilTexture = created
+                            }
+                        } else {
+                            stencilTexture = depthTexture
+                        }
+                        retainedPortalStencilTexture = stencilTexture
+                        pass.stencilAttachment.texture = stencilTexture
+                        pass.stencilAttachment.loadAction = .clear
+                        pass.stencilAttachment.clearStencil = 0
+                        pass.stencilAttachment.storeAction = (useMSAA || portalStencilFormat != .stencil8)
+                            ? .dontCare
+                            : .store
                     }
                     pass.rasterizationRateMap = rateMap
                     pass.renderTargetArrayLength = views.count
 
+                    if let frameResidencySet {
+                        var allocations: [any MTLAllocation] = [firstColor]
+                        if let depthTexture { allocations.append(depthTexture) }
+                        if let stencil = retainedPortalStencilTexture,
+                           stencil.pixelFormat == portalStencilFormat,
+                           stencil.storageMode != .memoryless {
+                            allocations.append(stencil)
+                        }
+                        frameResidencySet.addAllocations(allocations)
+                        frameResidencySet.commit()
+                    }
+
                     if let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: pass) {
+                        if let portalContext {
+                            portalContext.drawMaskOnStencilAttachment(
+                                commandEncoder: encoder,
+                                value: portalStencilValue
+                            )
+                            encoder.setStencilReferenceValue(UInt32(portalStencilValue))
+                        }
                         encoder.setViewports(views.map(\.textureMap.viewport))
-                        // The vertex shaders emit [[viewport_array_index]] and
-                        // [[render_target_array_index]] directly from
-                        // amplification_id, so the mapping offsets stay zero.
-                        var mappings = views.map { _ in
-                            MTLVertexAmplificationViewMapping(
-                                viewportArrayIndexOffset: 0,
-                                renderTargetArrayIndexOffset: 0
+                        // Match the Apple progressive template: the vertex
+                        // shaders select per-eye uniforms with amplification_id
+                        // and let the amplification view mapping route each
+                        // pass to its own viewport / render-target slice.
+                        if views.count > 1 {
+                            var mappings = (0..<views.count).map {
+                                MTLVertexAmplificationViewMapping(
+                                    viewportArrayIndexOffset: UInt32($0),
+                                    renderTargetArrayIndexOffset: UInt32($0)
+                                )
+                            }
+                            encoder.setVertexAmplificationCount(
+                                views.count,
+                                viewMappings: &mappings
                             )
                         }
-                        encoder.setVertexAmplificationCount(
-                            views.count,
-                            viewMappings: &mappings
-                        )
 
                         if drawDepthPlane, let constantDepthPipeline {
                             encodeDepthPlane(
@@ -1129,6 +1362,12 @@ nonisolated final class GaussianSplatRenderer: @unchecked Sendable {
                                 pipeline: constantDepthPipeline,
                                 state: constantDepthState,
                                 depths: planeDepths
+                            )
+                        }
+                        for effect in activeEffects where effect.placement == .background {
+                            effect.encodeLayeredDraw(
+                                encoder: encoder,
+                                eyes: eyeContexts
                             )
                         }
 
@@ -1140,6 +1379,12 @@ nonisolated final class GaussianSplatRenderer: @unchecked Sendable {
                             depthState: splatDepthState,
                             quadIndexBuffer: quadIndexBuffer
                         )
+                        for effect in activeEffects where effect.placement == .foreground {
+                            effect.encodeLayeredDraw(
+                                encoder: encoder,
+                                eyes: eyeContexts
+                            )
+                        }
 
                         encodeHUD(
                             encoder: encoder,
@@ -1148,7 +1393,13 @@ nonisolated final class GaussianSplatRenderer: @unchecked Sendable {
                             depthState: depthWriteState,
                             device: device
                         )
-                        encoder.endEncoding()
+                        if let portalContext {
+                            portalContext.endEncoding(commandEncoder: encoder)
+                        } else {
+                            encoder.endEncoding()
+                        }
+                    } else if usesPortalMask {
+                        SplatLog.write("portal pass encoder failed (nil)")
                     }
                 } else {
                     for (index, view) in views.enumerated() {
@@ -1313,15 +1564,28 @@ nonisolated final class GaussianSplatRenderer: @unchecked Sendable {
                 // rewritten while the GPU still reads it; the frame also
                 // retains every referenced chunk buffer.
                 let retainedFrame = current
+                let retainedStencil = retainedPortalStencilTexture
+                let retainedContext = retainedPortalContext
+                let retainedMSAA = (retainedMSAAColor, retainedMSAADepth, retainedMSAAStencil)
                 commandBuffer.addCompletedHandler { completed in
+                    if completed.status == .error {
+                        SplatLog.write(
+                            "command buffer error: \(String(describing: completed.error))"
+                        )
+                    }
                     SplatStats.shared.recordGPU(
                         ms: max(0, completed.gpuEndTime - completed.gpuStartTime) * 1000
                     )
                     _ = retainedFrame
+                    _ = retainedStencil
+                    _ = retainedContext
+                    _ = retainedMSAA
                 }
 
                 // Compositor Services requires a present event for the drawable
                 // immediately before the command buffer is committed.
+                committedFrameIndex += 1
+                commandBuffer.encodeSignalEvent(endFrameEvent, value: committedFrameIndex)
                 drawable.encodePresent(commandBuffer: commandBuffer)
                 commandBuffer.commit()
                 frame.endSubmission()
