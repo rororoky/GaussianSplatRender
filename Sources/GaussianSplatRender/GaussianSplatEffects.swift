@@ -297,8 +297,9 @@ public protocol GaussianSplatEffect: AnyObject {
     /// renderer has set the pass and viewport. Set your own pipeline, depth
     /// state, resources and buffers; do not call `endEncoding`.
     ///
-    /// Effects are currently drawn only in the dedicated two-pass layout. In
-    /// the opt-in layered amplification layout they are skipped.
+    /// The dedicated two-pass layout calls this once per eye. The layered
+    /// (progressive or opt-in amplification) layout calls
+    /// `encodeLayeredDraw(encoder:eyes:)` instead.
     func encodeDraw(
         encoder: MTLRenderCommandEncoder,
         eye: GaussianSplatEyeContext
