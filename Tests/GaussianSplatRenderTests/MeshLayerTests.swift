@@ -233,7 +233,8 @@ private func assertThrowsMeshLayerError(
 final class MeshLayerFormatTests: XCTestCase {
     func testFormatConstants() {
         XCTAssertEqual(GaussianSplatMeshLayer.magic, "GMSL")
-        XCTAssertEqual(GaussianSplatMeshLayer.formatVersion, 1)
+        XCTAssertEqual(GaussianSplatMeshLayer.formatVersion, 2)
+        XCTAssertEqual(GaussianSplatMeshLayer.supportedVersions, [1, 2])
         XCTAssertEqual(GaussianSplatMeshLayer.fileExtension, "gmsl")
         XCTAssertEqual(GaussianSplatMeshMaterialFlags.unlit.rawValue, 1 << 0)
         XCTAssertEqual(GaussianSplatMeshMaterialFlags.emissive.rawValue, 1 << 1)
@@ -434,7 +435,7 @@ final class MeshLayerValidationTests: XCTestCase {
     }
 
     func testUnsupportedVersionRejected() {
-        for version: UInt16 in [0, 2, 99] {
+        for version: UInt16 in [0, 3, 99] {
             var fixture = minimalFixture()
             fixture.version = version
             assertThrowsMeshError(try GaussianSplatMeshLayer.load(data: fixture.encoded())) { error in
@@ -946,4 +947,434 @@ final class MeshLayerLoadingTests: XCTestCase {
         )
     }
 
+}
+
+// MARK: - Independent GMSL v2 fixture writer and decode/validation tests
+
+private struct MeshV2Fixture {
+    struct Vertex {
+        var position: (Float, Float, Float)
+        var normal: (Float, Float, Float)
+        var uv: (Float, Float)
+        var color: (UInt8, UInt8, UInt8, UInt8)
+        var style: (UInt8, UInt8, UInt8, UInt8)
+    }
+
+    struct Submesh {
+        var indexOffset: UInt32
+        var indexCount: UInt32
+        var materialIndex: UInt32
+    }
+
+    struct Style {
+        var flags: UInt16 = 0x0F
+        var reserved: UInt16 = 0
+        var thresholdLow: Float = 0.35
+        var thresholdHigh: Float = 0.65
+        var shadow: (Float, Float, Float, Float) = (0.55, 0.62, 0.85, 1)
+        var mid: (Float, Float, Float, Float) = (0.80, 0.84, 1.0, 1)
+        var lit: (Float, Float, Float, Float) = (1.05, 1.0, 0.95, 1)
+        var rimColor: (Float, Float, Float, Float) = (0.4, 0.8, 1.0, 1)
+        var rimParams: (Float, Float, Float, Float) = (0.35, 3.0, 0, 0)
+        var alphaCutoff: Float = 0.5
+        var wind: (Float, Float, Float, Float) = (0.04, 1.5, 1.8, 0.2)
+    }
+
+    struct Material {
+        var flags: UInt16 = 0x1
+        var reserved: UInt16 = 0
+        var color: (Float, Float, Float, Float) = (1, 1, 1, 1)
+        var textureIndex: Int32 = 0
+        var scroll: (Float, Float)? = (0.01, -0.02)
+        var style: Style = Style()
+    }
+
+    struct Texture {
+        var path: String
+        var wrapFlags: UInt16 = 1
+    }
+
+    var version: UInt16 = 2
+    var flagsOverride: UInt16?
+    var vertices: [Vertex] = []
+    var indices: [UInt32] = []
+    var submeshes: [Submesh] = []
+    var materials: [Material] = []
+    var textures: [Texture] = []
+    var trailing: [UInt8] = []
+
+    func encoded() -> Data {
+        var data = Data()
+        data.append(contentsOf: Array("GMSL".utf8))
+        appendU16(&data, version)
+        var flags: UInt16 = 1 << 0
+        if materials.contains(where: { $0.scroll != nil }) { flags |= 1 << 1 }
+        appendU16(&data, flagsOverride ?? flags)
+        appendU32(&data, UInt32(vertices.count))
+        appendU32(&data, UInt32(indices.count))
+        appendU32(&data, UInt32(materials.count))
+        appendU32(&data, UInt32(textures.count))
+        appendU32(&data, UInt32(submeshes.count))
+
+        for vertex in vertices {
+            appendF32(&data, vertex.position.0)
+            appendF32(&data, vertex.position.1)
+            appendF32(&data, vertex.position.2)
+            appendF32(&data, vertex.normal.0)
+            appendF32(&data, vertex.normal.1)
+            appendF32(&data, vertex.normal.2)
+            appendF32(&data, vertex.uv.0)
+            appendF32(&data, vertex.uv.1)
+            data.append(contentsOf: [
+                vertex.color.0, vertex.color.1, vertex.color.2, vertex.color.3,
+                vertex.style.0, vertex.style.1, vertex.style.2, vertex.style.3,
+            ])
+        }
+        for index in indices { appendU32(&data, index) }
+        for submesh in submeshes {
+            appendU32(&data, submesh.indexOffset)
+            appendU32(&data, submesh.indexCount)
+            appendU32(&data, submesh.materialIndex)
+        }
+        let writeScroll = (flagsOverride ?? flags) & 2 != 0
+        for material in materials {
+            appendU16(&data, material.flags)
+            appendU16(&data, material.reserved)
+            appendF32(&data, material.color.0)
+            appendF32(&data, material.color.1)
+            appendF32(&data, material.color.2)
+            appendF32(&data, material.color.3)
+            appendU32(&data, UInt32(bitPattern: material.textureIndex))
+            if writeScroll {
+                let scroll = material.scroll ?? (0, 0)
+                appendF32(&data, scroll.0)
+                appendF32(&data, scroll.1)
+            }
+            let style = material.style
+            appendU16(&data, style.flags)
+            appendU16(&data, style.reserved)
+            appendF32(&data, style.thresholdLow)
+            appendF32(&data, style.thresholdHigh)
+            for component in [
+                style.shadow.0, style.shadow.1, style.shadow.2, style.shadow.3,
+                style.mid.0, style.mid.1, style.mid.2, style.mid.3,
+                style.lit.0, style.lit.1, style.lit.2, style.lit.3,
+                style.rimColor.0, style.rimColor.1, style.rimColor.2, style.rimColor.3,
+                style.rimParams.0, style.rimParams.1, style.rimParams.2, style.rimParams.3,
+            ] {
+                appendF32(&data, component)
+            }
+            appendF32(&data, style.alphaCutoff)
+            for component in [style.wind.0, style.wind.1, style.wind.2, style.wind.3] {
+                appendF32(&data, component)
+            }
+        }
+        for texture in textures {
+            let bytes = Array(texture.path.utf8)
+            appendU16(&data, UInt16(bytes.count))
+            data.append(contentsOf: bytes)
+            appendU16(&data, texture.wrapFlags)
+        }
+        data.append(contentsOf: trailing)
+        return data
+    }
+}
+
+private func fullV2Fixture() -> MeshV2Fixture {
+    var fixture = MeshV2Fixture()
+    fixture.vertices = [
+        .init(position: (-1, 0, 2), normal: (0, 1, 0), uv: (0, 0),
+              color: (255, 128, 64, 200), style: (0, 128, 255, 64)),
+        .init(position: (3, 2, -4), normal: (0, 0, 1), uv: (1, 0),
+              color: (255, 255, 255, 255), style: (255, 0, 128, 192)),
+        .init(position: (0.5, -1.5, 0.25), normal: (1, 0, 0), uv: (0.25, 0.75),
+              color: (40, 80, 120, 255), style: (128, 128, 128, 128)),
+    ]
+    fixture.indices = [0, 1, 2]
+    fixture.submeshes = [.init(indexOffset: 0, indexCount: 3, materialIndex: 0)]
+    fixture.materials = [.init()]
+    fixture.textures = [.init(path: "env/leaves.png", wrapFlags: 1)]
+    return fixture
+}
+
+private func assertV2Throws(
+    _ fixture: MeshV2Fixture,
+    file: StaticString = #filePath,
+    line: UInt = #line,
+    _ check: (GaussianSplatMeshLayerError) -> Void
+) {
+    assertThrowsMeshError(
+        try GaussianSplatMeshLayer.load(data: fixture.encoded()),
+        file: file,
+        line: line,
+        check
+    )
+}
+
+final class MeshLayerV2FormatTests: XCTestCase {
+    func testDecodesV2FullStylizedAsset() throws {
+        let layer = try GaussianSplatMeshLayer.load(data: fullV2Fixture().encoded())
+        XCTAssertEqual(layer.version, 2)
+        XCTAssertEqual(layer.versionDescription, "GMSL v2")
+        XCTAssertTrue(layer.hasVertexColors)
+        XCTAssertTrue(layer.hasVertexNormals)
+        XCTAssertTrue(layer.hasStylizedMaterials)
+        XCTAssertNil(layer.vertexSway)
+        XCTAssertEqual(layer.vertices.count, 3)
+        XCTAssertEqual(layer.vertices[0].normal, SIMD3(0, 1, 0))
+        XCTAssertEqual(layer.vertices[1].normal, SIMD3(0, 0, 1))
+        XCTAssertEqual(layer.vertices[0].style, SIMD4(0, 128.0 / 255, 1, 64.0 / 255))
+        XCTAssertEqual(layer.vertices[0].color?.x ?? -1, 1, accuracy: 1e-6)
+
+        let material = try XCTUnwrap(layer.materials.first)
+        let style = try XCTUnwrap(material.style)
+        XCTAssertTrue(style.isCelEnabled)
+        XCTAssertTrue(style.isRimEnabled)
+        XCTAssertTrue(style.usesAlphaTest)
+        XCTAssertTrue(style.usesWind)
+        XCTAssertEqual(style.celThresholds, SIMD2(0.35, 0.65))
+        XCTAssertEqual(style.celShadowColor, SIMD3(0.55, 0.62, 0.85))
+        XCTAssertEqual(style.celMidColor, SIMD3(0.80, 0.84, 1.0))
+        XCTAssertEqual(style.celLitColor, SIMD3(1.05, 1.0, 0.95))
+        XCTAssertEqual(style.rimColor, SIMD3(0.4, 0.8, 1.0))
+        XCTAssertEqual(style.rimStrength, 0.35, accuracy: 1e-6)
+        XCTAssertEqual(style.rimPower, 3.0, accuracy: 1e-6)
+        XCTAssertEqual(style.alphaCutoff, 0.5, accuracy: 1e-6)
+        XCTAssertEqual(style.windAmplitude, 0.04, accuracy: 1e-6)
+        XCTAssertEqual(style.windFrequency, 1.5, accuracy: 1e-6)
+        XCTAssertEqual(style.windSpeed, 1.8, accuracy: 1e-6)
+        XCTAssertEqual(style.windPhase, 0.2, accuracy: 1e-6)
+        XCTAssertEqual(material.uvScrollVelocity, SIMD2(0.01, -0.02))
+        XCTAssertEqual(layer.textures.first?.path, "env/leaves.png")
+    }
+
+    func testV2TruncatedAtEveryPrefixIsRejected() {
+        let full = fullV2Fixture().encoded()
+        for length in 0..<full.count {
+            do {
+                _ = try GaussianSplatMeshLayer.load(data: Data(full.prefix(length)))
+                XCTFail("v2 prefix \(length) should be rejected")
+            } catch let error as GaussianSplatMeshLayerError {
+                guard case .truncated = error else {
+                    XCTFail("v2 prefix \(length) gave \(error), expected truncated")
+                    continue
+                }
+            } catch {
+                XCTFail("v2 prefix \(length) unexpected error: \(error)")
+            }
+        }
+        XCTAssertNoThrow(try GaussianSplatMeshLayer.load(data: full))
+    }
+
+    func testV2RejectsInvalidHeaderFlagsAndNormals() {
+        var missingColorsFlag = fullV2Fixture()
+        missingColorsFlag.flagsOverride = 2
+        assertV2Throws(missingColorsFlag) { error in
+            guard case .invalidData = error else {
+                return XCTFail("Expected invalidData, got \(error)")
+            }
+        }
+
+        var swayFlag = fullV2Fixture()
+        swayFlag.flagsOverride = 0x5
+        assertV2Throws(swayFlag) { error in
+            guard case .invalidData = error else {
+                return XCTFail("Expected invalidData, got \(error)")
+            }
+        }
+
+        var zeroNormal = fullV2Fixture()
+        zeroNormal.vertices[0].normal = (0, 0, 0)
+        assertV2Throws(zeroNormal) { error in
+            guard case .invalidData = error else {
+                return XCTFail("Expected invalidData, got \(error)")
+            }
+        }
+
+        var nanNormal = fullV2Fixture()
+        nanNormal.vertices[1].normal = (.nan, 0, 1)
+        assertV2Throws(nanNormal) { error in
+            guard case .invalidData = error else {
+                return XCTFail("Expected invalidData, got \(error)")
+            }
+        }
+    }
+
+    func testV2RejectsInvalidStyleFields() {
+        var badFlags = fullV2Fixture()
+        badFlags.materials[0].style.flags = 1 << 4
+        assertV2Throws(badFlags) { error in
+            guard case .invalidData = error else {
+                return XCTFail("Expected invalidData, got \(error)")
+            }
+        }
+
+        var badReserved = fullV2Fixture()
+        badReserved.materials[0].style.reserved = 1
+        assertV2Throws(badReserved) { error in
+            guard case .invalidData = error else {
+                return XCTFail("Expected invalidData, got \(error)")
+            }
+        }
+
+        var badThresholds = fullV2Fixture()
+        badThresholds.materials[0].style.thresholdLow = 0.7
+        badThresholds.materials[0].style.thresholdHigh = 0.6
+        assertV2Throws(badThresholds) { error in
+            guard case .invalidData = error else {
+                return XCTFail("Expected invalidData, got \(error)")
+            }
+        }
+
+        var badCutoff = fullV2Fixture()
+        badCutoff.materials[0].style.alphaCutoff = 1.5
+        assertV2Throws(badCutoff) { error in
+            guard case .invalidData = error else {
+                return XCTFail("Expected invalidData, got \(error)")
+            }
+        }
+
+        var badRim = fullV2Fixture()
+        badRim.materials[0].style.rimParams.0 = -1
+        assertV2Throws(badRim) { error in
+            guard case .invalidData = error else {
+                return XCTFail("Expected invalidData, got \(error)")
+            }
+        }
+
+        var badWind = fullV2Fixture()
+        badWind.materials[0].style.wind.0 = -0.1
+        assertV2Throws(badWind) { error in
+            guard case .invalidData = error else {
+                return XCTFail("Expected invalidData, got \(error)")
+            }
+        }
+
+        var alphaTestBlend = fullV2Fixture()
+        alphaTestBlend.materials[0].flags = 0x9 // unlit + alpha blend
+        assertV2Throws(alphaTestBlend) { error in
+            guard case .invalidData = error else {
+                return XCTFail("Expected invalidData, got \(error)")
+            }
+        }
+    }
+
+    func testV2RejectsTrailingBytes() {
+        var fixture = fullV2Fixture()
+        fixture.trailing = [0]
+        assertV2Throws(fixture) { error in
+            guard case .invalidData(let message) = error else {
+                return XCTFail("Expected invalidData, got \(error)")
+            }
+            XCTAssertTrue(message.lowercased().contains("trailing"))
+        }
+    }
+
+    func testV2StyleFlagsDecodeIndependently() throws {
+        for bit in 0..<4 {
+            var fixture = fullV2Fixture()
+            fixture.materials[0].style.flags = 1 << UInt16(bit)
+            let layer = try GaussianSplatMeshLayer.load(data: fixture.encoded())
+            let style = try XCTUnwrap(layer.materials.first?.style)
+            XCTAssertEqual(style.isCelEnabled, bit == 0)
+            XCTAssertEqual(style.isRimEnabled, bit == 1)
+            XCTAssertEqual(style.usesAlphaTest, bit == 2)
+            XCTAssertEqual(style.usesWind, bit == 3)
+        }
+    }
+
+    func testMeshStyleConfigurationValidatesLightDirection() {
+        let normalized = GaussianSplatMeshStyleConfiguration(
+            lightDirection: SIMD3(0, 3, 0)
+        ).validated()
+        XCTAssertEqual(normalized.lightDirection, SIMD3(0, 1, 0))
+
+        for bad in [
+            SIMD3<Float>(0, 0, 0),
+            SIMD3<Float>(.nan, 1, 0),
+            SIMD3<Float>(.infinity, 1, 0),
+        ] {
+            let config = GaussianSplatMeshStyleConfiguration(lightDirection: bad).validated()
+            XCTAssertEqual(config.lightDirection, GaussianSplatMeshStyleConfiguration.defaultLightDirection)
+        }
+
+        var configuration = GaussianSplatRenderConfiguration()
+        configuration.meshStyle.lightDirection = SIMD3(0, 2, 0)
+        XCTAssertEqual(
+            configuration.validated().meshStyle.lightDirection,
+            SIMD3(0, 1, 0)
+        )
+    }
+
+    func testStylizedMeshUniformLayoutStrides() throws {
+        XCTAssertEqual(GaussianMeshGPUFormat.stylizedVertexStride, 80)
+        XCTAssertEqual(GaussianMeshGPUFormat.stylizedUniformsStride, 176)
+        XCTAssertEqual(GaussianMeshGPUFormat.stylizedUniformsArrayStride, 352)
+        XCTAssertEqual(GaussianMeshGPUFormat.styleMaterialUniformsStride, 176)
+        try GaussianMeshGPUFormat.validateLayout()
+    }
+
+    func testDefaultMeshStyleLightDirectionIsUnitLengthAndStable() {
+        let direction = GaussianSplatMeshStyleConfiguration.defaultLightDirection
+        XCTAssertEqual(simd_length(direction), 1.0, accuracy: 1e-5)
+        let validated = GaussianSplatMeshStyleConfiguration(
+            lightDirection: direction
+        ).validated().lightDirection
+        XCTAssertEqual(simd_length(validated), 1.0, accuracy: 1e-5)
+        XCTAssertEqual(validated.x, direction.x, accuracy: 1e-5)
+        XCTAssertEqual(validated.y, direction.y, accuracy: 1e-5)
+        XCTAssertEqual(validated.z, direction.z, accuracy: 1e-5)
+    }
+
+    func testStylizedShaderUsesWorldPositionForWindPhase() throws {
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let shader = try String(
+            contentsOf: repoRoot.appendingPathComponent("Sources/GaussianSplatRender/GaussianSplatShaders.metal"),
+            encoding: .utf8
+        )
+        let vertexStart = try XCTUnwrap(shader.range(of: "vertex MeshStylizedVaryings meshLayerStylizedVertex"))
+        let fragmentStart = try XCTUnwrap(shader.range(of: "fragment float4 meshLayerStylizedFragment"))
+        let vertexBlock = String(shader[vertexStart.lowerBound..<fragmentStart.lowerBound])
+        let worldPositionPattern = try NSRegularExpression(
+            pattern: #"u\.worldModel\s*\*\s*float4\(\s*v\.position\s*,\s*1\.0\s*\)"#
+        )
+        let vertexRange = NSRange(vertexBlock.startIndex..<vertexBlock.endIndex, in: vertexBlock)
+        XCTAssertNotNil(worldPositionPattern.firstMatch(in: vertexBlock, range: vertexRange),
+                        "wind phase must evaluate the world-space vertex position")
+        XCTAssertFalse(vertexBlock.contains("(v.position.x + v.position.z) * material.windParams.y"),
+                       "wind phase must not use pre-transform local XZ")
+        let formatDoc = try String(
+            contentsOf: repoRoot.appendingPathComponent("docs/mesh-layer-format.md"),
+            encoding: .utf8
+        )
+        XCTAssertTrue(formatDoc.contains("world-position phase") || formatDoc.contains("world position"))
+        XCTAssertFalse(formatDoc.contains("All GMSL\n  environment surfaces are expected to be unlit/emissive in this iteration"))
+    }
+
+    func testPackageDocsDescribeStylizedShaderAndV2Layouts() throws {
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let readme = try String(contentsOf: repoRoot.appendingPathComponent("README.md"), encoding: .utf8)
+        for needle in ["v1/v2 binary", "stylized", "80-byte", "176-byte", "0.6 API line"] {
+            XCTAssertTrue(readme.contains(needle), "README missing \(needle)")
+        }
+        let layerDoc = try String(
+            contentsOf: repoRoot.appendingPathComponent("docs/mesh-layer-format.md"),
+            encoding: .utf8
+        )
+        for needle in ["GMSL v1/v2", "v2 stylized", "alpha-test", "world-position phase"] {
+            XCTAssertTrue(layerDoc.contains(needle), "mesh-layer-format missing \(needle)")
+        }
+        let api = try String(
+            contentsOf: repoRoot.appendingPathComponent("Sources/GaussianSplatRender/Public/GaussianSplatMeshLayer.swift"),
+            encoding: .utf8
+        )
+        XCTAssertFalse(api.contains("the current renderer always uses unlit shading"))
+        XCTAssertTrue(api.contains("GMSL v2") || api.contains("v2 stylized"))
+    }
 }

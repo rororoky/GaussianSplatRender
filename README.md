@@ -7,7 +7,7 @@ injection and shaders, so it can be upgraded without changing the app modules
 that consume it.
 
 - Location: `~/Development/GaussianSplatRender`
-- Version: `0.5.0`
+- Version: `0.6.0`
 - The app project references it as the local package `../GaussianSplatRender`.
 
 Supported scene formats today:
@@ -22,24 +22,27 @@ the renderer loop.
 
 ## Mesh layer assets
 
-Generic environment mesh layers load from the versioned `GMSL` v1 binary
+Generic environment mesh layers load from the versioned `GMSL` v1/v2 binary
 (`.gmsl`, documented in [`docs/mesh-layer-format.md`](docs/mesh-layer-format.md)):
 
 ```swift
 let layer = try GaussianSplatMeshLayer.load(from: assetURL, textureBaseURL: resourceRoot)
-// layer.vertices, .indices, .submeshes, .materials, .textures, .vertexSway, .bounds
+// layer.version, .vertices, .indices, .submeshes, .materials, .textures, .vertexSway, .bounds
 ```
 
-The format carries positions, UVs, optional linear RGBA vertex colors,
-triangle indices, contiguous multi-material submeshes, a material table
+v1 carries positions, UVs, optional linear RGBA vertex colors, triangle
+indices, contiguous multi-material submeshes, a material table
 (`unlit`, `emissive`/HDR, `additive`, `alpha` flags with linear RGBA color and
 optional UV scroll), a relative-path texture table with wrap modes, and
-optional vertex-sway parameters. Malformed, truncated, unsupported-version or
-bad-reference inputs throw typed `GaussianSplatMeshLayerError` values. Texture
-paths are resolved relative to `textureBaseURL` with symlink resolution and
-root-containment validation; `.gmsl` files larger than
-`GaussianSplatMeshLayer.maximumFileSizeBytes` (512 MiB) are rejected before
-reading.
+optional vertex-sway parameters. v2 adds a vertex normal + style weights and a
+112-byte stylized material record (`cel` three-tone ramp, `rim`, `alpha-test`
+cutout, deterministic vertex `wind`) selected automatically by the built-in
+stylized mesh shader; v1 layers keep their original unlit path. Malformed,
+truncated, unsupported-version or bad-reference inputs throw typed
+`GaussianSplatMeshLayerError` values. Texture paths are resolved relative to
+`textureBaseURL` with symlink resolution and root-containment validation;
+`.gmsl` files larger than `GaussianSplatMeshLayer.maximumFileSizeBytes`
+(512 MiB) are rejected before reading.
 
 ### Staged mesh rendering
 
@@ -89,17 +92,23 @@ try session.setMeshLayers([foregroundLayer, backgroundLayer, emissiveProp])
   Mesh layers are double-sided (`cullMode = .none`) and draw with the portal
   stencil compare-equal depth state without writing depth, so the constant
   depth proxy stays intact in both the direct and offscreen post scene passes.
-- **Materials:** output is unlit linear
-  `texture (sRGB -> linear) * vertex color * material color`. `alpha` is
-  `texture.a * vertex.a * material.a`. Opaque output forces destination alpha
-  to `1`; `alpha` writes premultiplied `(rgb * alpha, alpha)` with standard
-  alpha blending; `additive` writes premultiplied `(rgb * alpha, alpha)` with
-  RGB source factor one / destination one and leaves destination alpha
-  unchanged (so alpha scales additive RGB). `additive` + `alpha` is rejected
-  by the decoder. `unlit` is validated and reserved for future lit materials;
-  current shading is always unlit. RGB above `1.0` linear is passed through
-  untouched for HDR emissive elements into HDR targets (`RGBA16Float` on
-  device; simulator's native LDR color format clamps as expected).
+- **Materials:** base colour is linear
+  `texture (sRGB -> linear) * vertex color * material color`; `alpha` is
+  `texture.a * vertex.a * material.a`. GMSL v1 outputs this base colour unlit
+  (`opaque` forces destination alpha to `1`; `alpha` writes premultiplied
+  `(rgb * alpha, alpha)` with standard alpha blending; `additive` writes
+  premultiplied `(rgb * alpha, alpha)` with RGB source factor one / destination
+  one and leaves destination alpha unchanged so alpha scales additive RGB;
+  `additive` + `alpha` is rejected by the decoder). `unlit` is validated and
+  reserved for v1 compatibility. GMSL v2 materials keep the baked base colour
+  and use the built-in stylized shader: cel shading from one scene key light
+  (`GaussianSplatRenderConfiguration.meshStyle.lightDirection`, scene-local
+  unit vector toward the light), per-vertex spherical/weighted normals, rim
+  light, alpha-test discard (no blending; mutually exclusive with alpha/
+  additive), and low-amplitude vertex wind gated by Mesh animation time. RGB
+  above `1.0` linear is passed through untouched for HDR emissive elements
+  into HDR targets (`RGBA16Float` on device; simulator's native LDR color
+  format clamps as expected).
 - **Animation:** only configured parameters animate. Per-material
   `uvScrollVelocity` offsets UVs by `velocity * frameTime`; layer
   `vertexSway` offsets local XZ by
@@ -111,9 +120,10 @@ try session.setMeshLayers([foregroundLayer, backgroundLayer, emissiveProp])
   configuration snapshot every frame, so live
   `session.updateConfiguration { $0.meshAnimation.isEnabled = false }` works.
   When disabled, every Mesh layer receives a frozen animation time of `0`
-  (UV scroll stops, vertex sway evaluates its static `t = 0` pose and an
-  emissive pulse freezes at its phase). Splats, effects, post-processing and
-  HUD keep their own animation time and are unaffected.
+  (UV scroll stops, v1 vertex sway evaluates its static `t = 0` pose, v2 wind
+  returns to its authored rest pose and an emissive pulse freezes at its
+  phase). Splats, effects, post-processing and HUD keep their own animation
+  time and are unaffected.
 - **Emissive pulse:** optional per-registration
   `GaussianSplatMeshEmissivePulse` applies only to materials carrying the
   `.emissive` flag. Linear RGB is multiplied by
@@ -264,7 +274,10 @@ A convenience initializer keeps the common
 `validated()` centralizes bounds: detail budget `1...2_000_000`, Gaussian
 standard deviation `1.5...2.8284271`, render quality `0.3...1.0`, fixed
 interior eye height `0...5`. `meshAnimation` defaults to enabled; disable it
-to freeze Mesh-layer animation at time `0`.
+to freeze Mesh-layer animation at time `0`. `meshStyle`
+(`GaussianSplatMeshStyleConfiguration`) holds the validated scene-local key
+light direction for GMSL v2 stylized materials; non-finite/zero vectors fall
+back to the default cool key direction.
 
 The package does **not** read `CommandLine.arguments`. App launch/debug flags
 (`--detail-budget`, `--adaptive`, `--frustum-cull`, `--sort-view-depth`,
@@ -470,9 +483,13 @@ they now also produce scene-depth split counts through the shared publisher.
 inside the package resource bundle. The renderer loads it with
 `device.makeDefaultLibrary(bundle: Bundle.module)`. GPU structs are validated
 against their Metal layout at resource creation (`SplatGPU` 36 bytes,
-`ChunkedSplatIndex` 8 bytes, `GPUChunkInfo` 32 bytes). Mesh GPU structs are
-validated the same way: vertex 48 bytes, per-eye uniforms 96 bytes (array 192
-bytes) and material uniforms 48 bytes (`color`, `uvScroll`, `emissivePulse`).
+`ChunkedSplatIndex` 8 bytes, `GPUChunkInfo` 32 bytes). Legacy GMSL v1 Mesh GPU
+structs are validated the same way: vertex 48 bytes, per-eye uniforms 96 bytes
+(array 192 bytes) and material uniforms 48 bytes (`color`, `uvScroll`,
+`emissivePulse`). GMSL v2 stylized Mesh structs add an 80-byte vertex, 176-byte
+per-eye uniforms (array 352 bytes; model/world matrices, camera world, light
+direction and gated time) and 176-byte style material uniform (`color`,
+`uvScroll`, `emissivePulse`, flags, cel thresholds/colours, rim, wind).
 
 ## Performance and adaptive quality
 
@@ -551,7 +568,7 @@ with `package`-level visibility and is not required in app imports.
 - Keep `GaussianSplatScene`, `GaussianSplatRenderConfiguration`,
   `GaussianSplatSession` (`load`/`apply`/`updateConfiguration`/`setEffects`),
   `GaussianSplatCompositorContent`, `GaussianSplatEffect` and
-  `GaussianSplatViewerModel` source-compatible within the 0.5 API line.
+  `GaussianSplatViewerModel` source-compatible within the 0.6 API line.
 - Renderer internals (RAD/PLY decoders, streamer, sort, placement solver,
   encoder, shaders) can change freely behind those types.
 - The current verified device behavior is the constant-depth-proxy baseline;

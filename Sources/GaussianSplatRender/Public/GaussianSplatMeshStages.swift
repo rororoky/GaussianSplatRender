@@ -6,7 +6,7 @@
 
    backgroundMesh -> subjectSplat -> foregroundMesh -> overlay -> hud
 
- Mesh layers are generic environment assets (GMSL v1) placed in the
+ Mesh layers are generic environment assets (GMSL v1/v2) placed in the
  background or foreground mesh stage. Existing `GaussianSplatEffect` layers
  keep their background/foreground/sceneDepth placement relative to the splat
  pass and overlays/HUD. The package does not assign any theme-specific names

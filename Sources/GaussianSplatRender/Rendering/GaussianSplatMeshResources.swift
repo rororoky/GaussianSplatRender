@@ -48,11 +48,60 @@ struct GaussianMeshMaterialUniforms {
     var emissivePulse: SIMD4<Float>
 }
 
+// MARK: GMSL v2 stylized Mesh GPU layouts (keep in sync with Metal)
+
+struct GaussianMeshStylizedGPUVertex {
+    var position: SIMD3<Float>
+    var normal: SIMD3<Float>
+    var uv: SIMD2<Float>
+    var color: SIMD4<Float>
+    var style: SIMD4<Float>
+}
+
+struct GaussianMeshStylizedUniforms {
+    var viewProjectionModel: simd_float4x4
+    var worldModel: simd_float4x4
+    var cameraWorld: SIMD4<Float>
+    /// xyz: scene/world-space key-light direction toward the light, w: 0.
+    var lightDirection: SIMD4<Float>
+    /// x: gated frame time in seconds.
+    var timeParams: SIMD4<Float>
+}
+
+struct GaussianMeshStylizedUniformsArray {
+    var eye0: GaussianMeshStylizedUniforms
+    var eye1: GaussianMeshStylizedUniforms
+}
+
+struct GaussianMeshStyleMaterialUniforms {
+    var color: SIMD4<Float>
+    /// xy: scroll offset; z: 1 when output is premultiplied; w: unused.
+    var uvScroll: SIMD4<Float>
+    /// x: pulse amplitude; y: pulse phase angle; z: 1 for emissive; w: unused.
+    var emissivePulse: SIMD4<Float>
+    /// x: cel enabled; y: rim enabled; z: alpha-test enabled; w: wind enabled.
+    var flags: SIMD4<Float>
+    /// x: cel threshold low; y: cel threshold high; z: alpha cutoff; w: unused.
+    var celParams: SIMD4<Float>
+    var celShadow: SIMD4<Float>
+    var celMid: SIMD4<Float>
+    var celLit: SIMD4<Float>
+    var rimColor: SIMD4<Float>
+    /// x: rim strength; y: rim power; z/w unused.
+    var rimParams: SIMD4<Float>
+    /// x amplitude; y frequency rad/m; z speed rad/s; w phase rad.
+    var windParams: SIMD4<Float>
+}
+
 enum GaussianMeshGPUFormat {
     static let vertexStride = 48
     static let uniformsStride = 96
     static let uniformsArrayStride = 192
     static let materialUniformsStride = 48
+    static let stylizedVertexStride = 80
+    static let stylizedUniformsStride = 176
+    static let stylizedUniformsArrayStride = 352
+    static let styleMaterialUniformsStride = 176
 
     static func validateLayout() throws {
         guard MemoryLayout<GaussianMeshGPUVertex>.stride == vertexStride,
@@ -61,6 +110,14 @@ enum GaussianMeshGPUFormat {
               MemoryLayout<GaussianMeshMaterialUniforms>.stride == materialUniformsStride else {
             throw GaussianSplatRenderError.metalInitializationFailed(
                 "mesh GPU struct layout mismatch: vertex=\(MemoryLayout<GaussianMeshGPUVertex>.stride) uniforms=\(MemoryLayout<GaussianMeshUniforms>.stride) array=\(MemoryLayout<GaussianMeshUniformsArray>.stride) material=\(MemoryLayout<GaussianMeshMaterialUniforms>.stride)"
+            )
+        }
+        guard MemoryLayout<GaussianMeshStylizedGPUVertex>.stride == stylizedVertexStride,
+              MemoryLayout<GaussianMeshStylizedUniforms>.stride == stylizedUniformsStride,
+              MemoryLayout<GaussianMeshStylizedUniformsArray>.stride == stylizedUniformsArrayStride,
+              MemoryLayout<GaussianMeshStyleMaterialUniforms>.stride == styleMaterialUniformsStride else {
+            throw GaussianSplatRenderError.metalInitializationFailed(
+                "stylized mesh GPU struct layout mismatch: vertex=\(MemoryLayout<GaussianMeshStylizedGPUVertex>.stride) uniforms=\(MemoryLayout<GaussianMeshStylizedUniforms>.stride) array=\(MemoryLayout<GaussianMeshStylizedUniformsArray>.stride) material=\(MemoryLayout<GaussianMeshStyleMaterialUniforms>.stride)"
             )
         }
     }
@@ -84,6 +141,7 @@ final class GaussianMeshSubmeshDraw {
     let scrollVelocity: SIMD2<Float>
     let premultiplied: Bool
     let isEmissive: Bool
+    let style: GaussianSplatMeshMaterialStyle?
 
     init(
         indexOffset: Int,
@@ -94,7 +152,8 @@ final class GaussianMeshSubmeshDraw {
         color: SIMD4<Float>,
         scrollVelocity: SIMD2<Float>,
         premultiplied: Bool,
-        isEmissive: Bool
+        isEmissive: Bool,
+        style: GaussianSplatMeshMaterialStyle? = nil
     ) {
         self.indexOffset = indexOffset
         self.indexCount = indexCount
@@ -105,6 +164,7 @@ final class GaussianMeshSubmeshDraw {
         self.scrollVelocity = scrollVelocity
         self.premultiplied = premultiplied
         self.isEmissive = isEmissive
+        self.style = style
     }
 }
 
@@ -117,6 +177,7 @@ final class GaussianMeshLayerGPU {
     let submeshes: [GaussianMeshSubmeshDraw]
     let sway: GaussianSplatMeshVertexSway?
     let emissivePulse: GaussianSplatMeshEmissivePulse?
+    let isStylized: Bool
 
     init(
         name: String,
@@ -126,7 +187,8 @@ final class GaussianMeshLayerGPU {
         indexBuffer: MTLBuffer,
         submeshes: [GaussianMeshSubmeshDraw],
         sway: GaussianSplatMeshVertexSway?,
-        emissivePulse: GaussianSplatMeshEmissivePulse?
+        emissivePulse: GaussianSplatMeshEmissivePulse?,
+        isStylized: Bool
     ) {
         self.name = name
         self.stage = stage
@@ -136,6 +198,7 @@ final class GaussianMeshLayerGPU {
         self.submeshes = submeshes
         self.sway = sway
         self.emissivePulse = emissivePulse
+        self.isStylized = isStylized
     }
 }
 
@@ -201,17 +264,30 @@ final class GaussianSplatMeshResources {
             return nil
         }
         guard let vertexFunction = library.makeFunction(name: "meshLayerVertex"),
-              let fragmentFunction = library.makeFunction(name: "meshLayerFragment") else {
+              let fragmentFunction = library.makeFunction(name: "meshLayerFragment"),
+              let stylizedVertexFunction = library.makeFunction(name: "meshLayerStylizedVertex"),
+              let stylizedFragmentFunction = library.makeFunction(name: "meshLayerStylizedFragment") else {
             report("mesh shader functions not found")
             return nil
         }
 
         let pipelines: [GaussianMeshBlendMode: MTLRenderPipelineState]
+        let stylizedPipelines: [GaussianMeshBlendMode: MTLRenderPipelineState]
         do {
             pipelines = try makePipelines(
                 device: device,
                 vertexFunction: vertexFunction,
                 fragmentFunction: fragmentFunction,
+                colorFormat: colorFormat,
+                depthFormat: depthFormat,
+                stencilFormat: stencilFormat,
+                sampleCount: sampleCount,
+                maxVertexAmplificationCount: maxVertexAmplificationCount
+            )
+            stylizedPipelines = try makePipelines(
+                device: device,
+                vertexFunction: stylizedVertexFunction,
+                fragmentFunction: stylizedFragmentFunction,
                 colorFormat: colorFormat,
                 depthFormat: depthFormat,
                 stencilFormat: stencilFormat,
@@ -231,6 +307,7 @@ final class GaussianSplatMeshResources {
 
         var allocations: [any MTLAllocation] = []
         allocations.append(contentsOf: pipelines.values.map { $0 as any MTLAllocation })
+        allocations.append(contentsOf: stylizedPipelines.values.map { $0 as any MTLAllocation })
         allocations.append(whiteTexture)
 
         let loader = MTKTextureLoader(device: device)
@@ -244,6 +321,7 @@ final class GaussianSplatMeshResources {
                     device: device,
                     loader: loader,
                     pipelines: pipelines,
+                    stylizedPipelines: stylizedPipelines,
                     whiteTexture: whiteTexture,
                     whiteSampler: whiteSampler
                 )
@@ -335,6 +413,23 @@ final class GaussianSplatMeshResources {
         return result
     }
 
+    private static func makeVertexBuffer<Vertex>(
+        _ vertices: [Vertex],
+        device: MTLDevice
+    ) throws -> MTLBuffer {
+        guard !vertices.isEmpty,
+              let buffer = device.makeBuffer(
+                  bytes: vertices,
+                  length: vertices.count * MemoryLayout<Vertex>.stride,
+                  options: .storageModeShared
+              ) else {
+            throw GaussianSplatRenderError.metalInitializationFailed(
+                "vertex buffer allocation failed"
+            )
+        }
+        return buffer
+    }
+
     private struct BuiltLayer {
         let layer: GaussianMeshLayerGPU
         let textures: [MTLTexture]
@@ -345,25 +440,36 @@ final class GaussianSplatMeshResources {
         device: MTLDevice,
         loader: MTKTextureLoader,
         pipelines: [GaussianMeshBlendMode: MTLRenderPipelineState],
+        stylizedPipelines: [GaussianMeshBlendMode: MTLRenderPipelineState],
         whiteTexture: MTLTexture,
         whiteSampler: MTLSamplerState
     ) throws -> BuiltLayer {
         let layer = registration.layer
-        let vertices = layer.vertices.map { vertex in
-            GaussianMeshGPUVertex(
-                position: vertex.position,
-                uv: vertex.uv,
-                color: vertex.color ?? SIMD4<Float>(1, 1, 1, 1)
+        let isStylized = layer.version >= 2
+        let vertexBuffer: MTLBuffer
+        if isStylized {
+            vertexBuffer = try Self.makeVertexBuffer(
+                layer.vertices.map { vertex in
+                    GaussianMeshStylizedGPUVertex(
+                        position: vertex.position,
+                        normal: vertex.normal ?? SIMD3<Float>(0, 1, 0),
+                        uv: vertex.uv,
+                        color: vertex.color ?? SIMD4<Float>(1, 1, 1, 1),
+                        style: vertex.style ?? SIMD4<Float>(0, 1, 1, 0.5)
+                    )
+                },
+                device: device
             )
-        }
-        guard !vertices.isEmpty,
-              let vertexBuffer = device.makeBuffer(
-                  bytes: vertices,
-                  length: vertices.count * MemoryLayout<GaussianMeshGPUVertex>.stride,
-                  options: .storageModeShared
-              ) else {
-            throw GaussianSplatRenderError.metalInitializationFailed(
-                "vertex buffer allocation failed"
+        } else {
+            vertexBuffer = try Self.makeVertexBuffer(
+                layer.vertices.map { vertex in
+                    GaussianMeshGPUVertex(
+                        position: vertex.position,
+                        uv: vertex.uv,
+                        color: vertex.color ?? SIMD4<Float>(1, 1, 1, 1)
+                    )
+                },
+                device: device
             )
         }
         guard !layer.indices.isEmpty,
@@ -442,7 +548,8 @@ final class GaussianSplatMeshResources {
             } else {
                 mode = .opaque
             }
-            guard let pipeline = pipelines[mode] else {
+            let pipelineTable = isStylized ? stylizedPipelines : pipelines
+            guard let pipeline = pipelineTable[mode] else {
                 throw GaussianSplatRenderError.metalInitializationFailed(
                     "pipeline missing for blend mode \(mode)"
                 )
@@ -468,7 +575,8 @@ final class GaussianSplatMeshResources {
                 color: material.color,
                 scrollVelocity: material.uvScrollVelocity ?? .zero,
                 premultiplied: mode != .opaque,
-                isEmissive: material.flags.contains(.emissive)
+                isEmissive: material.flags.contains(.emissive),
+                style: material.style
             ))
         }
         guard !submeshes.isEmpty else {
@@ -486,7 +594,8 @@ final class GaussianSplatMeshResources {
                 indexBuffer: indexBuffer,
                 submeshes: submeshes,
                 sway: layer.vertexSway,
-                emissivePulse: registration.emissivePulse?.validated()
+                emissivePulse: registration.emissivePulse?.validated(),
+                isStylized: isStylized
             ),
             textures: textures
         )
