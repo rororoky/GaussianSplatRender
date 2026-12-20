@@ -9,7 +9,7 @@
 - **改渲染编排、公共 API、Effect、GPU 热路径、并发/输入安全，或做结构重构前**：读 [`CODING_STANDARDS.md`](CODING_STANDARDS.md)（评审也按它检查）；模块布局与公开接口契约见 `README.md` 的 Module layout / Public interface / Upgrade contract。
 - **构建、单元测试、App Release 校验、完成定义、文档与提交**：读 [`docs/agents/verification.md`](docs/agents/verification.md)。
 - **GMSL Mesh 层二进制格式/生成契约**：`docs/mesh-layer-format.md`。
-- **项目文档**：`README.md`、`docs/`，以及 Obsidian `~/Documents/Notes/Obsidian/Projects/Metal Gaussian Splatting Render.md`（evergreen，不写日期流水账）。
+- **项目文档**：`README.md`、`docs/`，以及 Obsidian Vault `~/Documents/Notes/Obsidian/`（本包笔记：`Projects/Metal Gaussian Splatting Render.md` 及受影响的 Theory 笔记）。**代码合并（merge）后必须在同一次任务内更新对应 Obsidian 文档并同步 `Home.md` 索引，未更新视为未完成。** 用 vault 工具维护，保持 evergreen：只沉淀可复用知识、操作方法与工具，不写一次性/试验性数据或流水账；Projects 记录具体项目的实现方法、代码结构与整体架构，Theory 记录可复用的领域通用知识（数学、图形学、visionOS、Metal 等）；复杂概念配 SVG；笔记间维护 `相关笔记` 双向链接。
 
 ## 硬边界
 
