@@ -1227,13 +1227,13 @@ final class GaussianSplatFrameEncoder {
         _ layer: GaussianMeshLayerGPU,
         encoder: MTLRenderCommandEncoder,
         depthState: MTLDepthStencilState,
-        bindMaterial: (GaussianMeshSubmeshDraw, MTLRenderCommandEncoder) -> Void
+        bindMaterial: (GaussianMeshSubmeshDraw) -> Void
     ) {
         for submesh in layer.submeshes {
             encoder.setRenderPipelineState(submesh.pipeline)
             encoder.setDepthStencilState(depthState)
             encoder.setCullMode(.none)
-            bindMaterial(submesh, encoder)
+            bindMaterial(submesh)
             encoder.setFragmentTexture(submesh.texture, index: 0)
             encoder.setFragmentSamplerState(submesh.sampler, index: 0)
             encoder.drawIndexedPrimitives(
@@ -1264,7 +1264,7 @@ final class GaussianSplatFrameEncoder {
             time: time
         )
         let pulseAmplitude = layer.emissivePulse?.amplitude ?? 0
-        drawMeshSubmeshes(layer, encoder: encoder, depthState: depthState) { submesh, encoder in
+        drawMeshSubmeshes(layer, encoder: encoder, depthState: depthState) { submesh in
             let style = submesh.style ?? GaussianSplatMeshMaterialStyle()
             var material = GaussianMeshStyleMaterialUniforms(
                 color: submesh.color,
@@ -1365,7 +1365,7 @@ final class GaussianSplatFrameEncoder {
             time: time
         )
         let pulseAmplitude = layer.emissivePulse?.amplitude ?? 0
-        drawMeshSubmeshes(layer, encoder: encoder, depthState: depthState) { submesh, encoder in
+        drawMeshSubmeshes(layer, encoder: encoder, depthState: depthState) { submesh in
             var material = GaussianMeshMaterialUniforms(
                 color: submesh.color,
                 uvScroll: SIMD4<Float>(

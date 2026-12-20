@@ -1316,11 +1316,14 @@ final class MeshLayerV2FormatTests: XCTestCase {
 
     func testDefaultMeshStyleLightDirectionIsUnitLengthAndStable() {
         let direction = GaussianSplatMeshStyleConfiguration.defaultLightDirection
-        XCTAssertEqual(simd_length(direction), 1.0, accuracy: 1e-4)
-        XCTAssertEqual(
-            GaussianSplatMeshStyleConfiguration(lightDirection: direction).validated().lightDirection,
-            direction
-        )
+        XCTAssertEqual(simd_length(direction), 1.0, accuracy: 1e-5)
+        let validated = GaussianSplatMeshStyleConfiguration(
+            lightDirection: direction
+        ).validated().lightDirection
+        XCTAssertEqual(simd_length(validated), 1.0, accuracy: 1e-5)
+        XCTAssertEqual(validated.x, direction.x, accuracy: 1e-5)
+        XCTAssertEqual(validated.y, direction.y, accuracy: 1e-5)
+        XCTAssertEqual(validated.z, direction.z, accuracy: 1e-5)
     }
 
     func testStylizedShaderUsesWorldPositionForWindPhase() throws {
@@ -1335,8 +1338,12 @@ final class MeshLayerV2FormatTests: XCTestCase {
         let vertexStart = try XCTUnwrap(shader.range(of: "vertex MeshStylizedVaryings meshLayerStylizedVertex"))
         let fragmentStart = try XCTUnwrap(shader.range(of: "fragment float4 meshLayerStylizedFragment"))
         let vertexBlock = String(shader[vertexStart.lowerBound..<fragmentStart.lowerBound])
-        XCTAssertTrue(vertexBlock.contains("u.worldModel * float4(v.position, 1.0)"),
-                      "wind phase must evaluate the world-space vertex position")
+        let worldPositionPattern = try NSRegularExpression(
+            pattern: #"u\.worldModel\s*\*\s*float4\(\s*v\.position\s*,\s*1\.0\s*\)"#
+        )
+        let vertexRange = NSRange(vertexBlock.startIndex..<vertexBlock.endIndex, in: vertexBlock)
+        XCTAssertNotNil(worldPositionPattern.firstMatch(in: vertexBlock, range: vertexRange),
+                        "wind phase must evaluate the world-space vertex position")
         XCTAssertFalse(vertexBlock.contains("(v.position.x + v.position.z) * material.windParams.y"),
                        "wind phase must not use pre-transform local XZ")
         let formatDoc = try String(

@@ -395,10 +395,6 @@ public struct GaussianSplatMeshStyleConfiguration: Sendable, Equatable {
                 lightDirection: Self.defaultLightDirection
             )
         }
-        let length = simd_length(vector)
-        if abs(length - 1.0) <= 1e-4 {
-            return GaussianSplatMeshStyleConfiguration(lightDirection: vector)
-        }
         return GaussianSplatMeshStyleConfiguration(
             lightDirection: simd_normalize(vector)
         )
