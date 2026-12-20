@@ -551,6 +551,26 @@ vertex MeshVaryings meshLayerVertex(
     return out;
 }
 
+inline float3 meshLayerApplyEmissivePulse(float3 rgb, float4 emissivePulse) {
+    if (emissivePulse.z > 0.5 && emissivePulse.x > 0.0) {
+        // Emissive/HDR breathing: RGB only, before premultiplication, bounded
+        // to >= 0 with amplitude clamped to 0...1. Alpha/blending unchanged.
+        float pulse = max(
+            1.0 + emissivePulse.x * sin(emissivePulse.y),
+            0.0
+        );
+        rgb *= pulse;
+    }
+    return rgb;
+}
+
+inline float4 meshLayerBlendOutput(float3 rgb, float alpha, float premultiplyFlag) {
+    if (premultiplyFlag > 0.5) {
+        return float4(rgb * alpha, alpha);
+    }
+    return float4(rgb, 1.0);
+}
+
 fragment float4 meshLayerFragment(
     MeshVaryings in [[stage_in]],
     constant MeshMaterialUniforms &material [[buffer(0)]],
@@ -558,21 +578,12 @@ fragment float4 meshLayerFragment(
     sampler baseColorSampler [[sampler(0)]]
 ) {
     float4 texel = baseColorTexture.sample(baseColorSampler, in.uv);
-    float3 rgb = material.color.rgb * in.color.rgb * texel.rgb;
-    if (material.emissivePulse.z > 0.5 && material.emissivePulse.x > 0.0) {
-        // Emissive/HDR breathing: RGB only, before premultiplication, bounded
-        // to >= 0 with amplitude clamped to 0...1. Alpha/blending unchanged.
-        float pulse = max(
-            1.0 + material.emissivePulse.x * sin(material.emissivePulse.y),
-            0.0
-        );
-        rgb *= pulse;
-    }
+    float3 rgb = meshLayerApplyEmissivePulse(
+        material.color.rgb * in.color.rgb * texel.rgb,
+        material.emissivePulse
+    );
     float alpha = clamp(material.color.a * in.color.a * texel.a, 0.0, 1.0);
-    if (material.uvScroll.z > 0.5) {
-        return float4(rgb * alpha, alpha);
-    }
-    return float4(rgb, 1.0);
+    return meshLayerBlendOutput(rgb, alpha, material.uvScroll.z);
 }
 
 // MARK: - GMSL v2 stylized Mesh environment layers
@@ -639,7 +650,11 @@ vertex MeshStylizedVaryings meshLayerStylizedVertex(
     if (material.flags.w > 0.5 && material.windParams.x > 0.0) {
         float weight = clamp(v.style.x, 0.0, 1.0);
         if (weight > 0.0) {
-            float spatial = (v.position.x + v.position.z) * material.windParams.y
+            // Phase comes from the authored world-space rest position so
+            // layers sharing a runtime frame stay spatially coherent after
+            // scene alignment transforms.
+            float4 restWorld = u.worldModel * float4(v.position, 1.0);
+            float spatial = (restWorld.x + restWorld.z) * material.windParams.y
                 + material.windParams.w;
             float rest = sin(spatial);
             float wave = sin(u.timeParams.x * material.windParams.z + spatial) - rest;
@@ -669,14 +684,10 @@ fragment float4 meshLayerStylizedFragment(
     sampler baseColorSampler [[sampler(0)]]
 ) {
     float4 texel = baseColorTexture.sample(baseColorSampler, in.uv);
-    float3 rgb = material.color.rgb * in.color.rgb * texel.rgb;
-    if (material.emissivePulse.z > 0.5 && material.emissivePulse.x > 0.0) {
-        float pulse = max(
-            1.0 + material.emissivePulse.x * sin(material.emissivePulse.y),
-            0.0
-        );
-        rgb *= pulse;
-    }
+    float3 rgb = meshLayerApplyEmissivePulse(
+        material.color.rgb * in.color.rgb * texel.rgb,
+        material.emissivePulse
+    );
     float alpha = clamp(material.color.a * in.color.a * texel.a, 0.0, 1.0);
     if (material.flags.z > 0.5 && alpha < material.celParams.z) {
         discard_fragment();
@@ -699,10 +710,7 @@ fragment float4 meshLayerStylizedFragment(
         rim *= clamp(in.style.y, 0.0, 1.0);
         rgb += material.rimColor.rgb * rim;
     }
-    if (material.uvScroll.z > 0.5) {
-        return float4(rgb * alpha, alpha);
-    }
-    return float4(rgb, 1.0);
+    return meshLayerBlendOutput(rgb, alpha, material.uvScroll.z);
 }
 
 // MARK: - Stereo post processing

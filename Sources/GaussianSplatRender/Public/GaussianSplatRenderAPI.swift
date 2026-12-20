@@ -352,10 +352,11 @@ public struct GaussianSplatPostConfiguration: Sendable, Equatable {
     }
 }
 
-/// Gates time-driven Mesh-layer animation (UV scroll, vertex sway and
-/// per-registration emissive pulse). Enabled by default, preserving the
-/// existing animated Mesh behavior. Disabling freezes every Mesh layer at
-/// time 0 (the static Gate 1 composition) without affecting splats, effects,
+/// Gates time-driven Mesh-layer animation (UV scroll, legacy v1 vertex sway,
+/// GMSL v2 vertex wind and per-registration emissive pulse). Enabled by
+/// default, preserving the existing animated Mesh behavior. Disabling freezes
+/// every Mesh layer at time 0 (the static Gate 1 composition, with v2 wind
+/// returned to its authored rest pose) without affecting splats, effects,
 /// post-processing or HUD.
 public struct GaussianSplatMeshAnimationConfiguration: Sendable, Equatable {
     /// When false, all Mesh-layer animation sees a frozen time of 0 seconds.
@@ -374,7 +375,12 @@ public struct GaussianSplatMeshAnimationConfiguration: Sendable, Equatable {
 /// the cool moon direction). Per-material cel tints, thresholds, rim and wind
 /// parameters stay in the GMSL v2 material record.
 public struct GaussianSplatMeshStyleConfiguration: Sendable, Equatable {
-    public static let defaultLightDirection = SIMD3<Float>(-0.45, 0.75, -0.48)
+    /// Unit vector matching normalize(-0.45, 0.75, -0.48).
+    public static let defaultLightDirection = SIMD3<Float>(
+        -0.4510386,
+        0.75173104,
+        -0.48110783
+    )
     public var lightDirection: SIMD3<Float>
 
     public init(lightDirection: SIMD3<Float> = GaussianSplatMeshStyleConfiguration.defaultLightDirection) {
@@ -388,6 +394,10 @@ public struct GaussianSplatMeshStyleConfiguration: Sendable, Equatable {
             return GaussianSplatMeshStyleConfiguration(
                 lightDirection: Self.defaultLightDirection
             )
+        }
+        let length = simd_length(vector)
+        if abs(length - 1.0) <= 1e-4 {
+            return GaussianSplatMeshStyleConfiguration(lightDirection: vector)
         }
         return GaussianSplatMeshStyleConfiguration(
             lightDirection: simd_normalize(vector)

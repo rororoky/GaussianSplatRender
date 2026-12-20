@@ -92,16 +92,16 @@ try session.setMeshLayers([foregroundLayer, backgroundLayer, emissiveProp])
   Mesh layers are double-sided (`cullMode = .none`) and draw with the portal
   stencil compare-equal depth state without writing depth, so the constant
   depth proxy stays intact in both the direct and offscreen post scene passes.
-- **Materials:** output is unlit linear
-  `texture (sRGB -> linear) * vertex color * material color`. `alpha` is
-  `texture.a * vertex.a * material.a`. Opaque output forces destination alpha
-  to `1`; `alpha` writes premultiplied `(rgb * alpha, alpha)` with standard
-  alpha blending; `additive` writes premultiplied `(rgb * alpha, alpha)` with
-  RGB source factor one / destination one and leaves destination alpha
-  unchanged (so alpha scales additive RGB). `additive` + `alpha` is rejected
-  by the decoder. `unlit` is validated and reserved for future lit materials;
-  current shading for v1 is always unlit. GMSL v2 materials use the built-in
-  stylized shader: cel shading from one scene key light
+- **Materials:** base colour is linear
+  `texture (sRGB -> linear) * vertex color * material color`; `alpha` is
+  `texture.a * vertex.a * material.a`. GMSL v1 outputs this base colour unlit
+  (`opaque` forces destination alpha to `1`; `alpha` writes premultiplied
+  `(rgb * alpha, alpha)` with standard alpha blending; `additive` writes
+  premultiplied `(rgb * alpha, alpha)` with RGB source factor one / destination
+  one and leaves destination alpha unchanged so alpha scales additive RGB;
+  `additive` + `alpha` is rejected by the decoder). `unlit` is validated and
+  reserved for v1 compatibility. GMSL v2 materials keep the baked base colour
+  and use the built-in stylized shader: cel shading from one scene key light
   (`GaussianSplatRenderConfiguration.meshStyle.lightDirection`, scene-local
   unit vector toward the light), per-vertex spherical/weighted normals, rim
   light, alpha-test discard (no blending; mutually exclusive with alpha/
@@ -483,9 +483,13 @@ they now also produce scene-depth split counts through the shared publisher.
 inside the package resource bundle. The renderer loads it with
 `device.makeDefaultLibrary(bundle: Bundle.module)`. GPU structs are validated
 against their Metal layout at resource creation (`SplatGPU` 36 bytes,
-`ChunkedSplatIndex` 8 bytes, `GPUChunkInfo` 32 bytes). Mesh GPU structs are
-validated the same way: vertex 48 bytes, per-eye uniforms 96 bytes (array 192
-bytes) and material uniforms 48 bytes (`color`, `uvScroll`, `emissivePulse`).
+`ChunkedSplatIndex` 8 bytes, `GPUChunkInfo` 32 bytes). Legacy GMSL v1 Mesh GPU
+structs are validated the same way: vertex 48 bytes, per-eye uniforms 96 bytes
+(array 192 bytes) and material uniforms 48 bytes (`color`, `uvScroll`,
+`emissivePulse`). GMSL v2 stylized Mesh structs add an 80-byte vertex, 176-byte
+per-eye uniforms (array 352 bytes; model/world matrices, camera world, light
+direction and gated time) and 176-byte style material uniform (`color`,
+`uvScroll`, `emissivePulse`, flags, cel thresholds/colours, rim, wind).
 
 ## Performance and adaptive quality
 
@@ -564,7 +568,7 @@ with `package`-level visibility and is not required in app imports.
 - Keep `GaussianSplatScene`, `GaussianSplatRenderConfiguration`,
   `GaussianSplatSession` (`load`/`apply`/`updateConfiguration`/`setEffects`),
   `GaussianSplatCompositorContent`, `GaussianSplatEffect` and
-  `GaussianSplatViewerModel` source-compatible within the 0.5 API line.
+  `GaussianSplatViewerModel` source-compatible within the 0.6 API line.
 - Renderer internals (RAD/PLY decoders, streamer, sort, placement solver,
   encoder, shaders) can change freely behind those types.
 - The current verified device behavior is the constant-depth-proxy baseline;

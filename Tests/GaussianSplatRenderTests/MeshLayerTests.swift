@@ -1313,4 +1313,61 @@ final class MeshLayerV2FormatTests: XCTestCase {
         XCTAssertEqual(GaussianMeshGPUFormat.styleMaterialUniformsStride, 176)
         try GaussianMeshGPUFormat.validateLayout()
     }
+
+    func testDefaultMeshStyleLightDirectionIsUnitLengthAndStable() {
+        let direction = GaussianSplatMeshStyleConfiguration.defaultLightDirection
+        XCTAssertEqual(simd_length(direction), 1.0, accuracy: 1e-4)
+        XCTAssertEqual(
+            GaussianSplatMeshStyleConfiguration(lightDirection: direction).validated().lightDirection,
+            direction
+        )
+    }
+
+    func testStylizedShaderUsesWorldPositionForWindPhase() throws {
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let shader = try String(
+            contentsOf: repoRoot.appendingPathComponent("Sources/GaussianSplatRender/GaussianSplatShaders.metal"),
+            encoding: .utf8
+        )
+        let vertexStart = try XCTUnwrap(shader.range(of: "vertex MeshStylizedVaryings meshLayerStylizedVertex"))
+        let fragmentStart = try XCTUnwrap(shader.range(of: "fragment float4 meshLayerStylizedFragment"))
+        let vertexBlock = String(shader[vertexStart.lowerBound..<fragmentStart.lowerBound])
+        XCTAssertTrue(vertexBlock.contains("u.worldModel * float4(v.position, 1.0)"),
+                      "wind phase must evaluate the world-space vertex position")
+        XCTAssertFalse(vertexBlock.contains("(v.position.x + v.position.z) * material.windParams.y"),
+                       "wind phase must not use pre-transform local XZ")
+        let formatDoc = try String(
+            contentsOf: repoRoot.appendingPathComponent("docs/mesh-layer-format.md"),
+            encoding: .utf8
+        )
+        XCTAssertTrue(formatDoc.contains("world-position phase") || formatDoc.contains("world position"))
+        XCTAssertFalse(formatDoc.contains("All GMSL\n  environment surfaces are expected to be unlit/emissive in this iteration"))
+    }
+
+    func testPackageDocsDescribeStylizedShaderAndV2Layouts() throws {
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let readme = try String(contentsOf: repoRoot.appendingPathComponent("README.md"), encoding: .utf8)
+        for needle in ["v1/v2 binary", "stylized", "80-byte", "176-byte", "0.6 API line"] {
+            XCTAssertTrue(readme.contains(needle), "README missing \(needle)")
+        }
+        let layerDoc = try String(
+            contentsOf: repoRoot.appendingPathComponent("docs/mesh-layer-format.md"),
+            encoding: .utf8
+        )
+        for needle in ["GMSL v1/v2", "v2 stylized", "alpha-test", "world-position phase"] {
+            XCTAssertTrue(layerDoc.contains(needle), "mesh-layer-format missing \(needle)")
+        }
+        let api = try String(
+            contentsOf: repoRoot.appendingPathComponent("Sources/GaussianSplatRender/Public/GaussianSplatMeshLayer.swift"),
+            encoding: .utf8
+        )
+        XCTAssertFalse(api.contains("the current renderer always uses unlit shading"))
+        XCTAssertTrue(api.contains("GMSL v2") || api.contains("v2 stylized"))
+    }
 }

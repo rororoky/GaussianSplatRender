@@ -413,6 +413,23 @@ final class GaussianSplatMeshResources {
         return result
     }
 
+    private static func makeVertexBuffer<Vertex>(
+        _ vertices: [Vertex],
+        device: MTLDevice
+    ) throws -> MTLBuffer {
+        guard !vertices.isEmpty,
+              let buffer = device.makeBuffer(
+                  bytes: vertices,
+                  length: vertices.count * MemoryLayout<Vertex>.stride,
+                  options: .storageModeShared
+              ) else {
+            throw GaussianSplatRenderError.metalInitializationFailed(
+                "vertex buffer allocation failed"
+            )
+        }
+        return buffer
+    }
+
     private struct BuiltLayer {
         let layer: GaussianMeshLayerGPU
         let textures: [MTLTexture]
@@ -431,45 +448,29 @@ final class GaussianSplatMeshResources {
         let isStylized = layer.version >= 2
         let vertexBuffer: MTLBuffer
         if isStylized {
-            let vertices = layer.vertices.map { vertex in
-                GaussianMeshStylizedGPUVertex(
-                    position: vertex.position,
-                    normal: vertex.normal ?? SIMD3<Float>(0, 1, 0),
-                    uv: vertex.uv,
-                    color: vertex.color ?? SIMD4<Float>(1, 1, 1, 1),
-                    style: vertex.style ?? SIMD4<Float>(0, 1, 1, 0.5)
-                )
-            }
-            guard !vertices.isEmpty,
-                  let buffer = device.makeBuffer(
-                      bytes: vertices,
-                      length: vertices.count * MemoryLayout<GaussianMeshStylizedGPUVertex>.stride,
-                      options: .storageModeShared
-                  ) else {
-                throw GaussianSplatRenderError.metalInitializationFailed(
-                    "vertex buffer allocation failed"
-                )
-            }
-            vertexBuffer = buffer
+            vertexBuffer = try Self.makeVertexBuffer(
+                layer.vertices.map { vertex in
+                    GaussianMeshStylizedGPUVertex(
+                        position: vertex.position,
+                        normal: vertex.normal ?? SIMD3<Float>(0, 1, 0),
+                        uv: vertex.uv,
+                        color: vertex.color ?? SIMD4<Float>(1, 1, 1, 1),
+                        style: vertex.style ?? SIMD4<Float>(0, 1, 1, 0.5)
+                    )
+                },
+                device: device
+            )
         } else {
-            let vertices = layer.vertices.map { vertex in
-                GaussianMeshGPUVertex(
-                    position: vertex.position,
-                    uv: vertex.uv,
-                    color: vertex.color ?? SIMD4<Float>(1, 1, 1, 1)
-                )
-            }
-            guard !vertices.isEmpty,
-                  let buffer = device.makeBuffer(
-                      bytes: vertices,
-                      length: vertices.count * MemoryLayout<GaussianMeshGPUVertex>.stride,
-                      options: .storageModeShared
-                  ) else {
-                throw GaussianSplatRenderError.metalInitializationFailed(
-                    "vertex buffer allocation failed"
-                )
-            }
-            vertexBuffer = buffer
+            vertexBuffer = try Self.makeVertexBuffer(
+                layer.vertices.map { vertex in
+                    GaussianMeshGPUVertex(
+                        position: vertex.position,
+                        uv: vertex.uv,
+                        color: vertex.color ?? SIMD4<Float>(1, 1, 1, 1)
+                    )
+                },
+                device: device
+            )
         }
         guard !layer.indices.isEmpty,
               let indexBuffer = device.makeBuffer(

@@ -596,7 +596,7 @@ nonisolated final class GaussianSplatRenderer: @unchecked Sendable {
                     planeDepths: planeDepths,
                     model: modelNow,
                     time: meshTime,
-                    styleLightDirection: config.meshStyle.validated().lightDirection,
+                    styleLightDirection: config.meshStyle.lightDirection,
                     post: config.post,
                     retention: retention
                 ))

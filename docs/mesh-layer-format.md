@@ -108,10 +108,12 @@ bit 1 (`hasUVScroll`) is set.
 
 Semantics:
 
-- `unlit` — shading is fully baked; the renderer multiplies texture sample,
-  vertex color and material `color` without realtime lighting. All GMSL
-  environment surfaces are expected to be unlit/emissive in this iteration;
-  the flag is validated and reserved, and current shading is always unlit.
+- `unlit` — base colours are fully baked; the renderer multiplies texture
+  sample, vertex color and material `color` without realtime PBR lighting.
+  GMSL v1 layers render through the legacy unlit path. GMSL v2 layers keep
+  pre-baked base colours but use the built-in stylized shader selected by the
+  per-material v2 style record (`cel`/`rim`/`alpha-test`/`wind`); the flag is
+  validated and reserved for v1 compatibility.
 - `emissive` — output is linear HDR color; `color` RGB components above `1.0`
   are valid and intended to feed the HDR emissive/post pipeline (bloom/glow).
   `color` RGB above `1.0` is accepted regardless of the flag so exporters can
@@ -211,7 +213,9 @@ Style rules:
 - `rim` adds `rimColor * pow(1 - clamp(dot(N, V)), rimPower) * rimStrength`
   where `V` is the per-eye camera direction; rim is vertex-masked by `style.y`.
 - `wind` displaces local XZ by
-  `amplitude * style.x * (sin(t * speed + (x + z) * frequency + phase) - sin((x + z) * frequency + phase))`.
+  `amplitude * style.x * (sin(t * speed + spatial + phase) - sin(spatial + phase))`
+  where `spatial = (worldRestX + worldRestZ) * frequency` uses the vertex's
+  world-space rest position (`worldModel * position`) for world-position phase.
   The rest term makes `t = 0` exactly the authored static pose; gated Mesh
   time (`meshAnimation.isEnabled == false`, Reduce Motion) freezes it at `t = 0`.
 - GMSL v1 layers keep their original unlit vertex/fragment path, vertex stride

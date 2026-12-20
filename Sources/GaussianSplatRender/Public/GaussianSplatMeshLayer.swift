@@ -37,7 +37,7 @@ public enum GaussianSplatMeshLayerError: Error, LocalizedError, Equatable, Senda
         case .invalidMagic(let found):
             "Invalid mesh layer magic '\(found)' (expected '\(GaussianSplatMeshLayer.magic)')"
         case .unsupportedVersion(let version):
-            "Unsupported mesh layer format version \(version) (supported: 1, 2)"
+            "Unsupported mesh layer format version \(version) (supported: \(GaussianSplatMeshLayer.supportedVersions.map(String.init).joined(separator: ", ")))"
         case .truncated(let offset, let needed, let available):
             "Truncated mesh layer data at offset \(offset): needed \(needed) bytes, \(available) available"
         case .invalidData(let detail):
@@ -83,8 +83,10 @@ public struct GaussianSplatMeshMaterialFlags: OptionSet, Sendable, Equatable, Ha
         self.rawValue = rawValue
     }
 
-    /// Pre-baked unlit shading: use texture and vertex/material color directly.
-    /// Validated and reserved; the current renderer always uses unlit shading.
+    /// GMSL v1 pre-baked unlit shading (texture and vertex/material color are
+    /// the final lighting). GMSL v2 keeps base colors pre-baked in textures but
+    /// selects the built-in stylized shader from its material style record
+    /// (cel/rim/alpha-test/wind); the flag remains validated and reserved.
     public static let unlit = GaussianSplatMeshMaterialFlags(rawValue: 1 << 0)
     /// Output linear HDR color; color components above 1.0 are valid and feed
     /// the HDR emissive/post pipeline.

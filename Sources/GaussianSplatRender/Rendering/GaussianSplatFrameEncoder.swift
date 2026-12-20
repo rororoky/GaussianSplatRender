@@ -1223,6 +1223,29 @@ final class GaussianSplatFrameEncoder {
         )
     }
 
+    private func drawMeshSubmeshes(
+        _ layer: GaussianMeshLayerGPU,
+        encoder: MTLRenderCommandEncoder,
+        depthState: MTLDepthStencilState,
+        bindMaterial: (GaussianMeshSubmeshDraw, MTLRenderCommandEncoder) -> Void
+    ) {
+        for submesh in layer.submeshes {
+            encoder.setRenderPipelineState(submesh.pipeline)
+            encoder.setDepthStencilState(depthState)
+            encoder.setCullMode(.none)
+            bindMaterial(submesh, encoder)
+            encoder.setFragmentTexture(submesh.texture, index: 0)
+            encoder.setFragmentSamplerState(submesh.sampler, index: 0)
+            encoder.drawIndexedPrimitives(
+                type: .triangle,
+                indexCount: submesh.indexCount,
+                indexType: .uint32,
+                indexBuffer: layer.indexBuffer,
+                indexBufferOffset: submesh.indexOffset * MemoryLayout<UInt32>.stride
+            )
+        }
+    }
+
     private func encodeStylizedMeshLayer(
         _ layer: GaussianMeshLayerGPU,
         encoder: MTLRenderCommandEncoder,
@@ -1241,7 +1264,7 @@ final class GaussianSplatFrameEncoder {
             time: time
         )
         let pulseAmplitude = layer.emissivePulse?.amplitude ?? 0
-        for submesh in layer.submeshes {
+        drawMeshSubmeshes(layer, encoder: encoder, depthState: depthState) { submesh, encoder in
             let style = submesh.style ?? GaussianSplatMeshMaterialStyle()
             var material = GaussianMeshStyleMaterialUniforms(
                 color: submesh.color,
@@ -1306,9 +1329,6 @@ final class GaussianSplatFrameEncoder {
                     style.windPhase
                 )
             )
-            encoder.setRenderPipelineState(submesh.pipeline)
-            encoder.setDepthStencilState(depthState)
-            encoder.setCullMode(.none)
             encoder.setVertexBytes(
                 &material,
                 length: MemoryLayout<GaussianMeshStyleMaterialUniforms>.stride,
@@ -1318,15 +1338,6 @@ final class GaussianSplatFrameEncoder {
                 &material,
                 length: MemoryLayout<GaussianMeshStyleMaterialUniforms>.stride,
                 index: 0
-            )
-            encoder.setFragmentTexture(submesh.texture, index: 0)
-            encoder.setFragmentSamplerState(submesh.sampler, index: 0)
-            encoder.drawIndexedPrimitives(
-                type: .triangle,
-                indexCount: submesh.indexCount,
-                indexType: .uint32,
-                indexBuffer: layer.indexBuffer,
-                indexBufferOffset: submesh.indexOffset * MemoryLayout<UInt32>.stride
             )
         }
     }
@@ -1354,7 +1365,7 @@ final class GaussianSplatFrameEncoder {
             time: time
         )
         let pulseAmplitude = layer.emissivePulse?.amplitude ?? 0
-        for submesh in layer.submeshes {
+        drawMeshSubmeshes(layer, encoder: encoder, depthState: depthState) { submesh, encoder in
             var material = GaussianMeshMaterialUniforms(
                 color: submesh.color,
                 uvScroll: SIMD4<Float>(
@@ -1370,9 +1381,6 @@ final class GaussianSplatFrameEncoder {
                     0
                 )
             )
-            encoder.setRenderPipelineState(submesh.pipeline)
-            encoder.setDepthStencilState(depthState)
-            encoder.setCullMode(.none)
             encoder.setVertexBytes(
                 &material,
                 length: MemoryLayout<GaussianMeshMaterialUniforms>.stride,
@@ -1382,15 +1390,6 @@ final class GaussianSplatFrameEncoder {
                 &material,
                 length: MemoryLayout<GaussianMeshMaterialUniforms>.stride,
                 index: 0
-            )
-            encoder.setFragmentTexture(submesh.texture, index: 0)
-            encoder.setFragmentSamplerState(submesh.sampler, index: 0)
-            encoder.drawIndexedPrimitives(
-                type: .triangle,
-                indexCount: submesh.indexCount,
-                indexType: .uint32,
-                indexBuffer: layer.indexBuffer,
-                indexBufferOffset: submesh.indexOffset * MemoryLayout<UInt32>.stride
             )
         }
     }
