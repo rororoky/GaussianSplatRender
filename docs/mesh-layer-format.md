@@ -1,4 +1,4 @@
-# GMSL v1 — Mesh Layer Binary Format
+# GMSL v1/v2 — Mesh Layer Binary Format
 
 `GMSL` ("Gaussian Mesh Layer") is the package's versioned, deterministic,
 lightweight runtime format for generic environment mesh layers. It is designed
@@ -11,7 +11,7 @@ let layer = try GaussianSplatMeshLayer.load(from: assetURL, textureBaseURL: reso
 
 - File extension: `.gmsl`
 - Magic: ASCII `GMSL` (`47 4D 53 4C`)
-- Version: `1` (little-endian `UInt16`)
+- Version: `1` (unlit layers) or `2` (stylized v2 layers); both are little-endian `UInt16`. See "GMSL v2 stylized extension" below.
 - Encoding: every integer is unsigned little-endian; every float is an
   IEEE-754 binary32 little-endian value. There is no padding or alignment
   between records.
@@ -34,15 +34,19 @@ Sections appear in this fixed order:
 4. Submesh table (`submeshCount` × 12 bytes)
 5. Material table (`materialCount` variable records)
 6. Texture table (`textureCount` variable records)
-7. Optional vertex sway block (16 bytes, only when header flag bit 2 is set)
+7. Optional vertex sway block (16 bytes, v1 only when header flag bit 2 is set)
+
+In v2, vertex records are fixed 40 bytes (position + normal + UV + color +
+style weights) and each material record is followed by a fixed 112-byte style
+record; the legacy sway block is not present.
 
 ## Header (28 bytes)
 
 | Offset | Size | Type | Field | Notes |
 |---:|---:|---|---|---|
 | 0 | 4 | bytes | `magic` | `"GMSL"` |
-| 4 | 2 | `u16` | `version` | must be `1`; other values return `.unsupportedVersion` |
-| 6 | 2 | `u16` | `flags` | bit 0 `hasVertexColors`, bit 1 `hasUVScroll`, bit 2 `hasVertexSway`; bits 3–15 must be 0 |
+| 4 | 2 | `u16` | `version` | `1` or `2`; other values return `.unsupportedVersion` |
+| 6 | 2 | `u16` | `flags` | bit 0 `hasVertexColors`, bit 1 `hasUVScroll`, bit 2 `hasVertexSway` (v1 only); in v2 bit 0 must be set, bit 2 and bits 3–15 must be 0 |
 | 8 | 4 | `u32` | `vertexCount` | ≥ 1 |
 | 12 | 4 | `u32` | `indexCount` | ≥ 3, multiple of 3 |
 | 16 | 4 | `u32` | `materialCount` | ≥ 1 |
@@ -159,10 +163,65 @@ regular file, otherwise loading throws `.missingTexture(path)` or
 `GaussianSplatMeshLayer.maximumFileSizeBytes` (512 MiB) are rejected with
 `.fileTooLarge(bytes:)` before reading into memory.
 
-## Optional vertex sway block
+## GMSL v2 stylized extension
 
-Present only when header flag bit 2 (`hasVertexSway`) is set, at the very end
-of the file. Four `f32` values in this order:
+`version == 2` keeps the same header, index/submesh/texture tables and blend
+flags but fixes the vertex and material layouts so the renderer can select a
+built-in stylized mesh shader without any per-asset shader injection.
+
+### v2 vertex record (40 bytes)
+
+| Offset | Size | Type | Field | Notes |
+|---:|---:|---|---|---|
+| 0 | 12 | 3 × `f32` | `position` | finite |
+| 12 | 12 | 3 × `f32` | `normal` | finite, non-zero; may be a custom/envelope normal (e.g. spherical canopy normals) |
+| 24 | 8 | 2 × `f32` | `uv` | finite |
+| 32 | 4 | 4 × `u8` | `color` | linear RGBA multiplier, normalized by `/ 255` (always present in v2) |
+| 36 | 4 | 4 × `u8` | `style` | normalized style weights `x` wind, `y` rim mask, `z` cel weight, `w` light bias (`bias = w - 0.5`) |
+
+### v2 material record
+
+The v1 material fields (`flags` u16, reserved u16, `color` 4×f32,
+`textureIndex` i32, optional UV scroll 2×f32 when header bit 1 is set) are
+followed by a fixed 112-byte style record:
+
+| Size | Type | Field | Notes |
+|---:|---|---|---|
+| 2+2 | 2 × `u16` | style flags + reserved | flags: bit0 cel, bit1 rim, bit2 alpha-test, bit3 wind; reserved must be 0 |
+| 8 | 2 × `f32` | cel thresholds | low, high; `0 <= low < high <= 1` (half-Lambert bands) |
+| 16 | 4 × `f32` | cel shadow color | linear RGB in `xyz`, alpha channel finite/unused; RGB ≥ 0 |
+| 16 | 4 × `f32` | cel mid color | linear RGB multiplier |
+| 16 | 4 × `f32` | cel lit color | linear RGB multiplier |
+| 16 | 4 × `f32` | rim color | linear RGB in `xyz`, alpha channel finite/unused |
+| 16 | 4 × `f32` | rim params | `x` strength ≥ 0, `y` power ≥ 0, `z/w` finite unused |
+| 4 | `f32` | alpha cutoff | `0...1` |
+| 16 | 4 × `f32` | wind params | amplitude (m) ≥ 0, spatial frequency (rad/m) ≥ 0, speed (rad/s), phase (rad) |
+
+Style rules:
+
+- `alpha-test` is mutually exclusive with the legacy `.alpha` / `.additive`
+  blend flags; it discards fragments with `alpha < cutoff` and otherwise writes
+  opaque output.
+- `cel` evaluates one scene key light from
+  `GaussianSplatRenderConfiguration.meshStyle.lightDirection` (scene-local
+  unit vector toward the light): `halfLambert = dot(N, L) * 0.5 + 0.5`,
+  biased by `style.w - 0.5`, split into shadow/mid/lit hard steps. The linear
+  material `color`, vertex `color` and base texture multiply first; cel tints
+  multiply the base colour; `style.z` blends cel weight, `style.y` masks rim.
+- `rim` adds `rimColor * pow(1 - clamp(dot(N, V)), rimPower) * rimStrength`
+  where `V` is the per-eye camera direction; rim is vertex-masked by `style.y`.
+- `wind` displaces local XZ by
+  `amplitude * style.x * (sin(t * speed + (x + z) * frequency + phase) - sin((x + z) * frequency + phase))`.
+  The rest term makes `t = 0` exactly the authored static pose; gated Mesh
+  time (`meshAnimation.isEnabled == false`, Reduce Motion) freezes it at `t = 0`.
+- GMSL v1 layers keep their original unlit vertex/fragment path, vertex stride
+  and optional legacy sway block unchanged. The Python offline codec also
+  accepts `version=2` via `MeshLayer(version=2, ...)`.
+
+## Optional vertex sway block (v1 only)
+
+Present only when header flag bit 2 (`hasVertexSway`) is set in a v1 file, at
+the very end of the file. Four `f32` values in this order:
 
 | Field | Notes |
 |---|---|
@@ -195,10 +254,12 @@ not GMSL v1 binary fields:
   output unchanged, and `phase == 0` gives a neutral baseline of `1.0` when
   frozen at `t = 0`.
 
-The Mesh material GPU uniform is 48 bytes (`color`, `uvScroll`, and
-`emissivePulse` with amplitude, phase angle and emissive flag) and stays in
-sync with the internal `GaussianMeshMaterialUniforms` / `MeshMaterialUniforms`
-layout validation.
+The legacy Mesh material GPU uniform is 48 bytes (`color`, `uvScroll`, and
+`emissivePulse` with amplitude, phase angle and emissive flag). GMSL v2 layers
+use the 80-byte stylized vertex, 176-byte per-eye uniform (view/model matrices,
+camera position, world light direction, gated time) and 176-byte style
+material uniform; `GaussianMeshGPUFormat.validateLayout()` checks all strides
+at setup.
 
 ## Errors
 
@@ -206,7 +267,7 @@ layout validation.
 
 - `.fileReadFailed(detail)` — file missing/unreadable at the URL seam.
 - `.invalidMagic(found)` — first four bytes are not `GMSL`.
-- `.unsupportedVersion(version)` — version is not `1`.
+- `.unsupportedVersion(version)` — version is not `1` or `2`.
 - `.truncated(offset, needed, available)` — header or any section shorter than
   declared; checked before allocating arrays.
 - `.invalidData(detail)` — reserved bits set, non-finite floats, out-of-range
@@ -275,7 +336,10 @@ partition order every run so asset checksums are reproducible.
 ## Versioning
 
 Any change to the byte layout, flag meanings or record sizes requires a new
-`version` value and a corresponding decoder update. Version 1 decoders reject
-unknown versions rather than guessing. Header/material/texture reserved bits
-are reserved for forward-compatible flag additions only within a version when
-explicitly documented; currently they must be zero.
+`version` value and a corresponding decoder update. Version 1 and 2 decoders
+reject unknown versions rather than guessing. Header/material/texture/style
+reserved bits are reserved for forward-compatible flag additions only within a
+version when explicitly documented; currently they must be zero. v1 assets
+remain readable and render through the legacy unlit mesh shader; v2 assets
+render through the built-in stylized mesh shader (`cel`/`rim`/`alpha-test`/
+`wind`) selected by material style flags.

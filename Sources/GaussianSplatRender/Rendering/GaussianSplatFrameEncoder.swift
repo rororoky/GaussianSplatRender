@@ -38,6 +38,8 @@ struct GaussianSplatFrameEncodeRequest {
     /// Effective Mesh-layer animation time in seconds (0 when Mesh animation
     /// is disabled) for UV scroll, vertex sway and emissive pulse.
     let time: Float
+    /// Validated scene-local GMSL v2 key-light direction (toward the light).
+    let styleLightDirection: SIMD3<Float>
     /// Validated lightweight post configuration for this frame.
     let post: GaussianSplatPostConfiguration
     let retention: GaussianSplatFrameRetention
@@ -1063,8 +1065,37 @@ final class GaussianSplatFrameEncoder {
         let secondEye = request.eyeContexts.count > 1
             ? request.eyeContexts[1]
             : firstEye
+        let lightDirection = worldSpaceLightDirection(request)
         for layer in layers {
             let worldTransform = request.model * layer.transform
+            if layer.isStylized {
+                var uniforms = GaussianMeshStylizedUniformsArray(
+                    eye0: makeStylizedMeshUniforms(
+                        layer: layer,
+                        worldTransform: worldTransform,
+                        viewProjection: firstEye.viewProjection,
+                        cameraWorld: firstEye.cameraWorld,
+                        lightDirection: lightDirection,
+                        time: request.time
+                    ),
+                    eye1: makeStylizedMeshUniforms(
+                        layer: layer,
+                        worldTransform: worldTransform,
+                        viewProjection: secondEye.viewProjection,
+                        cameraWorld: secondEye.cameraWorld,
+                        lightDirection: lightDirection,
+                        time: request.time
+                    )
+                )
+                encodeStylizedMeshLayer(
+                    layer,
+                    encoder: encoder,
+                    uniforms: &uniforms,
+                    time: request.time,
+                    depthState: depthState
+                )
+                continue
+            }
             var uniforms = GaussianMeshUniformsArray(
                 eye0: makeMeshUniforms(
                     layer: layer,
@@ -1100,8 +1131,28 @@ final class GaussianSplatFrameEncoder {
             ? meshResources.backgroundLayers
             : meshResources.foregroundLayers
         guard !layers.isEmpty else { return }
+        let lightDirection = worldSpaceLightDirection(request)
         for layer in layers {
             let worldTransform = request.model * layer.transform
+            if layer.isStylized {
+                let value = makeStylizedMeshUniforms(
+                    layer: layer,
+                    worldTransform: worldTransform,
+                    viewProjection: eyeContext.viewProjection,
+                    cameraWorld: eyeContext.cameraWorld,
+                    lightDirection: lightDirection,
+                    time: request.time
+                )
+                var uniforms = GaussianMeshStylizedUniformsArray(eye0: value, eye1: value)
+                encodeStylizedMeshLayer(
+                    layer,
+                    encoder: encoder,
+                    uniforms: &uniforms,
+                    time: request.time,
+                    depthState: resources.depthState
+                )
+                continue
+            }
             let value = makeMeshUniforms(
                 layer: layer,
                 worldTransform: worldTransform,
@@ -1117,6 +1168,23 @@ final class GaussianSplatFrameEncoder {
                 depthState: resources.depthState
             )
         }
+    }
+
+    private func worldSpaceLightDirection(
+        _ request: GaussianSplatFrameEncodeRequest
+    ) -> SIMD4<Float> {
+        let source = request.styleLightDirection
+        let rotated = request.model * SIMD4<Float>(source.x, source.y, source.z, 0)
+        let value = SIMD3<Float>(rotated.x, rotated.y, rotated.z)
+        if !value.x.isFinite || !value.y.isFinite || !value.z.isFinite
+            || simd_length_squared(value) < 1e-8 {
+            return SIMD4<Float>(
+                GaussianSplatMeshStyleConfiguration.defaultLightDirection,
+                0
+            )
+        }
+        let normalized = simd_normalize(value)
+        return SIMD4<Float>(normalized.x, normalized.y, normalized.z, 0)
     }
 
     private func makeMeshUniforms(
@@ -1136,6 +1204,131 @@ final class GaussianSplatFrameEncoder {
                 sway?.phase ?? 0
             )
         )
+    }
+
+    private func makeStylizedMeshUniforms(
+        layer: GaussianMeshLayerGPU,
+        worldTransform: simd_float4x4,
+        viewProjection: simd_float4x4,
+        cameraWorld: SIMD4<Float>,
+        lightDirection: SIMD4<Float>,
+        time: Float
+    ) -> GaussianMeshStylizedUniforms {
+        GaussianMeshStylizedUniforms(
+            viewProjectionModel: viewProjection * worldTransform,
+            worldModel: worldTransform,
+            cameraWorld: cameraWorld,
+            lightDirection: lightDirection,
+            timeParams: SIMD4<Float>(time, 0, 0, 0)
+        )
+    }
+
+    private func encodeStylizedMeshLayer(
+        _ layer: GaussianMeshLayerGPU,
+        encoder: MTLRenderCommandEncoder,
+        uniforms: inout GaussianMeshStylizedUniformsArray,
+        time: Float,
+        depthState: MTLDepthStencilState
+    ) {
+        encoder.setVertexBuffer(layer.vertexBuffer, offset: 0, index: 0)
+        encoder.setVertexBytes(
+            &uniforms,
+            length: MemoryLayout<GaussianMeshStylizedUniformsArray>.stride,
+            index: 1
+        )
+        let pulseAngle = GaussianMeshAnimationResolver.pulseAngle(
+            pulse: layer.emissivePulse,
+            time: time
+        )
+        let pulseAmplitude = layer.emissivePulse?.amplitude ?? 0
+        for submesh in layer.submeshes {
+            let style = submesh.style ?? GaussianSplatMeshMaterialStyle()
+            var material = GaussianMeshStyleMaterialUniforms(
+                color: submesh.color,
+                uvScroll: SIMD4<Float>(
+                    submesh.scrollVelocity.x * time,
+                    submesh.scrollVelocity.y * time,
+                    submesh.premultiplied ? 1 : 0,
+                    0
+                ),
+                emissivePulse: SIMD4<Float>(
+                    pulseAmplitude,
+                    pulseAngle,
+                    submesh.isEmissive ? 1 : 0,
+                    0
+                ),
+                flags: SIMD4<Float>(
+                    style.isCelEnabled ? 1 : 0,
+                    style.isRimEnabled ? 1 : 0,
+                    style.usesAlphaTest ? 1 : 0,
+                    style.usesWind ? 1 : 0
+                ),
+                celParams: SIMD4<Float>(
+                    style.celThresholds.x,
+                    style.celThresholds.y,
+                    style.alphaCutoff,
+                    0
+                ),
+                celShadow: SIMD4<Float>(
+                    style.celShadowColor.x,
+                    style.celShadowColor.y,
+                    style.celShadowColor.z,
+                    1
+                ),
+                celMid: SIMD4<Float>(
+                    style.celMidColor.x,
+                    style.celMidColor.y,
+                    style.celMidColor.z,
+                    1
+                ),
+                celLit: SIMD4<Float>(
+                    style.celLitColor.x,
+                    style.celLitColor.y,
+                    style.celLitColor.z,
+                    1
+                ),
+                rimColor: SIMD4<Float>(
+                    style.rimColor.x,
+                    style.rimColor.y,
+                    style.rimColor.z,
+                    1
+                ),
+                rimParams: SIMD4<Float>(
+                    style.rimStrength,
+                    style.rimPower,
+                    0,
+                    0
+                ),
+                windParams: SIMD4<Float>(
+                    style.windAmplitude,
+                    style.windFrequency,
+                    style.windSpeed,
+                    style.windPhase
+                )
+            )
+            encoder.setRenderPipelineState(submesh.pipeline)
+            encoder.setDepthStencilState(depthState)
+            encoder.setCullMode(.none)
+            encoder.setVertexBytes(
+                &material,
+                length: MemoryLayout<GaussianMeshStyleMaterialUniforms>.stride,
+                index: 2
+            )
+            encoder.setFragmentBytes(
+                &material,
+                length: MemoryLayout<GaussianMeshStyleMaterialUniforms>.stride,
+                index: 0
+            )
+            encoder.setFragmentTexture(submesh.texture, index: 0)
+            encoder.setFragmentSamplerState(submesh.sampler, index: 0)
+            encoder.drawIndexedPrimitives(
+                type: .triangle,
+                indexCount: submesh.indexCount,
+                indexType: .uint32,
+                indexBuffer: layer.indexBuffer,
+                indexBufferOffset: submesh.indexOffset * MemoryLayout<UInt32>.stride
+            )
+        }
     }
 
     private func encodeMeshLayer(

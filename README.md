@@ -7,7 +7,7 @@ injection and shaders, so it can be upgraded without changing the app modules
 that consume it.
 
 - Location: `~/Development/GaussianSplatRender`
-- Version: `0.5.0`
+- Version: `0.6.0`
 - The app project references it as the local package `../GaussianSplatRender`.
 
 Supported scene formats today:
@@ -22,24 +22,27 @@ the renderer loop.
 
 ## Mesh layer assets
 
-Generic environment mesh layers load from the versioned `GMSL` v1 binary
+Generic environment mesh layers load from the versioned `GMSL` v1/v2 binary
 (`.gmsl`, documented in [`docs/mesh-layer-format.md`](docs/mesh-layer-format.md)):
 
 ```swift
 let layer = try GaussianSplatMeshLayer.load(from: assetURL, textureBaseURL: resourceRoot)
-// layer.vertices, .indices, .submeshes, .materials, .textures, .vertexSway, .bounds
+// layer.version, .vertices, .indices, .submeshes, .materials, .textures, .vertexSway, .bounds
 ```
 
-The format carries positions, UVs, optional linear RGBA vertex colors,
-triangle indices, contiguous multi-material submeshes, a material table
+v1 carries positions, UVs, optional linear RGBA vertex colors, triangle
+indices, contiguous multi-material submeshes, a material table
 (`unlit`, `emissive`/HDR, `additive`, `alpha` flags with linear RGBA color and
 optional UV scroll), a relative-path texture table with wrap modes, and
-optional vertex-sway parameters. Malformed, truncated, unsupported-version or
-bad-reference inputs throw typed `GaussianSplatMeshLayerError` values. Texture
-paths are resolved relative to `textureBaseURL` with symlink resolution and
-root-containment validation; `.gmsl` files larger than
-`GaussianSplatMeshLayer.maximumFileSizeBytes` (512 MiB) are rejected before
-reading.
+optional vertex-sway parameters. v2 adds a vertex normal + style weights and a
+112-byte stylized material record (`cel` three-tone ramp, `rim`, `alpha-test`
+cutout, deterministic vertex `wind`) selected automatically by the built-in
+stylized mesh shader; v1 layers keep their original unlit path. Malformed,
+truncated, unsupported-version or bad-reference inputs throw typed
+`GaussianSplatMeshLayerError` values. Texture paths are resolved relative to
+`textureBaseURL` with symlink resolution and root-containment validation;
+`.gmsl` files larger than `GaussianSplatMeshLayer.maximumFileSizeBytes`
+(512 MiB) are rejected before reading.
 
 ### Staged mesh rendering
 
@@ -97,9 +100,15 @@ try session.setMeshLayers([foregroundLayer, backgroundLayer, emissiveProp])
   RGB source factor one / destination one and leaves destination alpha
   unchanged (so alpha scales additive RGB). `additive` + `alpha` is rejected
   by the decoder. `unlit` is validated and reserved for future lit materials;
-  current shading is always unlit. RGB above `1.0` linear is passed through
-  untouched for HDR emissive elements into HDR targets (`RGBA16Float` on
-  device; simulator's native LDR color format clamps as expected).
+  current shading for v1 is always unlit. GMSL v2 materials use the built-in
+  stylized shader: cel shading from one scene key light
+  (`GaussianSplatRenderConfiguration.meshStyle.lightDirection`, scene-local
+  unit vector toward the light), per-vertex spherical/weighted normals, rim
+  light, alpha-test discard (no blending; mutually exclusive with alpha/
+  additive), and low-amplitude vertex wind gated by Mesh animation time. RGB
+  above `1.0` linear is passed through untouched for HDR emissive elements
+  into HDR targets (`RGBA16Float` on device; simulator's native LDR color
+  format clamps as expected).
 - **Animation:** only configured parameters animate. Per-material
   `uvScrollVelocity` offsets UVs by `velocity * frameTime`; layer
   `vertexSway` offsets local XZ by
@@ -111,9 +120,10 @@ try session.setMeshLayers([foregroundLayer, backgroundLayer, emissiveProp])
   configuration snapshot every frame, so live
   `session.updateConfiguration { $0.meshAnimation.isEnabled = false }` works.
   When disabled, every Mesh layer receives a frozen animation time of `0`
-  (UV scroll stops, vertex sway evaluates its static `t = 0` pose and an
-  emissive pulse freezes at its phase). Splats, effects, post-processing and
-  HUD keep their own animation time and are unaffected.
+  (UV scroll stops, v1 vertex sway evaluates its static `t = 0` pose, v2 wind
+  returns to its authored rest pose and an emissive pulse freezes at its
+  phase). Splats, effects, post-processing and HUD keep their own animation
+  time and are unaffected.
 - **Emissive pulse:** optional per-registration
   `GaussianSplatMeshEmissivePulse` applies only to materials carrying the
   `.emissive` flag. Linear RGB is multiplied by
@@ -264,7 +274,10 @@ A convenience initializer keeps the common
 `validated()` centralizes bounds: detail budget `1...2_000_000`, Gaussian
 standard deviation `1.5...2.8284271`, render quality `0.3...1.0`, fixed
 interior eye height `0...5`. `meshAnimation` defaults to enabled; disable it
-to freeze Mesh-layer animation at time `0`.
+to freeze Mesh-layer animation at time `0`. `meshStyle`
+(`GaussianSplatMeshStyleConfiguration`) holds the validated scene-local key
+light direction for GMSL v2 stylized materials; non-finite/zero vectors fall
+back to the default cool key direction.
 
 The package does **not** read `CommandLine.arguments`. App launch/debug flags
 (`--detail-budget`, `--adaptive`, `--frustum-cull`, `--sort-view-depth`,

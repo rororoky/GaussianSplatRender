@@ -2,7 +2,7 @@
  Public generic mesh-layer asset API.
 
  `GaussianSplatMeshLayer` is the decoded form of a versioned `.gmsl` binary asset
- (GMSL v1, documented in docs/mesh-layer-format.md). It is intentionally
+ (GMSL v1/v2, documented in docs/mesh-layer-format.md). It is intentionally
  theme-agnostic: environment layers, props or overlays can be authored as mesh
  layers without app-specific naming or paths in this package.
 
@@ -37,7 +37,7 @@ public enum GaussianSplatMeshLayerError: Error, LocalizedError, Equatable, Senda
         case .invalidMagic(let found):
             "Invalid mesh layer magic '\(found)' (expected '\(GaussianSplatMeshLayer.magic)')"
         case .unsupportedVersion(let version):
-            "Unsupported mesh layer format version \(version) (supported: \(GaussianSplatMeshLayer.formatVersion))"
+            "Unsupported mesh layer format version \(version) (supported: 1, 2)"
         case .truncated(let offset, let needed, let available):
             "Truncated mesh layer data at offset \(offset): needed \(needed) bytes, \(available) available"
         case .invalidData(let detail):
@@ -118,6 +118,70 @@ public struct GaussianSplatMeshTexture: Sendable, Equatable {
     }
 }
 
+/// Optional GMSL v2 stylized shading parameters for one material.
+///
+/// The runtime evaluates a single scene-level key light against vertex
+/// normals using a half-Lambert value in 0...1 split into three hard cel
+/// bands (`celShadowColor`, `celMidColor`, `celLitColor` are linear RGB
+/// multipliers). Rim light, alpha-test cutout and deterministic vertex wind
+/// are gated independently by the four boolean flags. `nil` (GMSL v1 and
+/// unstyled materials) keeps the legacy unlit path.
+public struct GaussianSplatMeshMaterialStyle: Sendable, Equatable {
+    public var isCelEnabled: Bool
+    public var isRimEnabled: Bool
+    public var usesAlphaTest: Bool
+    public var usesWind: Bool
+    /// Half-Lambert band thresholds (low < high, both in 0...1).
+    public var celThresholds: SIMD2<Float>
+    public var celShadowColor: SIMD3<Float>
+    public var celMidColor: SIMD3<Float>
+    public var celLitColor: SIMD3<Float>
+    public var rimColor: SIMD3<Float>
+    public var rimStrength: Float
+    public var rimPower: Float
+    public var alphaCutoff: Float
+    public var windAmplitude: Float
+    public var windFrequency: Float
+    public var windSpeed: Float
+    public var windPhase: Float
+
+    public init(
+        isCelEnabled: Bool = false,
+        isRimEnabled: Bool = false,
+        usesAlphaTest: Bool = false,
+        usesWind: Bool = false,
+        celThresholds: SIMD2<Float> = SIMD2(0.35, 0.65),
+        celShadowColor: SIMD3<Float> = SIMD3(1, 1, 1),
+        celMidColor: SIMD3<Float> = SIMD3(1, 1, 1),
+        celLitColor: SIMD3<Float> = SIMD3(1, 1, 1),
+        rimColor: SIMD3<Float> = SIMD3(1, 1, 1),
+        rimStrength: Float = 0,
+        rimPower: Float = 3,
+        alphaCutoff: Float = 0.5,
+        windAmplitude: Float = 0,
+        windFrequency: Float = 1.5,
+        windSpeed: Float = 1.8,
+        windPhase: Float = 0
+    ) {
+        self.isCelEnabled = isCelEnabled
+        self.isRimEnabled = isRimEnabled
+        self.usesAlphaTest = usesAlphaTest
+        self.usesWind = usesWind
+        self.celThresholds = celThresholds
+        self.celShadowColor = celShadowColor
+        self.celMidColor = celMidColor
+        self.celLitColor = celLitColor
+        self.rimColor = rimColor
+        self.rimStrength = rimStrength
+        self.rimPower = rimPower
+        self.alphaCutoff = alphaCutoff
+        self.windAmplitude = windAmplitude
+        self.windFrequency = windFrequency
+        self.windSpeed = windSpeed
+        self.windPhase = windPhase
+    }
+}
+
 public struct GaussianSplatMeshMaterial: Sendable, Equatable {
     public var flags: GaussianSplatMeshMaterialFlags
     /// Linear RGBA multiplier. RGB may exceed 1.0 for HDR emissive surfaces;
@@ -128,34 +192,47 @@ public struct GaussianSplatMeshMaterial: Sendable, Equatable {
     /// UV scroll velocity in UV units per second. Present when the asset sets
     /// the UV-scroll header flag; zero disables motion for this material.
     public var uvScrollVelocity: SIMD2<Float>?
+    /// GMSL v2 stylized material parameters; nil for v1/unstyled materials.
+    public var style: GaussianSplatMeshMaterialStyle?
 
     public init(
         flags: GaussianSplatMeshMaterialFlags = [],
         color: SIMD4<Float> = SIMD4(1, 1, 1, 1),
         textureIndex: Int? = nil,
-        uvScrollVelocity: SIMD2<Float>? = nil
+        uvScrollVelocity: SIMD2<Float>? = nil,
+        style: GaussianSplatMeshMaterialStyle? = nil
     ) {
         self.flags = flags
         self.color = color
         self.textureIndex = textureIndex
         self.uvScrollVelocity = uvScrollVelocity
+        self.style = style
     }
 }
 
 public struct GaussianSplatMeshVertex: Sendable, Equatable {
     public var position: SIMD3<Float>
+    /// GMSL v2 vertex normal (may be a custom/envelope normal); nil for v1.
+    public var normal: SIMD3<Float>?
     public var uv: SIMD2<Float>
     /// Linear RGBA vertex color, or nil when the asset has no vertex colors.
     public var color: SIMD4<Float>?
+    /// GMSL v2 style weights (x wind, y rim mask, z cel weight, w light bias);
+    /// nil for v1.
+    public var style: SIMD4<Float>?
 
     public init(
         position: SIMD3<Float>,
+        normal: SIMD3<Float>? = nil,
         uv: SIMD2<Float> = .zero,
-        color: SIMD4<Float>? = nil
+        color: SIMD4<Float>? = nil,
+        style: SIMD4<Float>? = nil
     ) {
         self.position = position
+        self.normal = normal
         self.uv = uv
         self.color = color
+        self.style = style
     }
 }
 
@@ -218,10 +295,12 @@ public struct GaussianSplatMeshBounds: Sendable, Equatable {
 
 // MARK: - Asset
 
-/// Decoded GMSL v1 mesh-layer asset.
+/// Decoded GMSL v1/v2 mesh-layer asset.
 public struct GaussianSplatMeshLayer: Sendable, Equatable {
     public static let magic = "GMSL"
-    public static let formatVersion: UInt16 = 1
+    /// Highest supported GMSL version (v1 unlit layers stay readable).
+    public static let formatVersion: UInt16 = 2
+    public static let supportedVersions: [UInt16] = [1, 2]
     public static let fileExtension = "gmsl"
     /// Upper bound checked before reading a `.gmsl` file into memory.
     public static let maximumFileSizeBytes = 512 * 1024 * 1024
@@ -242,6 +321,16 @@ public struct GaussianSplatMeshLayer: Sendable, Equatable {
 
     public var hasVertexColors: Bool {
         vertices.contains { $0.color != nil }
+    }
+
+    /// True when the layer carries GMSL v2 vertex normals/style weights.
+    public var hasVertexNormals: Bool {
+        vertices.contains { $0.normal != nil }
+    }
+
+    /// True when any material carries GMSL v2 stylized parameters.
+    public var hasStylizedMaterials: Bool {
+        materials.contains { $0.style != nil }
     }
 
     public var versionDescription: String {
@@ -361,9 +450,15 @@ public struct GaussianSplatMeshLayer: Sendable, Equatable {
     }
 
     private init(decoded: MeshLayerBinaryData) {
-        self.version = GaussianSplatMeshLayer.formatVersion
+        self.version = decoded.version
         self.vertices = decoded.vertices.map {
-            GaussianSplatMeshVertex(position: $0.position, uv: $0.uv, color: $0.color)
+            GaussianSplatMeshVertex(
+                position: $0.position,
+                normal: $0.normal,
+                uv: $0.uv,
+                color: $0.color,
+                style: $0.style
+            )
         }
         self.indices = decoded.indices
         self.submeshes = decoded.submeshes.map {
@@ -374,11 +469,32 @@ public struct GaussianSplatMeshLayer: Sendable, Equatable {
             )
         }
         self.materials = decoded.materials.map { material in
-            GaussianSplatMeshMaterial(
+            let style = material.style.map { value in
+                GaussianSplatMeshMaterialStyle(
+                    isCelEnabled: value.flags & MeshLayerBinaryData.MaterialStyle.flagCel != 0,
+                    isRimEnabled: value.flags & MeshLayerBinaryData.MaterialStyle.flagRim != 0,
+                    usesAlphaTest: value.flags & MeshLayerBinaryData.MaterialStyle.flagAlphaTest != 0,
+                    usesWind: value.flags & MeshLayerBinaryData.MaterialStyle.flagWind != 0,
+                    celThresholds: value.celThresholds,
+                    celShadowColor: value.celShadowColor,
+                    celMidColor: value.celMidColor,
+                    celLitColor: value.celLitColor,
+                    rimColor: value.rimColor,
+                    rimStrength: value.rimStrength,
+                    rimPower: value.rimPower,
+                    alphaCutoff: value.alphaCutoff,
+                    windAmplitude: value.windAmplitude,
+                    windFrequency: value.windFrequency,
+                    windSpeed: value.windSpeed,
+                    windPhase: value.windPhase
+                )
+            }
+            return GaussianSplatMeshMaterial(
                 flags: GaussianSplatMeshMaterialFlags(rawValue: material.flags),
                 color: material.color,
                 textureIndex: material.textureIndex >= 0 ? Int(material.textureIndex) : nil,
-                uvScrollVelocity: material.scrollVelocity
+                uvScrollVelocity: material.scrollVelocity,
+                style: style
             )
         }
         self.textures = decoded.textures.map { texture in

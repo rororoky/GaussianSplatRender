@@ -575,6 +575,136 @@ fragment float4 meshLayerFragment(
     return float4(rgb, 1.0);
 }
 
+// MARK: - GMSL v2 stylized Mesh environment layers
+//
+// Keep in sync with GaussianMeshStylizedGPUVertex /
+// GaussianMeshStylizedUniforms / GaussianMeshStylizedUniformsArray /
+// GaussianMeshStyleMaterialUniforms in GaussianSplatMeshResources.swift.
+
+struct MeshStylizedGPUVertex {
+    float3 position;
+    float3 normal;
+    float2 uv;
+    float4 color;
+    float4 style;
+};
+
+struct MeshStylizedUniforms {
+    float4x4 viewProjectionModel;
+    float4x4 worldModel;
+    float4 cameraWorld;
+    float4 lightDirection; // xyz: world-space unit vector toward key light
+    float4 timeParams;     // x: gated Mesh time in seconds
+};
+
+struct MeshStylizedUniformsArray {
+    MeshStylizedUniforms values[2];
+};
+
+struct MeshStyleMaterialUniforms {
+    float4 color;         // linear RGBA multiplier
+    float4 uvScroll;      // xy: scroll offset, z: premultiplied flag
+    float4 emissivePulse; // x: amplitude, y: phase angle, z: emissive flag
+    float4 flags;         // x cel, y rim, z alpha-test, w wind
+    float4 celParams;     // x threshold low, y threshold high, z alpha cutoff
+    float4 celShadow;
+    float4 celMid;
+    float4 celLit;
+    float4 rimColor;
+    float4 rimParams;     // x strength, y power
+    float4 windParams;    // x amplitude, y frequency rad/m, z speed rad/s, w phase
+};
+
+struct MeshStylizedVaryings {
+    float4 position [[position]];
+    float3 normal;
+    float3 worldPosition;
+    float3 lightDirection;
+    float3 cameraWorld;
+    float2 uv;
+    float4 color;
+    float4 style;
+};
+
+vertex MeshStylizedVaryings meshLayerStylizedVertex(
+    uint vertexID [[vertex_id]],
+    ushort amplificationID [[amplification_id]],
+    device const MeshStylizedGPUVertex *vertices [[buffer(0)]],
+    constant MeshStylizedUniformsArray &uniformsArray [[buffer(1)]],
+    constant MeshStyleMaterialUniforms &material [[buffer(2)]]
+) {
+    MeshStylizedUniforms u = uniformsArray.values[min(int(amplificationID), 1)];
+    MeshStylizedGPUVertex v = vertices[vertexID];
+    float3 localPosition = v.position;
+    if (material.flags.w > 0.5 && material.windParams.x > 0.0) {
+        float weight = clamp(v.style.x, 0.0, 1.0);
+        if (weight > 0.0) {
+            float spatial = (v.position.x + v.position.z) * material.windParams.y
+                + material.windParams.w;
+            float rest = sin(spatial);
+            float wave = sin(u.timeParams.x * material.windParams.z + spatial) - rest;
+            float offset = wave * material.windParams.x * weight;
+            localPosition.x += offset;
+            localPosition.z += offset;
+        }
+    }
+    float4 world = u.worldModel * float4(localPosition, 1.0);
+    float3 worldNormal = normalize((u.worldModel * float4(v.normal, 0.0)).xyz);
+    MeshStylizedVaryings out;
+    out.position = u.viewProjectionModel * float4(localPosition, 1.0);
+    out.normal = worldNormal;
+    out.worldPosition = world.xyz;
+    out.lightDirection = normalize(u.lightDirection.xyz);
+    out.cameraWorld = u.cameraWorld.xyz;
+    out.uv = v.uv + material.uvScroll.xy;
+    out.color = v.color;
+    out.style = v.style;
+    return out;
+}
+
+fragment float4 meshLayerStylizedFragment(
+    MeshStylizedVaryings in [[stage_in]],
+    constant MeshStyleMaterialUniforms &material [[buffer(0)]],
+    texture2d<float> baseColorTexture [[texture(0)]],
+    sampler baseColorSampler [[sampler(0)]]
+) {
+    float4 texel = baseColorTexture.sample(baseColorSampler, in.uv);
+    float3 rgb = material.color.rgb * in.color.rgb * texel.rgb;
+    if (material.emissivePulse.z > 0.5 && material.emissivePulse.x > 0.0) {
+        float pulse = max(
+            1.0 + material.emissivePulse.x * sin(material.emissivePulse.y),
+            0.0
+        );
+        rgb *= pulse;
+    }
+    float alpha = clamp(material.color.a * in.color.a * texel.a, 0.0, 1.0);
+    if (material.flags.z > 0.5 && alpha < material.celParams.z) {
+        discard_fragment();
+    }
+    if (material.flags.x > 0.5) {
+        float3 n = normalize(in.normal);
+        float halfLambert = clamp(dot(n, normalize(in.lightDirection)) * 0.5 + 0.5, 0.0, 1.0);
+        float biased = clamp(halfLambert + (in.style.w - 0.5), 0.0, 1.0);
+        float3 celTint = material.celShadow.rgb;
+        celTint = mix(celTint, material.celMid.rgb, step(material.celParams.x, biased));
+        celTint = mix(celTint, material.celLit.rgb, step(material.celParams.y, biased));
+        rgb *= mix(float3(1.0), celTint, clamp(in.style.z, 0.0, 1.0));
+    }
+    if (material.flags.y > 0.5) {
+        float3 n = normalize(in.normal);
+        float3 viewVector = normalize(in.cameraWorld - in.worldPosition);
+        float ndv = clamp(dot(n, viewVector), 0.0, 1.0);
+        float power = max(material.rimParams.y, 1e-3);
+        float rim = pow(1.0 - ndv, power) * material.rimParams.x;
+        rim *= clamp(in.style.y, 0.0, 1.0);
+        rgb += material.rimColor.rgb * rim;
+    }
+    if (material.uvScroll.z > 0.5) {
+        return float4(rgb * alpha, alpha);
+    }
+    return float4(rgb, 1.0);
+}
+
 // MARK: - Stereo post processing
 //
 // Offscreen scene colour/depth are per-eye texture-array slices. Every

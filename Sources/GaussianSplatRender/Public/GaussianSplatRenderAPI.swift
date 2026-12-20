@@ -13,7 +13,7 @@ import simd
 
 /// Semantic version of the renderer package, independent of the app version.
 public enum GaussianSplatRenderVersion {
-    public static let current = "0.5.0"
+    public static let current = "0.6.0"
 }
 
 // MARK: - Errors
@@ -367,6 +367,34 @@ public struct GaussianSplatMeshAnimationConfiguration: Sendable, Equatable {
 
 }
 
+/// Scene-level parameters for GMSL v2 stylized Mesh materials.
+///
+/// `lightDirection` is the single key-light direction in scene-local space,
+/// pointing from the surface toward the light source (the app derives it from
+/// the cool moon direction). Per-material cel tints, thresholds, rim and wind
+/// parameters stay in the GMSL v2 material record.
+public struct GaussianSplatMeshStyleConfiguration: Sendable, Equatable {
+    public static let defaultLightDirection = SIMD3<Float>(-0.45, 0.75, -0.48)
+    public var lightDirection: SIMD3<Float>
+
+    public init(lightDirection: SIMD3<Float> = GaussianSplatMeshStyleConfiguration.defaultLightDirection) {
+        self.lightDirection = lightDirection
+    }
+
+    public func validated() -> Self {
+        let vector = lightDirection
+        guard vector.x.isFinite, vector.y.isFinite, vector.z.isFinite,
+              simd_length_squared(vector) > 1e-8 else {
+            return GaussianSplatMeshStyleConfiguration(
+                lightDirection: Self.defaultLightDirection
+            )
+        }
+        return GaussianSplatMeshStyleConfiguration(
+            lightDirection: simd_normalize(vector)
+        )
+    }
+}
+
 /// Runtime configuration for one Metal render session.
 public struct GaussianSplatRenderConfiguration: Sendable, Equatable {
     public var quality: GaussianSplatQualityConfiguration
@@ -374,6 +402,7 @@ public struct GaussianSplatRenderConfiguration: Sendable, Equatable {
     public var placement: GaussianSplatPlacement
     public var post: GaussianSplatPostConfiguration
     public var meshAnimation: GaussianSplatMeshAnimationConfiguration
+    public var meshStyle: GaussianSplatMeshStyleConfiguration
 
     /// Default configuration (no post-processing, Mesh animation enabled).
     public init() {
@@ -382,6 +411,7 @@ public struct GaussianSplatRenderConfiguration: Sendable, Equatable {
         self.placement = .automatic
         self.post = .init()
         self.meshAnimation = .init()
+        self.meshStyle = .init()
     }
 
     public init(
@@ -389,13 +419,15 @@ public struct GaussianSplatRenderConfiguration: Sendable, Equatable {
         compositor: GaussianSplatCompositorConfiguration = .init(),
         placement: GaussianSplatPlacement = .automatic,
         post: GaussianSplatPostConfiguration = .init(),
-        meshAnimation: GaussianSplatMeshAnimationConfiguration = .init()
+        meshAnimation: GaussianSplatMeshAnimationConfiguration = .init(),
+        meshStyle: GaussianSplatMeshStyleConfiguration = .init()
     ) {
         self.quality = quality
         self.compositor = compositor
         self.placement = placement
         self.post = post
         self.meshAnimation = meshAnimation
+        self.meshStyle = meshStyle
     }
 
     /// Convenience initializer for the common quality/placement preset.
@@ -413,7 +445,8 @@ public struct GaussianSplatRenderConfiguration: Sendable, Equatable {
             ),
             placement: placement,
             post: .init(),
-            meshAnimation: .init()
+            meshAnimation: .init(),
+            meshStyle: .init()
         )
     }
 
@@ -422,6 +455,7 @@ public struct GaussianSplatRenderConfiguration: Sendable, Equatable {
         copy.quality = quality.validated()
         copy.compositor = compositor.validated()
         copy.post = post.validated()
+        copy.meshStyle = meshStyle.validated()
         if case .fixedInterior(let eyeHeight) = placement {
             copy.placement = .fixedInterior(
                 eyeHeight: eyeHeight.isFinite

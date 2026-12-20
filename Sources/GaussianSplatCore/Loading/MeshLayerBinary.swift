@@ -1,5 +1,5 @@
 /*
- GMSL v1 — Gaussian Mesh Layer runtime binary decoder.
+ GMSL v1/v2 — Gaussian Mesh Layer runtime binary decoder.
 
  A lightweight, deterministic, little-endian container for one environment
  mesh layer (see docs/mesh-layer-format.md for the authoritative byte layout).
@@ -24,7 +24,7 @@ nonisolated package enum MeshLayerBinaryError: Error, LocalizedError, Equatable,
         case .invalidMagic(let found):
             "Invalid mesh layer magic '\(found)' (expected 'GMSL')"
         case .unsupportedVersion(let version):
-            "Unsupported mesh layer format version \(version) (supported: 1)"
+            "Unsupported mesh layer format version \(version) (supported: 1, 2)"
         case .truncated(let offset, let needed, let available):
             "Truncated mesh layer data at offset \(offset): needed \(needed) bytes, \(available) available"
         case .invalidData(let detail):
@@ -40,8 +40,10 @@ nonisolated package enum MeshLayerBinaryError: Error, LocalizedError, Equatable,
 nonisolated package struct MeshLayerBinaryData: Sendable, Equatable {
     package struct Vertex: Sendable, Equatable {
         package var position: SIMD3<Float>
+        package var normal: SIMD3<Float>?
         package var uv: SIMD2<Float>
         package var color: SIMD4<Float>?
+        package var style: SIMD4<Float>?
     }
 
     package struct Submesh: Sendable, Equatable {
@@ -50,11 +52,33 @@ nonisolated package struct MeshLayerBinaryData: Sendable, Equatable {
         package var materialIndex: Int
     }
 
+    package struct MaterialStyle: Sendable, Equatable {
+        package static let flagCel: UInt16 = 1 << 0
+        package static let flagRim: UInt16 = 1 << 1
+        package static let flagAlphaTest: UInt16 = 1 << 2
+        package static let flagWind: UInt16 = 1 << 3
+
+        package var flags: UInt16
+        package var celThresholds: SIMD2<Float>
+        package var celShadowColor: SIMD3<Float>
+        package var celMidColor: SIMD3<Float>
+        package var celLitColor: SIMD3<Float>
+        package var rimColor: SIMD3<Float>
+        package var rimStrength: Float
+        package var rimPower: Float
+        package var alphaCutoff: Float
+        package var windAmplitude: Float
+        package var windFrequency: Float
+        package var windSpeed: Float
+        package var windPhase: Float
+    }
+
     package struct Material: Sendable, Equatable {
         package var flags: UInt16
         package var color: SIMD4<Float>
         package var textureIndex: Int32
         package var scrollVelocity: SIMD2<Float>?
+        package var style: MaterialStyle?
     }
 
     package struct Texture: Sendable, Equatable {
@@ -70,6 +94,7 @@ nonisolated package struct MeshLayerBinaryData: Sendable, Equatable {
         package var phase: Float
     }
 
+    package var version: UInt16
     package var vertices: [Vertex]
     package var indices: [UInt32]
     package var submeshes: [Submesh]
@@ -83,7 +108,9 @@ nonisolated package struct MeshLayerBinaryData: Sendable, Equatable {
 nonisolated package enum MeshLayerBinary {
     package static let magic = "GMSL"
     package static let version: UInt16 = 1
+    package static let versionV2: UInt16 = 2
     package static let headerByteCount = 28
+    package static let v2StyleRecordByteCount = 112
 
     package static func decode(_ data: Data) throws -> MeshLayerBinaryData {
         var reader = MeshLayerByteReader(bytes: [UInt8](data))
@@ -97,19 +124,26 @@ nonisolated package enum MeshLayerBinary {
         }
 
         let version = try reader.readU16()
-        guard version == Self.version else {
+        guard version == Self.version || version == Self.versionV2 else {
             throw MeshLayerBinaryError.unsupportedVersion(version)
         }
+        let isV2 = version == Self.versionV2
 
         let flags = try reader.readU16()
-        guard flags & ~0x7 == 0 else {
+        let allowedHeaderFlags: UInt16 = isV2 ? 0x3 : 0x7
+        guard flags & ~allowedHeaderFlags == 0 else {
             throw MeshLayerBinaryError.invalidData(
                 "reserved header flag bits set: 0x\(String(flags, radix: 16))"
             )
         }
         let hasVertexColors = flags & 0x1 != 0
         let hasUVScroll = flags & 0x2 != 0
-        let hasVertexSway = flags & 0x4 != 0
+        let hasVertexSway = !isV2 && flags & 0x4 != 0
+        if isV2 && !hasVertexColors {
+            throw MeshLayerBinaryError.invalidData(
+                "GMSL v2 requires vertex colors"
+            )
+        }
 
         let vertexCount = Int(try reader.readU32())
         let indexCount = Int(try reader.readU32())
@@ -134,8 +168,11 @@ nonisolated package enum MeshLayerBinary {
 
         // Reject counts that cannot fit in the remaining payload before
         // allocating arrays for them.
-        let vertexStride = hasVertexColors ? 24 : 20
-        let materialStride = hasUVScroll ? 32 : 24
+        let vertexStride = isV2 ? 40 : (hasVertexColors ? 24 : 20)
+        let baseMaterialStride = hasUVScroll ? 32 : 24
+        let materialStride = isV2
+            ? baseMaterialStride + Self.v2StyleRecordByteCount
+            : baseMaterialStride
         let minimumPayloadBytes =
             UInt64(vertexCount) * UInt64(vertexStride)
             + UInt64(indexCount) * 4
@@ -170,6 +207,27 @@ nonisolated package enum MeshLayerBinary {
                     "vertex \(vertexIndex) has a non-finite position"
                 )
             }
+            var normal: SIMD3<Float>?
+            if isV2 {
+                let decodedNormal = SIMD3<Float>(
+                    try reader.readF32(),
+                    try reader.readF32(),
+                    try reader.readF32()
+                )
+                guard decodedNormal.x.isFinite,
+                      decodedNormal.y.isFinite,
+                      decodedNormal.z.isFinite else {
+                    throw MeshLayerBinaryError.invalidData(
+                        "vertex \(vertexIndex) has a non-finite normal"
+                    )
+                }
+                guard simd_length_squared(decodedNormal) > 1e-8 else {
+                    throw MeshLayerBinaryError.invalidData(
+                        "vertex \(vertexIndex) has a zero-length normal"
+                    )
+                }
+                normal = decodedNormal
+            }
             let uv = SIMD2<Float>(
                 try reader.readF32(),
                 try reader.readF32()
@@ -190,7 +248,23 @@ nonisolated package enum MeshLayerBinary {
                     Float(rgba[rgba.startIndex + 3]) / 255
                 )
             }
-            vertices.append(.init(position: position, uv: uv, color: color))
+            var style: SIMD4<Float>?
+            if isV2 {
+                let weights = try reader.readBytes(4)
+                style = SIMD4<Float>(
+                    Float(weights[weights.startIndex]) / 255,
+                    Float(weights[weights.startIndex + 1]) / 255,
+                    Float(weights[weights.startIndex + 2]) / 255,
+                    Float(weights[weights.startIndex + 3]) / 255
+                )
+            }
+            vertices.append(.init(
+                position: position,
+                normal: normal,
+                uv: uv,
+                color: color,
+                style: style
+            ))
             boundsMin = simd_min(boundsMin, position)
             boundsMax = simd_max(boundsMax, position)
         }
@@ -320,11 +394,21 @@ nonisolated package enum MeshLayerBinary {
                 }
                 scrollVelocity = scroll
             }
+            var style: MeshLayerBinaryData.MaterialStyle?
+            if isV2 {
+                let decodedStyle = try readV2MaterialStyle(
+                    reader: &reader,
+                    materialIndex: materialIndex,
+                    materialFlags: materialFlags
+                )
+                style = decodedStyle
+            }
             materials.append(.init(
                 flags: materialFlags,
                 color: color,
                 textureIndex: textureIndex,
-                scrollVelocity: scrollVelocity
+                scrollVelocity: scrollVelocity,
+                style: style
             ))
         }
 
@@ -398,6 +482,7 @@ nonisolated package enum MeshLayerBinary {
         }
 
         return MeshLayerBinaryData(
+            version: version,
             vertices: vertices,
             indices: indices,
             submeshes: submeshes,
@@ -406,6 +491,106 @@ nonisolated package enum MeshLayerBinary {
             sway: sway,
             boundsMin: boundsMin,
             boundsMax: boundsMax
+        )
+    }
+
+    private static func readFiniteVec4(
+        _ reader: inout MeshLayerByteReader,
+        label: String
+    ) throws -> SIMD4<Float> {
+        let value = SIMD4<Float>(
+            try reader.readF32(),
+            try reader.readF32(),
+            try reader.readF32(),
+            try reader.readF32()
+        )
+        guard value.x.isFinite, value.y.isFinite, value.z.isFinite, value.w.isFinite else {
+            throw MeshLayerBinaryError.invalidData("\(label) must be finite")
+        }
+        return value
+    }
+
+    private static func readV2MaterialStyle(
+        reader: inout MeshLayerByteReader,
+        materialIndex: Int,
+        materialFlags: UInt16
+    ) throws -> MeshLayerBinaryData.MaterialStyle {
+        let styleFlags = try reader.readU16()
+        let reserved = try reader.readU16()
+        guard reserved == 0 else {
+            throw MeshLayerBinaryError.invalidData(
+                "material \(materialIndex) style has non-zero reserved bits"
+            )
+        }
+        guard styleFlags & ~0x000F == 0 else {
+            throw MeshLayerBinaryError.invalidData(
+                "material \(materialIndex) has unknown style flag bits 0x\(String(styleFlags, radix: 16))"
+            )
+        }
+        let usesAlphaTest = styleFlags & MeshLayerBinaryData.MaterialStyle.flagAlphaTest != 0
+        let isAlpha = materialFlags & 0x8 != 0
+        let isAdditive = materialFlags & 0x4 != 0
+        if usesAlphaTest && (isAlpha || isAdditive) {
+            throw MeshLayerBinaryError.invalidData(
+                "material \(materialIndex) combines alpha-test with alpha/additive blending"
+            )
+        }
+
+        let thresholdLow = try reader.readF32()
+        let thresholdHigh = try reader.readF32()
+        guard thresholdLow.isFinite, thresholdHigh.isFinite,
+              thresholdLow >= 0, thresholdLow < thresholdHigh, thresholdHigh <= 1 else {
+            throw MeshLayerBinaryError.invalidData(
+                "material \(materialIndex) has invalid cel thresholds"
+            )
+        }
+
+        let shadow = try readFiniteVec4(&reader, label: "material \(materialIndex) cel shadow color")
+        let mid = try readFiniteVec4(&reader, label: "material \(materialIndex) cel mid color")
+        let lit = try readFiniteVec4(&reader, label: "material \(materialIndex) cel lit color")
+        let rim = try readFiniteVec4(&reader, label: "material \(materialIndex) rim color")
+        guard shadow.x >= 0, shadow.y >= 0, shadow.z >= 0,
+              mid.x >= 0, mid.y >= 0, mid.z >= 0,
+              lit.x >= 0, lit.y >= 0, lit.z >= 0,
+              rim.x >= 0, rim.y >= 0, rim.z >= 0 else {
+            throw MeshLayerBinaryError.invalidData(
+                "material \(materialIndex) style colors must be non-negative"
+            )
+        }
+
+        let rimParams = try readFiniteVec4(&reader, label: "material \(materialIndex) rim params")
+        guard rimParams.x >= 0, rimParams.y >= 0 else {
+            throw MeshLayerBinaryError.invalidData(
+                "material \(materialIndex) rim strength/power must be non-negative"
+            )
+        }
+        let alphaCutoff = try reader.readF32()
+        guard alphaCutoff.isFinite, alphaCutoff >= 0, alphaCutoff <= 1 else {
+            throw MeshLayerBinaryError.invalidData(
+                "material \(materialIndex) alpha cutoff must be in 0...1"
+            )
+        }
+        let windParams = try readFiniteVec4(&reader, label: "material \(materialIndex) wind params")
+        guard windParams.x >= 0, windParams.y >= 0 else {
+            throw MeshLayerBinaryError.invalidData(
+                "material \(materialIndex) wind amplitude/frequency must be non-negative"
+            )
+        }
+
+        return MeshLayerBinaryData.MaterialStyle(
+            flags: styleFlags,
+            celThresholds: SIMD2<Float>(thresholdLow, thresholdHigh),
+            celShadowColor: SIMD3<Float>(shadow.x, shadow.y, shadow.z),
+            celMidColor: SIMD3<Float>(mid.x, mid.y, mid.z),
+            celLitColor: SIMD3<Float>(lit.x, lit.y, lit.z),
+            rimColor: SIMD3<Float>(rim.x, rim.y, rim.z),
+            rimStrength: rimParams.x,
+            rimPower: rimParams.y,
+            alphaCutoff: alphaCutoff,
+            windAmplitude: windParams.x,
+            windFrequency: windParams.y,
+            windSpeed: windParams.z,
+            windPhase: windParams.w
         )
     }
 
