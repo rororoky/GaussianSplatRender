@@ -7,7 +7,7 @@ injection and shaders, so it can be upgraded without changing the app modules
 that consume it.
 
 - Location: `~/Development/GaussianSplatRender`
-- Version: `0.7.0`
+- Version: `0.8.0`
 - The app project references it as the local package `../GaussianSplatRender`.
 
 Supported scene formats today:
@@ -39,12 +39,14 @@ optional vertex-sway parameters. v2 adds a vertex normal + style weights and a
 cutout, deterministic vertex `wind`) selected automatically by the built-in
 stylized mesh shader; v1 layers keep their original unlit path. GMSL v3 keeps
 the v2 40-byte vertex layout and explicit per-material `kind`
-(`unlit`, `stylized`, `water`, `lawn`) with fixed per-kind parameter blocks:
-stylized reuses the 112-byte v2 style record, water adds a 120-byte block
-(view-angle near/far ramp, two opposing cel ripple flow layers, baked
-shore/shallow brightening), and lawn adds a 76-byte shell block (`shellCount`,
-`shellHeight`, alpha cutoff, root/tip colors, tile UV scale, wind height
-weight, top density). Malformed, truncated, unsupported-version or
+(`unlit`, `stylized`, `water`, `lawn`, `grass_ground`, `grass_blades`) with
+fixed per-kind parameter blocks: stylized reuses the 112-byte v2 style record,
+water carries the 320-byte v21 five-layer procedural lake block (14 RGBA
+palette entries plus wave, lakebed, gold-glint and foam constants), legacy
+lawn keeps its 76-byte shell block, grass_ground adds a 16-byte RGBA wind-band
+tint, and grass_blades has a zero-byte block (untextured vertex-color blade
+carpet with baked blade height/style bytes). Malformed, truncated,
+unsupported-version or
 bad-reference inputs throw typed `GaussianSplatMeshLayerError` values. Texture
 paths are resolved relative to `textureBaseURL` with symlink resolution and
 root-containment validation; `.gmsl` files larger than
@@ -115,17 +117,29 @@ try session.setMeshLayers([foregroundLayer, backgroundLayer, emissiveProp])
   additive), and low-amplitude vertex wind gated by Mesh animation time.
   GMSL v3 materials dispatch explicitly per material on `material.kind`:
   `unlit` uses the base unlit pipeline (`meshLayerVertex`/`meshLayerFragment`),
-  `stylized` uses the stylized shader, `water` uses the opaque built-in water
-  shader (view-angle `nearColor -> farColor` ramp, two opposing cel ripple band
-  layers whose `flowA`/`flowB` velocities must satisfy `dot(flowA, flowB) < 0`
-  and are driven by gated Mesh time with `t = 0` as the static authored pose,
-  baked shore/shallow brightening from vertex alpha; no scene-depth binding,
-  planar reflection or vertex waves), and `lawn` uses
-  the shell-lawn shader (`shellCount` instanced shells extruded along vertex
+  `stylized` uses the stylized shader, `water` uses the opaque built-in v21
+  water shader (pure procedural, view-independent: `shoreT` from vertex alpha
+  drives a five-stop L1 depth gradient, static L1b lakebed mottle, L2 additive
+  crest lines, static L4 gold glints mixed twice around L5 shore/crest foam,
+  fragment discard where `shoreT > alphaCutoff`, wave constant defaults
+  `K=10.5`, `CURV=0.70`, `SPEED=0.3590392`; no texture, scene-depth binding,
+  Fresnel, planar reflection or vertex waves), `lawn` keeps the legacy
+  shell-lawn shader (`shellCount` instanced shells extruded along vertex
   normals by `shellHeight * (instanceID + 1) / shellCount`, same tileable RGBA
   grass texture with alpha-test cutout, `rootColor -> tipColor` gradient,
   density falloff toward the top shell, and gated Mesh-time wind whose weight
-  rises with shell height and is exactly the rest pose at `t = 0`). RGB above
+  rises with shell height and is exactly the rest pose at `t = 0`),
+  `grass_ground` uses the textured wind-band shader (texture * wind-band
+  `mix(1, bandColor.rgb, band)` * material color, `phase = 1.3 * dot(world.xz,
+  W) - t * 1.2566371`, FBM gust modulation, gated Mesh time), and
+  `grass_blades` uses the untextured opaque vertex-color blade shader
+  (vertex style `x` carries blade height in metres, style `y` wind weight
+  `0 = 1.0`; vertex wind `phase = 2.6 * dot(restWorld.xz, W) - 0.8π・t`,
+  `wave = sin(phase) + 0.30 * sin(2.3 * phase + 1.7)`, unclamped
+  `bend = (wave + 1) / 2`, offset along `W = (bend(t) - bend(0)) * 7.0 *
+  height * 0.055 * weight` so `t = 0` is the authored rest pose; fragment
+  multiplies vertex color by world-space FBM shading at scale 9 and material
+  color). RGB above
   `1.0` linear is passed through untouched for HDR emissive elements into HDR
   targets (`RGBA16Float` on device; simulator's native LDR color format clamps
   as expected).
@@ -141,10 +155,11 @@ try session.setMeshLayers([foregroundLayer, backgroundLayer, emissiveProp])
   `session.updateConfiguration { $0.meshAnimation.isEnabled = false }` works.
   When disabled, every Mesh layer receives a frozen animation time of `0`
   (UV scroll stops, v1 vertex sway evaluates its static `t = 0` pose, v2/v3
-  stylized wind returns to its authored rest pose, v3 water ripples show the
-  static `t = 0` authored pose, v3 shell-lawn wind rests, and an emissive pulse
-  freezes at its phase). Splats, effects, post-processing and HUD keep their
-  own animation time and are unaffected.
+  stylized wind returns to its authored rest pose, v3 water waves show the
+  static `t = 0` authored pose, v3 grass_ground bands, grass_blades wind and
+  shell-lawn wind rest, and an emissive pulse freezes at its phase). Splats,
+  effects, post-processing and HUD keep their own animation time and are
+  unaffected.
 - **Emissive pulse:** optional per-registration
   `GaussianSplatMeshEmissivePulse` applies only to materials carrying the
   `.emissive` flag. Linear RGB is multiplied by
@@ -598,7 +613,7 @@ with `package`-level visibility and is not required in app imports.
 - Keep `GaussianSplatScene`, `GaussianSplatRenderConfiguration`,
   `GaussianSplatSession` (`load`/`apply`/`updateConfiguration`/`setEffects`),
   `GaussianSplatCompositorContent`, `GaussianSplatEffect` and
-  `GaussianSplatViewerModel` source-compatible within the 0.7 API line.
+  `GaussianSplatViewerModel` source-compatible within the 0.8 API line.
 - Renderer internals (RAD/PLY decoders, streamer, sort, placement solver,
   encoder, shaders) can change freely behind those types.
 - The current verified device behavior is the constant-depth-proxy baseline;

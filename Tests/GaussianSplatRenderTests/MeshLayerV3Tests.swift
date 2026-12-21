@@ -55,20 +55,41 @@ private struct MeshV3Fixture {
     }
 
     struct Water {
-        var scaleA: (Float, Float) = (1.0, 1.5)
-        var scaleB: (Float, Float) = (2.0, 1.0)
-        var flowA: (Float, Float) = (0.014, 0.006)
-        var flowB: (Float, Float) = (-0.018, 0.009)
-        var bandFrequency: Float = 3.0
-        var bandSharpness: Float = 0.08
-        var rippleContrast: Float = 0.55
-        var shallowStrength: Float = 0.8
-        var nearGrazing: Float = 0.15
-        var farGrazing: Float = 0.85
-        var nearColor: (Float, Float, Float, Float) = (0.05, 0.08, 0.25, 1)
-        var farColor: (Float, Float, Float, Float) = (0.1, 0.55, 0.8, 1)
-        var bandColor: (Float, Float, Float, Float) = (0.2, 0.75, 0.95, 1)
-        var shallowColor: (Float, Float, Float, Float) = (0.35, 0.8, 0.9, 1)
+        var k: Float = 10.5
+        var curv: Float = 0.70
+        var speed: Float = 0.3590392
+        var origin: (Float, Float) = (0.75, -0.15)
+        var shoreFoam: (Float, Float) = (0.965, 0.99)
+        var shoreFoamNoiseOffset: Float = 0.03
+        var crestFoam: (Float, Float) = (0.988, 1.0)
+        var foamMix: Float = 0.5
+        var goldNoise: (Float, Float) = (0.66, 0.82)
+        var goldWave: (Float, Float) = (0.45, 0.75)
+        var lakebedRange: (Float, Float) = (0.52, 0.98)
+        var lakebedStrength: Float = 0.42
+        var crestAdd: Float = 0.5
+        var alphaCutoff: Float = 0.9925
+        var waveNoiseScale: Float = 1.5
+        var lakebedNoiseScale: Float = 2.6
+        var goldNoiseScale: Float = 12.0
+        var l1Color0: (Float, Float, Float, Float) = (0.02, 0.075, 0.17, 1)
+        var l1Color1: (Float, Float, Float, Float) = (0.04, 0.20, 0.32, 1)
+        var l1Color2: (Float, Float, Float, Float) = (0.08, 0.36, 0.46, 1)
+        var l1Color3: (Float, Float, Float, Float) = (0.22, 0.66, 0.66, 1)
+        var l1Color4: (Float, Float, Float, Float) = (0.36, 0.84, 0.84, 1)
+        var lakebedColor0: (Float, Float, Float, Float) = (0.10, 0.34, 0.28, 1)
+        var lakebedColor1: (Float, Float, Float, Float) = (0.28, 0.62, 0.50, 1)
+        var crestColor0: (Float, Float, Float, Float) = (0, 0, 0, 1)
+        var crestColor1: (Float, Float, Float, Float) = (0.01, 0.03, 0.03, 1)
+        var crestColor2: (Float, Float, Float, Float) = (0.05, 0.13, 0.11, 1)
+        var crestColor3: (Float, Float, Float, Float) = (0.11, 0.24, 0.21, 1)
+        var crestColor4: (Float, Float, Float, Float) = (0.16, 0.32, 0.28, 1)
+        var goldColor: (Float, Float, Float, Float) = (1.0, 0.82, 0.34, 1)
+        var foamColor: (Float, Float, Float, Float) = (0.84, 0.96, 1.0, 1)
+    }
+
+    struct GrassGround {
+        var bandColor: (Float, Float, Float, Float) = (0.62, 0.74, 0.82, 1)
     }
 
     struct Lawn {
@@ -93,6 +114,7 @@ private struct MeshV3Fixture {
         var style: Style? = nil
         var water: Water? = nil
         var lawn: Lawn? = nil
+        var grassGround: GrassGround? = nil
     }
 
     struct Texture {
@@ -182,17 +204,27 @@ private struct MeshV3Fixture {
             case 2:
                 let water = material.water ?? Water()
                 for value in [
-                    water.scaleA.0, water.scaleA.1,
-                    water.scaleB.0, water.scaleB.1,
-                    water.flowA.0, water.flowA.1,
-                    water.flowB.0, water.flowB.1,
-                    water.bandFrequency, water.bandSharpness,
-                    water.rippleContrast, water.shallowStrength,
-                    water.nearGrazing, water.farGrazing,
+                    water.k, water.curv, water.speed, water.origin.0,
+                    water.origin.1, water.shoreFoam.0, water.shoreFoam.1,
+                    water.shoreFoamNoiseOffset, water.crestFoam.0,
+                    water.crestFoam.1, water.foamMix, water.goldNoise.0,
+                    water.goldNoise.1, water.goldWave.0, water.goldWave.1,
+                    water.lakebedRange.0, water.lakebedRange.1,
+                    water.lakebedStrength, water.crestAdd, water.alphaCutoff,
+                    water.waveNoiseScale, water.lakebedNoiseScale,
+                    water.goldNoiseScale,
                 ] {
                     v3AppendF32(&data, value)
                 }
-                for color in [water.nearColor, water.farColor, water.bandColor, water.shallowColor] {
+                v3AppendU32(&data, 0) // params5.w reserved
+                for color in [
+                    water.l1Color0, water.l1Color1, water.l1Color2,
+                    water.l1Color3, water.l1Color4,
+                    water.lakebedColor0, water.lakebedColor1,
+                    water.crestColor0, water.crestColor1, water.crestColor2,
+                    water.crestColor3, water.crestColor4,
+                    water.goldColor, water.foamColor,
+                ] {
                     v3AppendF32(&data, color.0)
                     v3AppendF32(&data, color.1)
                     v3AppendF32(&data, color.2)
@@ -217,6 +249,14 @@ private struct MeshV3Fixture {
                 v3AppendF32(&data, lawn.wind.3)
                 v3AppendF32(&data, lawn.windHeightWeight)
                 v3AppendF32(&data, lawn.topDensity)
+            case 4:
+                let grass = material.grassGround ?? GrassGround()
+                v3AppendF32(&data, grass.bandColor.0)
+                v3AppendF32(&data, grass.bandColor.1)
+                v3AppendF32(&data, grass.bandColor.2)
+                v3AppendF32(&data, grass.bandColor.3)
+            case 5:
+                break
             default:
                 break
             }
@@ -242,13 +282,10 @@ private func fullV3Fixture() -> MeshV3Fixture {
         .init(position: (0.5, -1.5, 0.25), normal: (1, 0, 0), uv: (0.25, 0.75),
               color: (40, 80, 120, 255), style: (128, 128, 128, 128)),
     ]
-    fixture.indices = [0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2]
-    fixture.submeshes = [
-        .init(indexOffset: 0, indexCount: 3, materialIndex: 0),
-        .init(indexOffset: 3, indexCount: 3, materialIndex: 1),
-        .init(indexOffset: 6, indexCount: 3, materialIndex: 2),
-        .init(indexOffset: 9, indexCount: 3, materialIndex: 3),
-    ]
+    fixture.indices = Array(repeating: [UInt32(0), 1, 2], count: 6).flatMap { $0 }
+    fixture.submeshes = (0..<6).map { index in
+        .init(indexOffset: UInt32(index * 3), indexCount: 3, materialIndex: UInt32(index))
+    }
     fixture.textures = [
         .init(path: "env/grass.png", wrapFlags: 0x1),
         .init(path: "env/water.png", wrapFlags: 0x5),
@@ -260,11 +297,16 @@ private func fullV3Fixture() -> MeshV3Fixture {
         .init(flags: 0x1, kind: 1, color: (1, 1, 1, 1), textureIndex: 1,
               scroll: (0.01, -0.02), style: MeshV3Fixture.Style()),
         // water, no scroll
-        .init(flags: 0x1, kind: 2, color: (1, 1, 1, 1), textureIndex: 1,
+        .init(flags: 0x1, kind: 2, color: (1, 1, 1, 1), textureIndex: -1,
               water: MeshV3Fixture.Water()),
-        // lawn with scroll
+        // legacy lawn with scroll
         .init(flags: 0x1, kind: 3, color: (1, 1, 1, 1), textureIndex: 0,
               scroll: (0.03, 0.04), lawn: MeshV3Fixture.Lawn()),
+        // grass_ground, no scroll
+        .init(flags: 0x1, kind: 4, color: (1, 1, 1, 1), textureIndex: 0,
+              grassGround: MeshV3Fixture.GrassGround()),
+        // grass_blades, untextured no scroll
+        .init(flags: 0x1, kind: 5, color: (0.9, 0.95, 1.0, 1), textureIndex: -1),
     ]
     return fixture
 }
@@ -286,7 +328,7 @@ private func assertV3Throws(
 }
 
 final class MeshLayerV3FormatTests: XCTestCase {
-    func testDecodesV3AllFourKinds() throws {
+    func testDecodesV3AllSixKinds() throws {
         let layer = try GaussianSplatMeshLayer.load(data: fullV3Fixture().encoded())
         XCTAssertEqual(layer.version, 3)
         XCTAssertEqual(layer.versionDescription, "GMSL v3")
@@ -300,7 +342,7 @@ final class MeshLayerV3FormatTests: XCTestCase {
         XCTAssertEqual(layer.bounds.min, SIMD3(-1, -1.5, -4))
         XCTAssertEqual(layer.bounds.max, SIMD3(3, 2, 2))
 
-        XCTAssertEqual(layer.materials.count, 4)
+        XCTAssertEqual(layer.materials.count, 6)
         let unlit = layer.materials[0]
         XCTAssertEqual(unlit.kind, .unlit)
         XCTAssertNil(unlit.style)
@@ -324,21 +366,36 @@ final class MeshLayerV3FormatTests: XCTestCase {
         let water = layer.materials[2]
         XCTAssertEqual(water.kind, .water)
         XCTAssertNil(water.style)
+        XCTAssertNil(water.textureIndex)
         let wp = try XCTUnwrap(water.water)
-        XCTAssertEqual(wp.rippleScaleA, SIMD2(1.0, 1.5))
-        XCTAssertEqual(wp.rippleScaleB, SIMD2(2.0, 1.0))
-        XCTAssertEqual(wp.flowA, SIMD2(0.014, 0.006))
-        XCTAssertEqual(wp.flowB, SIMD2(-0.018, 0.009))
-        XCTAssertEqual(wp.bandFrequency, 3.0)
-        XCTAssertEqual(wp.bandSharpness, 0.08, accuracy: 1e-6)
-        XCTAssertEqual(wp.rippleContrast, 0.55, accuracy: 1e-6)
-        XCTAssertEqual(wp.shallowStrength, 0.8, accuracy: 1e-6)
-        XCTAssertEqual(wp.nearGrazing, 0.15, accuracy: 1e-6)
-        XCTAssertEqual(wp.farGrazing, 0.85, accuracy: 1e-6)
-        XCTAssertEqual(wp.nearColor, SIMD3(0.05, 0.08, 0.25))
-        XCTAssertEqual(wp.farColor, SIMD3(0.1, 0.55, 0.8))
-        XCTAssertEqual(wp.bandColor, SIMD3(0.2, 0.75, 0.95))
-        XCTAssertEqual(wp.shallowColor, SIMD3(0.35, 0.8, 0.9))
+        XCTAssertEqual(wp.k, 10.5, accuracy: 1e-5)
+        XCTAssertEqual(wp.curv, 0.70, accuracy: 1e-5)
+        XCTAssertEqual(wp.speed, 0.3590392, accuracy: 1e-6)
+        XCTAssertEqual(wp.origin, SIMD2<Float>(0.75, -0.15))
+        XCTAssertEqual(wp.shoreFoam, SIMD2<Float>(0.965, 0.99))
+        XCTAssertEqual(wp.shoreFoamNoiseOffset, 0.03, accuracy: 1e-6)
+        XCTAssertEqual(wp.crestFoam, SIMD2<Float>(0.988, 1.0))
+        XCTAssertEqual(wp.foamMix, 0.5, accuracy: 1e-6)
+        XCTAssertEqual(wp.goldNoise, SIMD2<Float>(0.66, 0.82))
+        XCTAssertEqual(wp.goldWave, SIMD2<Float>(0.45, 0.75))
+        XCTAssertEqual(wp.lakebedRange, SIMD2<Float>(0.52, 0.98))
+        XCTAssertEqual(wp.lakebedStrength, 0.42, accuracy: 1e-6)
+        XCTAssertEqual(wp.crestAdd, 0.5, accuracy: 1e-6)
+        XCTAssertEqual(wp.alphaCutoff, 0.9925, accuracy: 1e-6)
+        XCTAssertEqual(wp.waveNoiseScale, 1.5, accuracy: 1e-5)
+        XCTAssertEqual(wp.lakebedNoiseScale, 2.6, accuracy: 1e-5)
+        XCTAssertEqual(wp.goldNoiseScale, 12.0, accuracy: 1e-5)
+        XCTAssertEqual(wp.l1Colors.count, 5)
+        XCTAssertEqual(wp.l1Colors[0], SIMD3<Float>(0.02, 0.075, 0.17))
+        XCTAssertEqual(wp.l1Colors[4], SIMD3<Float>(0.36, 0.84, 0.84))
+        XCTAssertEqual(wp.lakebedColors, [
+            SIMD3<Float>(0.10, 0.34, 0.28), SIMD3<Float>(0.28, 0.62, 0.50),
+        ])
+        XCTAssertEqual(wp.crestColors.count, 5)
+        XCTAssertEqual(wp.crestColors[0], SIMD3<Float>(0, 0, 0))
+        XCTAssertEqual(wp.crestColors[4], SIMD3<Float>(0.16, 0.32, 0.28))
+        XCTAssertEqual(wp.goldColor, SIMD3<Float>(1.0, 0.82, 0.34))
+        XCTAssertEqual(wp.foamColor, SIMD3<Float>(0.84, 0.96, 1.0))
 
         let lawn = layer.materials[3]
         XCTAssertEqual(lawn.kind, .lawn)
@@ -356,15 +413,31 @@ final class MeshLayerV3FormatTests: XCTestCase {
         XCTAssertEqual(lp.windPhase, 0.3, accuracy: 1e-6)
         XCTAssertEqual(lp.windHeightWeight, 1.5, accuracy: 1e-6)
         XCTAssertEqual(lp.topDensity, 0.55, accuracy: 1e-6)
+
+        let grassGround = layer.materials[4]
+        XCTAssertEqual(grassGround.kind, .grassGround)
+        XCTAssertEqual(grassGround.textureIndex, 0)
+        let gp = try XCTUnwrap(grassGround.grassGround)
+        XCTAssertEqual(gp.bandColor, SIMD4<Float>(0.62, 0.74, 0.82, 1))
+
+        let blades = layer.materials[5]
+        XCTAssertEqual(blades.kind, .grassBlades)
+        XCTAssertNil(blades.textureIndex)
+        XCTAssertNil(blades.grassGround)
+        XCTAssertNil(blades.water)
+        XCTAssertNil(blades.style)
+        XCTAssertNil(blades.lawn)
+        XCTAssertEqual(blades.color, SIMD4<Float>(0.9, 0.95, 1.0, 1))
     }
 
     func testV3ExactEncodedSizeMatchesDocumentedLayout() {
-        // header 28 + 3*40 vertices + 12*4 indices + 4*12 submeshes
+        // header 28 + 3*40 vertices + 18*4 indices + 6*12 submeshes
         // + materials (header hasUVScroll set => 8-byte scroll on every record):
-        //   unlit 32, stylized 32+112, water 32+120, lawn 32+76
+        //   unlit 32, stylized 32+112, water 32+320, lawn 32+76,
+        //   grass_ground 32+16, grass_blades 32+0
         // + textures: (2+13+2) + (2+13+2)
-        let expected = 28 + 120 + 48 + 48
-            + 32 + 144 + 152 + 108
+        let expected = 28 + 120 + 72 + 72
+            + 32 + 144 + 352 + 108 + 48 + 32
             + 17 + 17
         XCTAssertEqual(fullV3Fixture().encoded().count, expected)
     }
@@ -435,7 +508,7 @@ final class MeshLayerV3FormatTests: XCTestCase {
     }
 
     func testV3RejectsInvalidKindAndReservedMaterialByte() {
-        for kind: UInt8 in [4, 5, 255] {
+        for kind: UInt8 in [6, 7, 255] {
             var fixture = fullV3Fixture()
             fixture.materials = [.init(flags: 0x1, kind: kind, textureIndex: -1)]
             fixture.submeshes = [.init(indexOffset: 0, indexCount: 3, materialIndex: 0)]
@@ -460,24 +533,31 @@ final class MeshLayerV3FormatTests: XCTestCase {
 
     func testV3RejectsInvalidWaterParameters() {
         let mutations: [(String, (inout MeshV3Fixture.Water) -> Void)] = [
-            ("nan scale", { $0.scaleA.0 = .nan }),
-            ("zero scale", { $0.scaleB.1 = 0 }),
-            ("negative scale", { $0.scaleA.1 = -1 }),
-            ("nan flow", { $0.flowA.0 = .infinity }),
-            ("same direction flow", { $0.flowA = (0.014, 0.006); $0.flowB = (0.014, 0.006) }),
-            ("orthogonal flow", { $0.flowA = (0.01, 0.0); $0.flowB = (0.0, 0.01) }),
-            ("zero frequency", { $0.bandFrequency = 0 }),
-            ("negative sharpness", { $0.bandSharpness = -0.1 }),
-            ("contrast high", { $0.rippleContrast = 1.2 }),
-            ("negative shallow", { $0.shallowStrength = -1 }),
-            ("near range", { $0.nearGrazing = -0.1 }),
-            ("far range", { $0.farGrazing = 1.1 }),
-            ("inverted grazing", { $0.nearGrazing = 0.9; $0.farGrazing = 0.2 }),
-            ("equal grazing", { $0.nearGrazing = 0.5; $0.farGrazing = 0.5 }),
-            ("negative near color", { $0.nearColor.0 = -0.01 }),
-            ("nan far color", { $0.farColor.1 = .nan }),
-            ("negative band color", { $0.bandColor.2 = -1 }),
-            ("nan shallow color alpha", { $0.shallowColor.3 = .nan }),
+            ("nan k", { $0.k = .nan }),
+            ("zero k", { $0.k = 0 }),
+            ("negative curv", { $0.curv = -1 }),
+            ("negative speed", { $0.speed = -0.1 }),
+            ("nan origin", { $0.origin.0 = .nan }),
+            ("shore foam inverted", { $0.shoreFoam = (0.99, 0.90) }),
+            ("shore foam negative", { $0.shoreFoam = (-0.1, 0.5) }),
+            ("shore foam high", { $0.shoreFoam = (0.5, 1.1) }),
+            ("nan shore offset", { $0.shoreFoamNoiseOffset = .nan }),
+            ("crest foam equal", { $0.crestFoam = (0.5, 0.5) }),
+            ("foam mix high", { $0.foamMix = 1.2 }),
+            ("gold noise inverted", { $0.goldNoise = (0.8, 0.6) }),
+            ("gold wave out of range", { $0.goldWave = (0.0, 1.5) }),
+            ("lakebed range inverted", { $0.lakebedRange = (0.9, 0.2) }),
+            ("negative lakebed strength", { $0.lakebedStrength = -1 }),
+            ("negative crest add", { $0.crestAdd = -0.01 }),
+            ("alpha cutoff high", { $0.alphaCutoff = 1.1 }),
+            ("zero wave noise scale", { $0.waveNoiseScale = 0 }),
+            ("negative lakebed noise scale", { $0.lakebedNoiseScale = -1 }),
+            ("nan gold noise scale", { $0.goldNoiseScale = .nan }),
+            ("negative l1 color", { $0.l1Color2.0 = -0.01 }),
+            ("nan lakebed color", { $0.lakebedColor1.1 = .nan }),
+            ("negative crest color", { $0.crestColor3.2 = -1 }),
+            ("nan gold color", { $0.goldColor.1 = .nan }),
+            ("inf foam color", { $0.foamColor.0 = .infinity }),
         ]
         for (name, mutate) in mutations {
             var fixture = fullV3Fixture()
@@ -499,6 +579,80 @@ final class MeshLayerV3FormatTests: XCTestCase {
                     return XCTFail("Expected invalidData for water blend flag \(flag), got \(error)")
                 }
             }
+        }
+    }
+
+    func testV3RejectsInvalidGrassGroundAndBladesParameters() {
+        let mutations: [(String, (inout MeshV3Fixture.GrassGround) -> Void)] = [
+            ("band alpha half", { $0.bandColor.3 = 0.5 }),
+            ("band alpha nan", { $0.bandColor.3 = .nan }),
+            ("negative band", { $0.bandColor.0 = -0.1 }),
+            ("nan band", { $0.bandColor.1 = .nan }),
+        ]
+        for (name, mutate) in mutations {
+            var fixture = fullV3Fixture()
+            var grass = MeshV3Fixture.GrassGround()
+            mutate(&grass)
+            fixture.materials[4].grassGround = grass
+            assertV3Throws(fixture) { error in
+                guard case .invalidData = error else {
+                    return XCTFail("\(name): expected invalidData, got \(error)")
+                }
+            }
+        }
+
+        for flag: UInt16 in [0x4, 0x8, 0xC] {
+            var fixture = fullV3Fixture()
+            fixture.materials[4].flags = 0x1 | flag
+            assertV3Throws(fixture) { error in
+                guard case .invalidData = error else {
+                    return XCTFail("Expected invalidData for grass_ground blend flag \(flag), got \(error)")
+                }
+            }
+            var bladesFixture = fullV3Fixture()
+            bladesFixture.materials[5].flags = 0x1 | flag
+            assertV3Throws(bladesFixture) { error in
+                guard case .invalidData = error else {
+                    return XCTFail("Expected invalidData for grass_blades blend flag \(flag), got \(error)")
+                }
+            }
+        }
+
+        // grass_ground requires a texture.
+        var untexturedGround = fullV3Fixture()
+        untexturedGround.materials[4].textureIndex = -1
+        assertV3Throws(untexturedGround) { error in
+            guard case .invalidReference = error else {
+                return XCTFail("Expected invalidReference for untextured grass_ground, got \(error)")
+            }
+        }
+
+        // grass_blades must be untextured.
+        var texturedBlades = fullV3Fixture()
+        texturedBlades.materials[5].textureIndex = 0
+        assertV3Throws(texturedBlades) { error in
+            guard case .invalidData = error else {
+                return XCTFail("Expected invalidData for textured grass_blades, got \(error)")
+            }
+        }
+
+        // Non-zero reserved float slot inside the water block is rejected.
+        var encoded = [UInt8](fullV3Fixture().encoded())
+        let materialOffset = 28 + 3 * 40 + 18 * 4 + 6 * 12
+        // Header hasUVScroll set: every base record is 32 bytes.
+        let waterRecord = materialOffset + 32 + (32 + 112)
+        let reservedOffset = waterRecord + 32 + 80 + 12
+        encoded[reservedOffset] = 1
+        do {
+            _ = try GaussianSplatMeshLayer.load(data: Data(encoded))
+            XCTFail("Expected non-zero water reserved parameter to be rejected")
+        } catch let error as GaussianSplatMeshLayerError {
+            guard case .invalidData(let message) = error else {
+                return XCTFail("Expected invalidData, got \(error)")
+            }
+            XCTAssertTrue(message.lowercased().contains("reserved"))
+        } catch {
+            XCTFail("Unexpected error: \(error)")
         }
     }
 
@@ -690,24 +844,34 @@ final class MeshLayerV3RenderContractTests: XCTestCase {
         return String(source[startRange.lowerBound..<endRange.lowerBound])
     }
 
-    func testV3WaterAndLawnUniformLayoutStrides() throws {
-        XCTAssertEqual(GaussianMeshGPUFormat.waterMaterialUniformsStride, 176)
+    func testV3WaterGrassAndLawnUniformLayoutStrides() throws {
+        XCTAssertEqual(GaussianMeshGPUFormat.waterMaterialUniformsStride, 368)
         XCTAssertEqual(GaussianMeshGPUFormat.lawnMaterialUniformsStride, 128)
-        XCTAssertEqual(MemoryLayout<GaussianMeshWaterMaterialUniforms>.stride, 176)
+        XCTAssertEqual(GaussianMeshGPUFormat.grassGroundMaterialUniformsStride, 64)
+        XCTAssertEqual(GaussianMeshGPUFormat.grassBladesMaterialUniformsStride, 48)
+        XCTAssertEqual(MemoryLayout<GaussianMeshWaterMaterialUniforms>.stride, 368)
         XCTAssertEqual(MemoryLayout<GaussianMeshLawnMaterialUniforms>.stride, 128)
+        XCTAssertEqual(MemoryLayout<GaussianMeshGrassGroundMaterialUniforms>.stride, 64)
+        XCTAssertEqual(MemoryLayout<GaussianMeshGrassBladesMaterialUniforms>.stride, 48)
 
         // Every field offset in the water uniform (matches Metal struct order).
         XCTAssertEqual(MemoryLayout<GaussianMeshWaterMaterialUniforms>.offset(of: \.color), 0)
         XCTAssertEqual(MemoryLayout<GaussianMeshWaterMaterialUniforms>.offset(of: \.uvScroll), 16)
         XCTAssertEqual(MemoryLayout<GaussianMeshWaterMaterialUniforms>.offset(of: \.emissivePulse), 32)
-        XCTAssertEqual(MemoryLayout<GaussianMeshWaterMaterialUniforms>.offset(of: \.rippleScale), 48)
-        XCTAssertEqual(MemoryLayout<GaussianMeshWaterMaterialUniforms>.offset(of: \.flow), 64)
-        XCTAssertEqual(MemoryLayout<GaussianMeshWaterMaterialUniforms>.offset(of: \.rippleParams), 80)
-        XCTAssertEqual(MemoryLayout<GaussianMeshWaterMaterialUniforms>.offset(of: \.viewRamp), 96)
-        XCTAssertEqual(MemoryLayout<GaussianMeshWaterMaterialUniforms>.offset(of: \.nearColor), 112)
-        XCTAssertEqual(MemoryLayout<GaussianMeshWaterMaterialUniforms>.offset(of: \.farColor), 128)
-        XCTAssertEqual(MemoryLayout<GaussianMeshWaterMaterialUniforms>.offset(of: \.bandColor), 144)
-        XCTAssertEqual(MemoryLayout<GaussianMeshWaterMaterialUniforms>.offset(of: \.shallowColor), 160)
+        XCTAssertEqual(MemoryLayout<GaussianMeshWaterMaterialUniforms>.offset(of: \.params0), 48)
+        XCTAssertEqual(MemoryLayout<GaussianMeshWaterMaterialUniforms>.offset(of: \.params1), 64)
+        XCTAssertEqual(MemoryLayout<GaussianMeshWaterMaterialUniforms>.offset(of: \.params2), 80)
+        XCTAssertEqual(MemoryLayout<GaussianMeshWaterMaterialUniforms>.offset(of: \.params3), 96)
+        XCTAssertEqual(MemoryLayout<GaussianMeshWaterMaterialUniforms>.offset(of: \.params4), 112)
+        XCTAssertEqual(MemoryLayout<GaussianMeshWaterMaterialUniforms>.offset(of: \.params5), 128)
+        XCTAssertEqual(MemoryLayout<GaussianMeshWaterMaterialUniforms>.offset(of: \.l1Color0), 144)
+        XCTAssertEqual(MemoryLayout<GaussianMeshWaterMaterialUniforms>.offset(of: \.l1Color4), 208)
+        XCTAssertEqual(MemoryLayout<GaussianMeshWaterMaterialUniforms>.offset(of: \.lakebedColor0), 224)
+        XCTAssertEqual(MemoryLayout<GaussianMeshWaterMaterialUniforms>.offset(of: \.lakebedColor1), 240)
+        XCTAssertEqual(MemoryLayout<GaussianMeshWaterMaterialUniforms>.offset(of: \.crestColor0), 256)
+        XCTAssertEqual(MemoryLayout<GaussianMeshWaterMaterialUniforms>.offset(of: \.crestColor4), 320)
+        XCTAssertEqual(MemoryLayout<GaussianMeshWaterMaterialUniforms>.offset(of: \.goldColor), 336)
+        XCTAssertEqual(MemoryLayout<GaussianMeshWaterMaterialUniforms>.offset(of: \.foamColor), 352)
 
         // Every field offset in the lawn uniform (matches Metal struct order).
         XCTAssertEqual(MemoryLayout<GaussianMeshLawnMaterialUniforms>.offset(of: \.color), 0)
@@ -718,6 +882,14 @@ final class MeshLayerV3RenderContractTests: XCTestCase {
         XCTAssertEqual(MemoryLayout<GaussianMeshLawnMaterialUniforms>.offset(of: \.tipColor), 80)
         XCTAssertEqual(MemoryLayout<GaussianMeshLawnMaterialUniforms>.offset(of: \.tileScale), 96)
         XCTAssertEqual(MemoryLayout<GaussianMeshLawnMaterialUniforms>.offset(of: \.windParams), 112)
+
+        XCTAssertEqual(MemoryLayout<GaussianMeshGrassGroundMaterialUniforms>.offset(of: \.color), 0)
+        XCTAssertEqual(MemoryLayout<GaussianMeshGrassGroundMaterialUniforms>.offset(of: \.uvScroll), 16)
+        XCTAssertEqual(MemoryLayout<GaussianMeshGrassGroundMaterialUniforms>.offset(of: \.emissivePulse), 32)
+        XCTAssertEqual(MemoryLayout<GaussianMeshGrassGroundMaterialUniforms>.offset(of: \.bandColor), 48)
+        XCTAssertEqual(MemoryLayout<GaussianMeshGrassBladesMaterialUniforms>.offset(of: \.color), 0)
+        XCTAssertEqual(MemoryLayout<GaussianMeshGrassBladesMaterialUniforms>.offset(of: \.uvScroll), 16)
+        XCTAssertEqual(MemoryLayout<GaussianMeshGrassBladesMaterialUniforms>.offset(of: \.emissivePulse), 32)
         try GaussianMeshGPUFormat.validateLayout()
     }
 
@@ -730,7 +902,10 @@ final class MeshLayerV3RenderContractTests: XCTestCase {
                 materialIndex: index
             )
         }
-        XCTAssertEqual(families, [.unlit, .stylized, .water, .lawn])
+        XCTAssertEqual(
+            families,
+            [.unlit, .stylized, .water, .lawn, .grassGround, .grassBlades]
+        )
 
         let unlit = GaussianSplatMeshMaterial(flags: [.unlit])
         let stylized = GaussianSplatMeshMaterial(
@@ -764,6 +939,57 @@ final class MeshLayerV3RenderContractTests: XCTestCase {
                 ),
                 materialIndex: 0
             )
+        )
+        // grass_ground requires params + a texture; grass_blades must be untextured.
+        XCTAssertThrowsError(
+            try GaussianMeshShaderFamily.resolve(
+                layerVersion: 3,
+                material: GaussianSplatMeshMaterial(
+                    textureIndex: 0,
+                    kind: .grassGround
+                ),
+                materialIndex: 0
+            )
+        )
+        XCTAssertThrowsError(
+            try GaussianMeshShaderFamily.resolve(
+                layerVersion: 3,
+                material: GaussianSplatMeshMaterial(
+                    kind: .grassGround,
+                    grassGround: GaussianSplatMeshGrassGroundParameters()
+                ),
+                materialIndex: 0
+            )
+        )
+        XCTAssertThrowsError(
+            try GaussianMeshShaderFamily.resolve(
+                layerVersion: 3,
+                material: GaussianSplatMeshMaterial(
+                    textureIndex: 0,
+                    kind: .grassBlades
+                ),
+                materialIndex: 0
+            )
+        )
+        XCTAssertEqual(
+            try GaussianMeshShaderFamily.resolve(
+                layerVersion: 3,
+                material: GaussianSplatMeshMaterial(
+                    textureIndex: 0,
+                    kind: .grassGround,
+                    grassGround: GaussianSplatMeshGrassGroundParameters()
+                ),
+                materialIndex: 0
+            ),
+            .grassGround
+        )
+        XCTAssertEqual(
+            try GaussianMeshShaderFamily.resolve(
+                layerVersion: 3,
+                material: GaussianSplatMeshMaterial(kind: .grassBlades),
+                materialIndex: 0
+            ),
+            .grassBlades
         )
     }
 
@@ -842,6 +1068,9 @@ final class MeshLayerV3RenderContractTests: XCTestCase {
             "meshLayerWaterFragment",
             "meshLayerLawnVertex",
             "meshLayerLawnFragment",
+            "meshLayerGrassGroundFragment",
+            "meshLayerGrassBladesVertex",
+            "meshLayerGrassBladesFragment",
         ] {
             XCTAssertNotNil(library.makeFunction(name: name), "missing Metal entry point \(name)")
         }
@@ -852,14 +1081,21 @@ final class MeshLayerV3RenderContractTests: XCTestCase {
         XCTAssertEqual(GaussianSplatMeshMaterialKind.stylized.rawValue, 1)
         XCTAssertEqual(GaussianSplatMeshMaterialKind.water.rawValue, 2)
         XCTAssertEqual(GaussianSplatMeshMaterialKind.lawn.rawValue, 3)
-        XCTAssertEqual(GaussianSplatMeshMaterialKind.allCases.count, 4)
+        XCTAssertEqual(GaussianSplatMeshMaterialKind.grassGround.rawValue, 4)
+        XCTAssertEqual(GaussianSplatMeshMaterialKind.grassBlades.rawValue, 5)
+        XCTAssertEqual(GaussianSplatMeshMaterialKind.allCases.count, 6)
     }
 
-    func testV3ShaderDefinesWaterAndLawnBranches() throws {
+    func testV3ShaderDefinesWaterGrassAndLawnBranches() throws {
         let shader = try shaderSource()
         XCTAssertTrue(shader.contains("struct MeshWaterMaterialUniforms"))
         XCTAssertTrue(shader.contains("struct MeshLawnMaterialUniforms"))
+        XCTAssertTrue(shader.contains("struct MeshGrassGroundMaterialUniforms"))
+        XCTAssertTrue(shader.contains("struct MeshGrassBladesMaterialUniforms"))
         XCTAssertTrue(shader.contains("fragment float4 meshLayerWaterFragment"))
+        XCTAssertTrue(shader.contains("fragment float4 meshLayerGrassGroundFragment"))
+        XCTAssertTrue(shader.contains("vertex MeshGrassBladesVaryings meshLayerGrassBladesVertex"))
+        XCTAssertTrue(shader.contains("fragment float4 meshLayerGrassBladesFragment"))
         XCTAssertTrue(shader.contains("vertex MeshLawnVaryings meshLayerLawnVertex"))
         XCTAssertTrue(shader.contains("fragment float4 meshLayerLawnFragment"))
 
@@ -868,22 +1104,69 @@ final class MeshLayerV3RenderContractTests: XCTestCase {
             from: "fragment float4 meshLayerWaterFragment",
             to: "// MARK: - GMSL v3 shell-lawn"
         )
-        // View-angle ramp, two opposing ripple flows, cel bands, baked shore
-        // brightening from vertex color alpha, and gated Mesh time.
-        XCTAssertTrue(waterBlock.contains("material.viewRamp"))
-        XCTAssertTrue(waterBlock.contains("material.nearColor"))
-        XCTAssertTrue(waterBlock.contains("material.farColor"))
-        XCTAssertTrue(waterBlock.contains("material.flow"))
-        XCTAssertTrue(waterBlock.contains("material.rippleScale"))
-        XCTAssertTrue(waterBlock.contains("material.bandColor"))
-        XCTAssertTrue(waterBlock.contains("material.shallowColor"))
-        XCTAssertTrue(waterBlock.contains("in.color.a"))
-        XCTAssertTrue(waterBlock.contains("in.time"))
+        // v21 five-layer procedural water: params0..5, 14 palette colors,
+        // cylinder FBM, shoreT discard, no view/depth/reflection terms.
+        for needle in [
+            "material.params0", "material.params1", "material.params2",
+            "material.params3", "material.params4", "material.params5",
+            "material.l1Color0", "material.l1Color4",
+            "material.lakebedColor0", "material.lakebedColor1",
+            "material.crestColor0", "material.crestColor4",
+            "material.goldColor", "material.foamColor",
+            "in.color.a", "in.time", "discard_fragment()", "meshNoiseFBM",
+            "1.6 * cos(3.5 * ud)", "1.6 * sin(3.5 * ud)",
+        ] {
+            XCTAssertTrue(waterBlock.contains(needle), "water shader missing \(needle)")
+        }
+        XCTAssertFalse(waterBlock.contains("nearGrazing"))
+        XCTAssertFalse(waterBlock.contains("rippleScale"))
         XCTAssertFalse(waterBlock.contains("sceneDepth"))
         XCTAssertFalse(waterBlock.contains("depth2d"))
-        XCTAssertFalse(waterBlock.contains("position.x +="))
+        XCTAssertFalse(waterBlock.contains("Fresnel"))
+        XCTAssertFalse(waterBlock.contains("reflection"))
         XCTAssertFalse(waterBlock.contains("render_target_array_index"))
         XCTAssertFalse(waterBlock.contains("viewport_array_index"))
+
+        let grassGroundBlock = try sourceBlock(
+            shader,
+            from: "fragment float4 meshLayerGrassGroundFragment",
+            to: "// MARK: - GMSL v3 grass_blades"
+        )
+        for needle in [
+            "material.bandColor.rgb", "in.time", "in.worldPosition.xz",
+            "0.9271839", "0.3746066", "1.3", "1.2566371",
+            "0.55", "0.95", "0.85", "meshNoiseFBM",
+            "baseColorTexture.sample", "material.color.rgb",
+        ] {
+            XCTAssertTrue(grassGroundBlock.contains(needle), "grass_ground missing \(needle)")
+        }
+        XCTAssertFalse(grassGroundBlock.contains("discard_fragment()"))
+
+        let grassBladesVertex = try sourceBlock(
+            shader,
+            from: "vertex MeshGrassBladesVaryings meshLayerGrassBladesVertex",
+            to: "fragment float4 meshLayerGrassBladesFragment"
+        )
+        for needle in [
+            "[[vertex_id]]", "[[amplification_id]]", "v.style.x", "v.style.y",
+            "2.4106779", "0.9739771", "2.5132742", "sin(2.3 * phase + 1.7)",
+            "7.0", "0.055", "0.9271839", "0.3746066",
+            "u.timeParams.x", "restPhase", "restWave", "v.color",
+        ] {
+            XCTAssertTrue(grassBladesVertex.contains(needle), "grass_blades vertex missing \(needle)")
+        }
+        let grassBladesFragment = try sourceBlock(
+            shader,
+            from: "fragment float4 meshLayerGrassBladesFragment",
+            to: "// MARK: - Stereo post processing"
+        )
+        for needle in [
+            "meshNoiseFBM(in.worldPosition * 9.0", "0.92", "1.04",
+            "material.color.rgb", "in.color.rgb", "meshLayerBlendOutput",
+        ] {
+            XCTAssertTrue(grassBladesFragment.contains(needle), "grass_blades fragment missing \(needle)")
+        }
+        XCTAssertFalse(grassBladesFragment.contains("baseColorTexture.sample"))
 
         let lawnVertex = try sourceBlock(
             shader,
@@ -902,7 +1185,7 @@ final class MeshLayerV3RenderContractTests: XCTestCase {
         let lawnFragment = try sourceBlock(
             shader,
             from: "fragment float4 meshLayerLawnFragment",
-            to: "// MARK: - Stereo post processing"
+            to: "// MARK: - GMSL v3 grass_ground"
         )
         XCTAssertTrue(lawnFragment.contains("material.rootColor"))
         XCTAssertTrue(lawnFragment.contains("material.tipColor"))
@@ -919,6 +1202,7 @@ final class MeshLayerV3RenderContractTests: XCTestCase {
             "vertex MeshVaryings meshLayerVertex",
             "vertex MeshStylizedVaryings meshLayerStylizedVertex",
             "vertex MeshLawnVaryings meshLayerLawnVertex",
+            "vertex MeshGrassBladesVaryings meshLayerGrassBladesVertex",
         ] {
             let range = try XCTUnwrap(shader.range(of: entry))
             let bodyEnd = try XCTUnwrap(
@@ -950,7 +1234,19 @@ final class MeshLayerV3RenderContractTests: XCTestCase {
             to: "fragment float4 meshLayerLawnFragment"
         )
         XCTAssertTrue(lawnVertex.contains("u.timeParams.x * material.windParams.z"))
-        XCTAssertFalse(lawnVertex.contains("request.time"))
+        let bladesVertex = try sourceBlock(
+            shader,
+            from: "vertex MeshGrassBladesVaryings meshLayerGrassBladesVertex",
+            to: "fragment float4 meshLayerGrassBladesFragment"
+        )
+        XCTAssertTrue(bladesVertex.contains("u.timeParams.x"))
+        let groundFragment = try sourceBlock(
+            shader,
+            from: "fragment float4 meshLayerGrassGroundFragment",
+            to: "// MARK: - GMSL v3 grass_blades"
+        )
+        XCTAssertTrue(groundFragment.contains("in.time"))
+        XCTAssertFalse(shader.contains("request.time"))
         XCTAssertFalse(shader.contains("timeSeconds"))
 
         // Disabled Mesh animation freezes time to 0, so the rest-pose terms
@@ -982,8 +1278,9 @@ final class MeshLayerV3RenderContractTests: XCTestCase {
             encoding: .utf8
         )
         for needle in [
-            "GMSL v3", "v1/v2/v3", "water", "lawn", "shell", "120-byte", "76-byte",
-            "0.7 API line",
+            "GMSL v3", "v1/v2/v3", "water", "lawn", "grass_ground",
+            "grass_blades", "shell", "320-byte", "16-byte", "76-byte",
+            "0.8 API line",
         ] {
             XCTAssertTrue(readme.contains(needle), "README missing \(needle)")
         }
@@ -993,7 +1290,9 @@ final class MeshLayerV3RenderContractTests: XCTestCase {
         )
         for needle in [
             "GMSL v3", "kind", "unlit", "stylized", "water", "lawn",
-            "120-byte", "76-byte", "shellCount", "amplification_id",
+            "grass_ground", "grass_blades", "320-byte", "16-byte",
+            "76-byte", "shellCount", "amplification_id",
+            "params5", "meshLayerGrassGroundFragment",
         ] {
             XCTAssertTrue(formatDoc.contains(needle), "mesh-layer-format missing \(needle)")
         }
@@ -1003,6 +1302,6 @@ final class MeshLayerV3RenderContractTests: XCTestCase {
             ),
             encoding: .utf8
         )
-        XCTAssertTrue(version.contains("0.7.0"))
+        XCTAssertTrue(version.contains("0.8.0"))
     }
 }

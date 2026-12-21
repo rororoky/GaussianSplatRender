@@ -715,73 +715,244 @@ fragment float4 meshLayerStylizedFragment(
     return meshLayerBlendOutput(rgb, alpha, material.uvScroll.z);
 }
 
-// MARK: - GMSL v3 water Mesh material
+// MARK: - GMSL v3 procedural noise helpers
+
+// Deterministic Blender-like 3D value-noise FBM approximation. Output is
+// normalized to 0...1 with ~0.5 mean; detail is the rounded octave count
+// above the base octave and roughness is the per-octave amplitude falloff.
+static float meshHash31(float3 p) {
+    p = fract(p * float3(0.1031, 0.1030, 0.0973));
+    p += dot(p, p.yzx + 33.33);
+    return fract((p.x + p.y) * p.z);
+}
+
+static float meshValueNoise(float3 p) {
+    float3 cell = floor(p);
+    float3 f = fract(p);
+    float3 u = f * f * (3.0 - 2.0 * f);
+    float n000 = meshHash31(cell + float3(0.0, 0.0, 0.0));
+    float n100 = meshHash31(cell + float3(1.0, 0.0, 0.0));
+    float n010 = meshHash31(cell + float3(0.0, 1.0, 0.0));
+    float n110 = meshHash31(cell + float3(1.0, 1.0, 0.0));
+    float n001 = meshHash31(cell + float3(0.0, 0.0, 1.0));
+    float n101 = meshHash31(cell + float3(1.0, 0.0, 1.0));
+    float n011 = meshHash31(cell + float3(0.0, 1.0, 1.0));
+    float n111 = meshHash31(cell + float3(1.0, 1.0, 1.0));
+    float nx00 = mix(n000, n100, u.x);
+    float nx10 = mix(n010, n110, u.x);
+    float nx01 = mix(n001, n101, u.x);
+    float nx11 = mix(n011, n111, u.x);
+    float nxy0 = mix(nx00, nx10, u.y);
+    float nxy1 = mix(nx01, nx11, u.y);
+    return mix(nxy0, nxy1, u.z);
+}
+
+static float meshNoiseFBM(float3 p, float detail, float roughness) {
+    int octaves = 1 + int(round(clamp(detail, 0.0, 6.0)));
+    float persistence = clamp(roughness, 0.0, 1.0);
+    float sum = 0.0;
+    float amplitude = 1.0;
+    float normalization = 0.0;
+    float frequency = 1.0;
+    for (int octave = 0; octave < 8; ++octave) {
+        if (octave >= octaves) { break; }
+        sum += amplitude * meshValueNoise(p * frequency);
+        normalization += amplitude;
+        amplitude *= persistence;
+        frequency *= 2.0;
+    }
+    return clamp(sum / max(normalization, 1e-5), 0.0, 1.0);
+}
+
+static float meshEase01(float t) {
+    t = clamp(t, 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
+}
+
+static float meshEaseRampScalar(float x, float low, float high) {
+    if (!(high > low)) {
+        return x >= high ? 1.0 : 0.0;
+    }
+    return meshEase01((x - low) / (high - low));
+}
+
+// Five-stop Blender EASE ColorRamp; `stops.xyzw` are the first four stop
+// positions and the fifth stop is stops.x + 1.0 (0.0 -> 1.0 reference ramp).
+static float3 meshEaseRamp5(
+    float x,
+    float4 stops,
+    float3 c0,
+    float3 c1,
+    float3 c2,
+    float3 c3,
+    float3 c4
+) {
+    x = clamp(x, 0.0, 1.0);
+    if (x < stops.y) {
+        return mix(c0, c1, meshEase01((x - stops.x) / max(stops.y - stops.x, 1e-5)));
+    }
+    if (x < stops.z) {
+        return mix(c1, c2, meshEase01((x - stops.y) / max(stops.z - stops.y, 1e-5)));
+    }
+    if (x < stops.w) {
+        return mix(c2, c3, meshEase01((x - stops.z) / max(stops.w - stops.z, 1e-5)));
+    }
+    return mix(c3, c4, meshEase01((x - stops.w) / max(stops.x + 1.0 - stops.w, 1e-5)));
+}
+
+// MARK: - GMSL v3 v21 water Mesh material
 //
 // Keep in sync with GaussianMeshWaterMaterialUniforms in
-// GaussianSplatMeshResources.swift. Water is opaque: a view-angle ramp from
-// nearColor to farColor, two opposing scrolling cel ripple bands driven by the
-// gated Mesh time passed through MeshStylizedVaryings.time, and baked
-// shore/shallow brightening from vertex color alpha (no scene-depth binding,
-// no planar reflection, no vertex wave motion).
+// GaussianSplatMeshResources.swift. Pure procedural, view-independent v21
+// five-layer lake: L1 shoreT depth gradient, L1b static lakebed mottle,
+// L2 additive crest lines, L4 gold glints, L5 shore/crest foam, and an
+// opaque/discard cut at shoreT > alphaCutoff. The wave noise follows the
+// co-moving coordinate ud via a cylindrical mapping; gated Mesh time keeps
+// t = 0 as the authored static frame. No texture, scene depth, Fresnel or
+// planar reflection is used.
 
 struct MeshWaterMaterialUniforms {
     float4 color;         // linear RGBA multiplier
     float4 uvScroll;      // xy: scroll offset, z: premultiplied flag
     float4 emissivePulse; // x: amplitude, y: phase angle, z: emissive flag
-    float4 rippleScale;   // xy: layer A scale, zw: layer B scale
-    float4 flow;          // xy: layer A flow UV/s, zw: layer B flow UV/s
-    float4 rippleParams;  // x bandFrequency, y bandSharpness, z contrast, w shallowStrength
-    float4 viewRamp;      // x nearGrazing, y farGrazing
-    float4 nearColor;
-    float4 farColor;
-    float4 bandColor;
-    float4 shallowColor;
+    float4 params0;       // x K, y curv, z speed, w originX
+    float4 params1;       // x originZ, y shoreFoam low, z shoreFoam high, w shoreFoamNoiseOffset
+    float4 params2;       // x crestFoam low, y crestFoam high, z foamMix, w goldNoise low
+    float4 params3;       // x goldNoise high, y goldWave low, z goldWave high, w lakebedRange low
+    float4 params4;       // x lakebedRange high, y lakebedStrength, z crestAdd, w alphaCutoff
+    float4 params5;       // x waveNoiseScale, y lakebedNoiseScale, z goldNoiseScale, w reserved
+    float4 l1Color0;
+    float4 l1Color1;
+    float4 l1Color2;
+    float4 l1Color3;
+    float4 l1Color4;
+    float4 lakebedColor0;
+    float4 lakebedColor1;
+    float4 crestColor0;
+    float4 crestColor1;
+    float4 crestColor2;
+    float4 crestColor3;
+    float4 crestColor4;
+    float4 goldColor;
+    float4 foamColor;
 };
-
-inline float meshWaterCelBand(float phase, float sharpness) {
-    float wave = sin(phase) * 0.5 + 0.5;
-    float edge = max(sharpness, 1e-4);
-    return smoothstep(0.5 - edge, 0.5 + edge, wave);
-}
 
 fragment float4 meshLayerWaterFragment(
     MeshStylizedVaryings in [[stage_in]],
-    constant MeshWaterMaterialUniforms &material [[buffer(0)]],
-    texture2d<float> baseColorTexture [[texture(0)]],
-    sampler baseColorSampler [[sampler(0)]]
+    constant MeshWaterMaterialUniforms &material [[buffer(0)]]
 ) {
-    float4 texel = baseColorTexture.sample(baseColorSampler, in.uv);
-    float3 base = material.color.rgb * in.color.rgb * texel.rgb;
+    // Runtime world XZ minus the lake centre, projected on the shared 22° wind frame.
+    const float2 wind = float2(0.9271839, 0.3746066);
+    const float2 perpWind = float2(-0.3746066, 0.9271839);
+    float2 origin = float2(material.params0.w, material.params1.x);
+    float2 p = in.worldPosition.xz - origin;
+    float u = dot(p, wind);
+    float v = dot(p, perpWind);
+    float k = material.params0.x;
+    float curv = material.params0.y;
+    float speed = material.params0.z;
+    float ud = u - speed * in.time;
+    float phase = k * ud + curv * v * v;
 
-    float3 n = normalize(in.normal);
-    float3 viewVector = normalize(in.cameraWorld - in.worldPosition);
-    float ndv = clamp(dot(n, viewVector), 0.0, 1.0);
-    float grazing = 1.0 - ndv;
-    float span = max(material.viewRamp.y - material.viewRamp.x, 1e-4);
-    float ramp = clamp((grazing - material.viewRamp.x) / span, 0.0, 1.0);
-    float3 rampColor = mix(material.nearColor.rgb, material.farColor.rgb, ramp);
-
-    float time = in.time;
-    float2 uvA = in.uv * material.rippleScale.xy + material.flow.xy * time;
-    float2 uvB = in.uv * material.rippleScale.zw + material.flow.zw * time;
-    float frequency = max(material.rippleParams.x, 1e-3);
-    float sharpness = max(material.rippleParams.y, 1e-4);
-    float phaseA = (uvA.x + uvA.y) * 6.2831853 * frequency;
-    float phaseB = (uvB.x - uvB.y) * 6.2831853 * frequency;
-    float rippleA = meshWaterCelBand(phaseA, sharpness);
-    float rippleB = meshWaterCelBand(phaseB, sharpness);
-    float ripple = max(rippleA, rippleB);
-
-    float3 rgb = base * rampColor;
-    rgb = mix(
-        rgb,
-        rgb + material.bandColor.rgb,
-        ripple * clamp(material.rippleParams.z, 0.0, 1.0)
+    // Wave noise sampled on the co-moving cylinder (r=1.6, 3.5 rad, 0.9 axial).
+    float3 cylinder = float3(
+        1.6 * cos(3.5 * ud),
+        1.6 * sin(3.5 * ud),
+        0.9 * v
     );
-    float shoreMask = clamp(in.color.a, 0.0, 1.0);
-    rgb += material.shallowColor.rgb * (shoreMask * max(material.rippleParams.w, 0.0));
+    float waveNoise = meshNoiseFBM(
+        cylinder * material.params5.x, 2.0, 0.6
+    );
+    float n1 = mix(
+        -1.1,
+        1.1,
+        clamp((waveNoise - 0.3) / 0.4, 0.0, 1.0)
+    );
+    float wave01 = 0.5 * sin(phase + n1) + 0.5;
+    float shoreT = clamp(in.color.a, 0.0, 1.0);
+    if (shoreT > material.params4.w) {
+        discard_fragment();
+    }
+
+    // L1 five-stop shoreT depth gradient (stops 0, 0.3, 0.62, 0.85, 1.0).
+    float3 l1 = meshEaseRamp5(
+        shoreT,
+        float4(0.0, 0.3, 0.62, 0.85),
+        material.l1Color0.rgb,
+        material.l1Color1.rgb,
+        material.l1Color2.rgb,
+        material.l1Color3.rgb,
+        material.l1Color4.rgb
+    );
+
+    // L1b static lakebed mottle visible only in shallow water.
+    float3 localXZ = float3(p.x, p.y, 0.0);
+    float lakebedNoise = meshNoiseFBM(
+        localXZ * material.params5.y, 2.0, 0.5
+    );
+    float3 lakebed = mix(
+        material.lakebedColor0.rgb,
+        material.lakebedColor1.rgb,
+        meshEase01(lakebedNoise)
+    );
+    float lakebedLow = material.params3.w;
+    float lakebedHigh = material.params4.x;
+    float lakebedMask = clamp(
+        (shoreT - lakebedLow) / max(lakebedHigh - lakebedLow, 1e-5),
+        0.0,
+        1.0
+    ) * material.params4.y;
+    float3 base = mix(l1, lakebed, lakebedMask);
+
+    // L2 additive crest lines (stops 0, 0.55, 0.78, 0.92, 1.0).
+    float3 crest = meshEaseRamp5(
+        wave01,
+        float4(0.0, 0.55, 0.78, 0.92),
+        material.crestColor0.rgb,
+        material.crestColor1.rgb,
+        material.crestColor2.rgb,
+        material.crestColor3.rgb,
+        material.crestColor4.rgb
+    );
+    float3 rgb = base + material.params4.z * crest;
+
+    // L4 static gold glints, gated by wave01 and mixed twice around foam.
+    float goldNoiseValue = meshNoiseFBM(
+        localXZ * material.params5.z, 1.0, 0.5
+    );
+    float goldNoiseMask = clamp(
+        (goldNoiseValue - material.params2.w)
+            / max(material.params3.x - material.params2.w, 1e-5),
+        0.0,
+        1.0
+    );
+    float goldWaveMask = clamp(
+        (wave01 - material.params3.y)
+            / max(material.params3.z - material.params3.y, 1e-5),
+        0.0,
+        1.0
+    );
+    float goldMask = goldNoiseMask * goldWaveMask;
+    rgb = mix(rgb, material.goldColor.rgb, goldMask);
+
+    // L5 shore/crest foam union (MAXIMUM), semi-transparent mix.
+    float shoreFoam = meshEaseRampScalar(
+        shoreT + material.params1.w * n1,
+        material.params1.y,
+        material.params1.z
+    );
+    float crestFoam = meshEaseRampScalar(
+        wave01,
+        material.params2.x,
+        material.params2.y
+    );
+    float foamMask = max(shoreFoam, crestFoam);
+    rgb = mix(rgb, material.foamColor.rgb, material.params2.z * foamMask);
+    rgb = mix(rgb, material.goldColor.rgb, goldMask);
+
+    rgb *= material.color.rgb;
     rgb = meshLayerApplyEmissivePulse(rgb, material.emissivePulse);
-    return meshLayerBlendOutput(rgb, 1.0, material.uvScroll.z);
+    return float4(rgb, 1.0);
 }
 
 // MARK: - GMSL v3 shell-lawn Mesh material
@@ -880,6 +1051,125 @@ fragment float4 meshLayerLawnFragment(
         discard_fragment();
     }
     return float4(rgb, 1.0);
+}
+
+// MARK: - GMSL v3 grass_ground Mesh material
+//
+// Keep in sync with GaussianMeshGrassGroundMaterialUniforms in
+// GaussianSplatMeshResources.swift. Textured opaque hand-painted carpet with
+// the v21 wind band: phase = dot(world.xz, W) * 1.3 - t * 1.2566371 (5 s
+// loop), band = easeRamp(wave01; 0.55..0.95) * gust(noiseFBM(world.xz;
+// scale 0.85, detail 1, roughness 0.5) mapped 0.3..0.7 -> 0.55..1.0), and
+// output = texture * mix(1, bandColor.rgb, band) * materialColor. Uses the
+// stylized vertex shader for world position and gated Mesh time (t=0 rest).
+
+struct MeshGrassGroundMaterialUniforms {
+    float4 color;         // linear RGBA multiplier
+    float4 uvScroll;      // xy: scroll offset, z: premultiplied flag
+    float4 emissivePulse; // x: amplitude, y: phase angle, z: emissive flag
+    float4 bandColor;     // rgb wind-band multiplier end color, w unused
+};
+
+fragment float4 meshLayerGrassGroundFragment(
+    MeshStylizedVaryings in [[stage_in]],
+    constant MeshGrassGroundMaterialUniforms &material [[buffer(0)]],
+    texture2d<float> baseColorTexture [[texture(0)]],
+    sampler baseColorSampler [[sampler(0)]]
+) {
+    const float2 wind = float2(0.9271839, 0.3746066);
+    float2 p = in.worldPosition.xz;
+    float u = dot(p, wind);
+    float wave01 = 0.5 * sin(u * 1.3 - in.time * 1.2566371) + 0.5;
+    float bandMask = meshEaseRampScalar(wave01, 0.55, 0.95);
+    float gustNoise = meshNoiseFBM(float3(p.x, p.y, 0.0) * 0.85, 1.0, 0.5);
+    float gust = mix(
+        0.55,
+        1.0,
+        clamp((gustNoise - 0.3) / 0.4, 0.0, 1.0)
+    );
+    float band = bandMask * gust;
+    float3 mult = mix(float3(1.0), material.bandColor.rgb, band);
+
+    float4 texel = baseColorTexture.sample(baseColorSampler, in.uv);
+    float3 rgb = material.color.rgb * texel.rgb * mult;
+    rgb = meshLayerApplyEmissivePulse(rgb, material.emissivePulse);
+    return meshLayerBlendOutput(
+        rgb,
+        clamp(material.color.a * texel.a, 0.0, 1.0),
+        material.uvScroll.z
+    );
+}
+
+// MARK: - GMSL v3 grass_blades Mesh material
+//
+// Keep in sync with GaussianMeshGrassBladesMaterialUniforms in
+// GaussianSplatMeshResources.swift. Opaque untextured blade geometry: vertex
+// color carries the baked root->tip gradient, style.x carries blade height in
+// metres (normalized u8; 0..1 m) and style.y the wind weight (0 byte = default
+// 1.0). Vertex wind uses the v21 GN_BladeWind formula on rest world XZ:
+// phase = 2.6*dot(world.xz, W) - 0.8*pi*t, wave = sin(phase) + 0.3*sin(2.3*
+// phase + 1.7), bend = (wave + 1) / 2 (unclamped), offset along +W =
+// (bend(t) - bend(0)) * 7.0 * height * 0.055 * windWeight so t = 0 returns
+// the authored rest pose. Fragment multiplies vertex color by a subtle
+// world-space noise (scale 9, detail 1, roughness 0.5 mapped 0.35..0.65 ->
+// 0.92..1.04) and materialColor.
+
+struct MeshGrassBladesMaterialUniforms {
+    float4 color;         // linear RGBA multiplier
+    float4 uvScroll;      // xy: scroll offset, z: premultiplied flag
+    float4 emissivePulse; // x: amplitude, y: phase angle, z: emissive flag
+};
+
+struct MeshGrassBladesVaryings {
+    float4 position [[position]];
+    float3 worldPosition;
+    float4 color;
+};
+
+vertex MeshGrassBladesVaryings meshLayerGrassBladesVertex(
+    uint vertexID [[vertex_id]],
+    ushort amplificationID [[amplification_id]],
+    device const MeshStylizedGPUVertex *vertices [[buffer(0)]],
+    constant MeshStylizedUniformsArray &uniformsArray [[buffer(1)]],
+    constant MeshGrassBladesMaterialUniforms &material [[buffer(2)]]
+) {
+    MeshStylizedUniforms u = uniformsArray.values[min(int(amplificationID), 1)];
+    MeshStylizedGPUVertex v = vertices[vertexID];
+    float3 localPosition = v.position;
+    float4 restWorld = u.worldModel * float4(v.position, 1.0);
+
+    float heightMetres = clamp(v.style.x, 0.0, 1.0);
+    float windWeight = v.style.y > 0.0 ? clamp(v.style.y, 0.0, 1.0) : 1.0;
+    float restPhase = 2.4106779 * restWorld.x + 0.9739771 * restWorld.z;
+    float phase = restPhase - 2.5132742 * u.timeParams.x;
+    float wave = sin(phase) + 0.30 * sin(2.3 * phase + 1.7);
+    float restWave = sin(restPhase) + 0.30 * sin(2.3 * restPhase + 1.7);
+    float bend = (wave + 1.0) * 0.5;
+    float restBend = (restWave + 1.0) * 0.5;
+    float offset = (bend - restBend) * (7.0 * heightMetres) * 0.055 * windWeight;
+    localPosition.x += offset * 0.9271839;
+    localPosition.z += offset * 0.3746066;
+
+    MeshGrassBladesVaryings out;
+    out.position = u.viewProjectionModel * float4(localPosition, 1.0);
+    out.worldPosition = (u.worldModel * float4(localPosition, 1.0)).xyz;
+    out.color = v.color;
+    return out;
+}
+
+fragment float4 meshLayerGrassBladesFragment(
+    MeshGrassBladesVaryings in [[stage_in]],
+    constant MeshGrassBladesMaterialUniforms &material [[buffer(0)]]
+) {
+    float shadeNoise = meshNoiseFBM(in.worldPosition * 9.0, 1.0, 0.5);
+    float shade = mix(
+        0.92,
+        1.04,
+        clamp((shadeNoise - 0.35) / 0.30, 0.0, 1.0)
+    );
+    float3 rgb = material.color.rgb * in.color.rgb * shade;
+    rgb = meshLayerApplyEmissivePulse(rgb, material.emissivePulse);
+    return meshLayerBlendOutput(rgb, 1.0, material.uvScroll.z);
 }
 
 // MARK: - Stereo post processing

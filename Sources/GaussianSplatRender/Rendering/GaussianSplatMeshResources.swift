@@ -93,8 +93,9 @@ struct GaussianMeshStyleMaterialUniforms {
     var windParams: SIMD4<Float>
 }
 
-// MARK: GMSL v3 water / lawn Mesh GPU layouts
-// Keep in sync with MeshWaterMaterialUniforms / MeshLawnMaterialUniforms in
+// MARK: GMSL v3 water / lawn / grass Mesh GPU layouts
+// Keep in sync with MeshWaterMaterialUniforms / MeshLawnMaterialUniforms /
+// MeshGrassGroundMaterialUniforms / MeshGrassBladesMaterialUniforms in
 // GaussianSplatShaders.metal.
 
 /// Keep in sync with `MeshWaterMaterialUniforms` in GaussianSplatShaders.metal.
@@ -104,18 +105,32 @@ struct GaussianMeshWaterMaterialUniforms {
     var uvScroll: SIMD4<Float>
     /// x: pulse amplitude; y: pulse phase angle; z: 1 for emissive; w: unused.
     var emissivePulse: SIMD4<Float>
-    /// xy: ripple layer A scale; zw: ripple layer B scale.
-    var rippleScale: SIMD4<Float>
-    /// xy: ripple layer A flow (UV/s); zw: ripple layer B flow (UV/s).
-    var flow: SIMD4<Float>
-    /// x bandFrequency; y bandSharpness; z rippleContrast; w shallowStrength.
-    var rippleParams: SIMD4<Float>
-    /// x nearGrazing; y farGrazing; zw unused.
-    var viewRamp: SIMD4<Float>
-    var nearColor: SIMD4<Float>
-    var farColor: SIMD4<Float>
-    var bandColor: SIMD4<Float>
-    var shallowColor: SIMD4<Float>
+    /// x K; y curv; z speed; w originX.
+    var params0: SIMD4<Float>
+    /// x originZ; y shoreFoam low; z shoreFoam high; w shoreFoamNoiseOffset.
+    var params1: SIMD4<Float>
+    /// x crestFoam low; y crestFoam high; z foamMix; w goldNoise low.
+    var params2: SIMD4<Float>
+    /// x goldNoise high; y goldWave low; z goldWave high; w lakebedRange low.
+    var params3: SIMD4<Float>
+    /// x lakebedRange high; y lakebedStrength; z crestAdd; w alphaCutoff.
+    var params4: SIMD4<Float>
+    /// x waveNoiseScale; y lakebedNoiseScale; z goldNoiseScale; w reserved 0.
+    var params5: SIMD4<Float>
+    var l1Color0: SIMD4<Float>
+    var l1Color1: SIMD4<Float>
+    var l1Color2: SIMD4<Float>
+    var l1Color3: SIMD4<Float>
+    var l1Color4: SIMD4<Float>
+    var lakebedColor0: SIMD4<Float>
+    var lakebedColor1: SIMD4<Float>
+    var crestColor0: SIMD4<Float>
+    var crestColor1: SIMD4<Float>
+    var crestColor2: SIMD4<Float>
+    var crestColor3: SIMD4<Float>
+    var crestColor4: SIMD4<Float>
+    var goldColor: SIMD4<Float>
+    var foamColor: SIMD4<Float>
 }
 
 /// Keep in sync with `MeshLawnMaterialUniforms` in GaussianSplatShaders.metal.
@@ -135,6 +150,26 @@ struct GaussianMeshLawnMaterialUniforms {
     var windParams: SIMD4<Float>
 }
 
+/// Keep in sync with `MeshGrassGroundMaterialUniforms` in GaussianSplatShaders.metal.
+struct GaussianMeshGrassGroundMaterialUniforms {
+    var color: SIMD4<Float>
+    /// xy: scroll offset; z: 1 when output is premultiplied; w: unused.
+    var uvScroll: SIMD4<Float>
+    /// x: pulse amplitude; y: pulse phase angle; z: 1 for emissive; w: unused.
+    var emissivePulse: SIMD4<Float>
+    /// Wind-band tint end color (linear RGBA; alpha unused = 1).
+    var bandColor: SIMD4<Float>
+}
+
+/// Keep in sync with `MeshGrassBladesMaterialUniforms` in GaussianSplatShaders.metal.
+struct GaussianMeshGrassBladesMaterialUniforms {
+    var color: SIMD4<Float>
+    /// xy: scroll offset; z: 1 when output is premultiplied; w: unused.
+    var uvScroll: SIMD4<Float>
+    /// x: pulse amplitude; y: pulse phase angle; z: 1 for emissive; w: unused.
+    var emissivePulse: SIMD4<Float>
+}
+
 enum GaussianMeshGPUFormat {
     static let vertexStride = 48
     static let uniformsStride = 96
@@ -144,8 +179,10 @@ enum GaussianMeshGPUFormat {
     static let stylizedUniformsStride = 176
     static let stylizedUniformsArrayStride = 352
     static let styleMaterialUniformsStride = 176
-    static let waterMaterialUniformsStride = 176
+    static let waterMaterialUniformsStride = 368
     static let lawnMaterialUniformsStride = 128
+    static let grassGroundMaterialUniformsStride = 64
+    static let grassBladesMaterialUniformsStride = 48
 
     static func validateLayout() throws {
         guard MemoryLayout<GaussianMeshGPUVertex>.stride == vertexStride,
@@ -161,47 +198,86 @@ enum GaussianMeshGPUFormat {
               MemoryLayout<GaussianMeshStylizedUniformsArray>.stride == stylizedUniformsArrayStride,
               MemoryLayout<GaussianMeshStyleMaterialUniforms>.stride == styleMaterialUniformsStride,
               MemoryLayout<GaussianMeshWaterMaterialUniforms>.stride == waterMaterialUniformsStride,
-              MemoryLayout<GaussianMeshLawnMaterialUniforms>.stride == lawnMaterialUniformsStride else {
+              MemoryLayout<GaussianMeshLawnMaterialUniforms>.stride == lawnMaterialUniformsStride,
+              MemoryLayout<GaussianMeshGrassGroundMaterialUniforms>.stride == grassGroundMaterialUniformsStride,
+              MemoryLayout<GaussianMeshGrassBladesMaterialUniforms>.stride == grassBladesMaterialUniformsStride else {
             throw GaussianSplatRenderError.metalInitializationFailed(
-                "stylized mesh GPU struct layout mismatch: vertex=\(MemoryLayout<GaussianMeshStylizedGPUVertex>.stride) uniforms=\(MemoryLayout<GaussianMeshStylizedUniforms>.stride) array=\(MemoryLayout<GaussianMeshStylizedUniformsArray>.stride) styleMaterial=\(MemoryLayout<GaussianMeshStyleMaterialUniforms>.stride) waterMaterial=\(MemoryLayout<GaussianMeshWaterMaterialUniforms>.stride) lawnMaterial=\(MemoryLayout<GaussianMeshLawnMaterialUniforms>.stride)"
+                "stylized mesh GPU struct layout mismatch: vertex=\(MemoryLayout<GaussianMeshStylizedGPUVertex>.stride) uniforms=\(MemoryLayout<GaussianMeshStylizedUniforms>.stride) array=\(MemoryLayout<GaussianMeshStylizedUniformsArray>.stride) styleMaterial=\(MemoryLayout<GaussianMeshStyleMaterialUniforms>.stride) waterMaterial=\(MemoryLayout<GaussianMeshWaterMaterialUniforms>.stride) lawnMaterial=\(MemoryLayout<GaussianMeshLawnMaterialUniforms>.stride) grassGroundMaterial=\(MemoryLayout<GaussianMeshGrassGroundMaterialUniforms>.stride) grassBladesMaterial=\(MemoryLayout<GaussianMeshGrassBladesMaterialUniforms>.stride)"
             )
         }
-        let waterOffsets: [(String, Int?)] = [
-            ("color", MemoryLayout<GaussianMeshWaterMaterialUniforms>.offset(of: \.color)),
-            ("uvScroll", MemoryLayout<GaussianMeshWaterMaterialUniforms>.offset(of: \.uvScroll)),
-            ("emissivePulse", MemoryLayout<GaussianMeshWaterMaterialUniforms>.offset(of: \.emissivePulse)),
-            ("rippleScale", MemoryLayout<GaussianMeshWaterMaterialUniforms>.offset(of: \.rippleScale)),
-            ("flow", MemoryLayout<GaussianMeshWaterMaterialUniforms>.offset(of: \.flow)),
-            ("rippleParams", MemoryLayout<GaussianMeshWaterMaterialUniforms>.offset(of: \.rippleParams)),
-            ("viewRamp", MemoryLayout<GaussianMeshWaterMaterialUniforms>.offset(of: \.viewRamp)),
-            ("nearColor", MemoryLayout<GaussianMeshWaterMaterialUniforms>.offset(of: \.nearColor)),
-            ("farColor", MemoryLayout<GaussianMeshWaterMaterialUniforms>.offset(of: \.farColor)),
-            ("bandColor", MemoryLayout<GaussianMeshWaterMaterialUniforms>.offset(of: \.bandColor)),
-            ("shallowColor", MemoryLayout<GaussianMeshWaterMaterialUniforms>.offset(of: \.shallowColor)),
+        let waterFields: [(String, KeyPath<GaussianMeshWaterMaterialUniforms, SIMD4<Float>>, Int)] = [
+            ("color", \.color, 0),
+            ("uvScroll", \.uvScroll, 16),
+            ("emissivePulse", \.emissivePulse, 32),
+            ("params0", \.params0, 48),
+            ("params1", \.params1, 64),
+            ("params2", \.params2, 80),
+            ("params3", \.params3, 96),
+            ("params4", \.params4, 112),
+            ("params5", \.params5, 128),
+            ("l1Color0", \.l1Color0, 144),
+            ("l1Color1", \.l1Color1, 160),
+            ("l1Color2", \.l1Color2, 176),
+            ("l1Color3", \.l1Color3, 192),
+            ("l1Color4", \.l1Color4, 208),
+            ("lakebedColor0", \.lakebedColor0, 224),
+            ("lakebedColor1", \.lakebedColor1, 240),
+            ("crestColor0", \.crestColor0, 256),
+            ("crestColor1", \.crestColor1, 272),
+            ("crestColor2", \.crestColor2, 288),
+            ("crestColor3", \.crestColor3, 304),
+            ("crestColor4", \.crestColor4, 320),
+            ("goldColor", \.goldColor, 336),
+            ("foamColor", \.foamColor, 352),
         ]
-        let expectedWaterOffsets = [0, 16, 32, 48, 64, 80, 96, 112, 128, 144, 160]
-        guard waterOffsets.map(\.1) == expectedWaterOffsets.map(Optional.some) else {
-            let found = waterOffsets.map { "\($0.0)=\($0.1.map(String.init) ?? "nil")" }.joined(separator: ",")
-            throw GaussianSplatRenderError.metalInitializationFailed(
-                "water mesh material uniform field offsets mismatch: \(found)"
-            )
+        for (name, keyPath, expected) in waterFields {
+            guard MemoryLayout<GaussianMeshWaterMaterialUniforms>.offset(of: keyPath) == expected else {
+                throw GaussianSplatRenderError.metalInitializationFailed(
+                    "water mesh material uniform field offset mismatch: \(name)"
+                )
+            }
         }
-        let lawnOffsets: [(String, Int?)] = [
-            ("color", MemoryLayout<GaussianMeshLawnMaterialUniforms>.offset(of: \.color)),
-            ("uvScroll", MemoryLayout<GaussianMeshLawnMaterialUniforms>.offset(of: \.uvScroll)),
-            ("emissivePulse", MemoryLayout<GaussianMeshLawnMaterialUniforms>.offset(of: \.emissivePulse)),
-            ("shellParams", MemoryLayout<GaussianMeshLawnMaterialUniforms>.offset(of: \.shellParams)),
-            ("rootColor", MemoryLayout<GaussianMeshLawnMaterialUniforms>.offset(of: \.rootColor)),
-            ("tipColor", MemoryLayout<GaussianMeshLawnMaterialUniforms>.offset(of: \.tipColor)),
-            ("tileScale", MemoryLayout<GaussianMeshLawnMaterialUniforms>.offset(of: \.tileScale)),
-            ("windParams", MemoryLayout<GaussianMeshLawnMaterialUniforms>.offset(of: \.windParams)),
+        let lawnFields: [(String, KeyPath<GaussianMeshLawnMaterialUniforms, SIMD4<Float>>, Int)] = [
+            ("color", \.color, 0),
+            ("uvScroll", \.uvScroll, 16),
+            ("emissivePulse", \.emissivePulse, 32),
+            ("shellParams", \.shellParams, 48),
+            ("rootColor", \.rootColor, 64),
+            ("tipColor", \.tipColor, 80),
+            ("tileScale", \.tileScale, 96),
+            ("windParams", \.windParams, 112),
         ]
-        let expectedLawnOffsets = [0, 16, 32, 48, 64, 80, 96, 112]
-        guard lawnOffsets.map(\.1) == expectedLawnOffsets.map(Optional.some) else {
-            let found = lawnOffsets.map { "\($0.0)=\($0.1.map(String.init) ?? "nil")" }.joined(separator: ",")
-            throw GaussianSplatRenderError.metalInitializationFailed(
-                "lawn mesh material uniform field offsets mismatch: \(found)"
-            )
+        for (name, keyPath, expected) in lawnFields {
+            guard MemoryLayout<GaussianMeshLawnMaterialUniforms>.offset(of: keyPath) == expected else {
+                throw GaussianSplatRenderError.metalInitializationFailed(
+                    "lawn mesh material uniform field offset mismatch: \(name)"
+                )
+            }
+        }
+        let grassGroundFields: [(String, KeyPath<GaussianMeshGrassGroundMaterialUniforms, SIMD4<Float>>, Int)] = [
+            ("color", \.color, 0),
+            ("uvScroll", \.uvScroll, 16),
+            ("emissivePulse", \.emissivePulse, 32),
+            ("bandColor", \.bandColor, 48),
+        ]
+        for (name, keyPath, expected) in grassGroundFields {
+            guard MemoryLayout<GaussianMeshGrassGroundMaterialUniforms>.offset(of: keyPath) == expected else {
+                throw GaussianSplatRenderError.metalInitializationFailed(
+                    "grass_ground mesh material uniform field offset mismatch: \(name)"
+                )
+            }
+        }
+        let grassBladesFields: [(String, KeyPath<GaussianMeshGrassBladesMaterialUniforms, SIMD4<Float>>, Int)] = [
+            ("color", \.color, 0),
+            ("uvScroll", \.uvScroll, 16),
+            ("emissivePulse", \.emissivePulse, 32),
+        ]
+        for (name, keyPath, expected) in grassBladesFields {
+            guard MemoryLayout<GaussianMeshGrassBladesMaterialUniforms>.offset(of: keyPath) == expected else {
+                throw GaussianSplatRenderError.metalInitializationFailed(
+                    "grass_blades mesh material uniform field offset mismatch: \(name)"
+                )
+            }
         }
     }
 }
@@ -217,6 +293,8 @@ enum GaussianMeshShaderFamily: Equatable {
     case stylized
     case water
     case lawn
+    case grassGround
+    case grassBlades
 
     static func resolve(
         layerVersion: UInt16,
@@ -229,7 +307,8 @@ enum GaussianMeshShaderFamily: Equatable {
         case 2:
             guard material.style != nil,
                   material.water == nil,
-                  material.lawn == nil else {
+                  material.lawn == nil,
+                  material.grassGround == nil else {
                 throw GaussianSplatRenderError.metalInitializationFailed(
                     "material \(materialIndex) in GMSL v2 layer is missing its stylized style record"
                 )
@@ -245,16 +324,18 @@ enum GaussianMeshShaderFamily: Equatable {
             case .unlit:
                 guard material.style == nil,
                       material.water == nil,
-                      material.lawn == nil else {
+                      material.lawn == nil,
+                      material.grassGround == nil else {
                     throw GaussianSplatRenderError.metalInitializationFailed(
-                        "material \(materialIndex) kind unlit must not carry style/water/lawn parameters"
+                        "material \(materialIndex) kind unlit must not carry style/water/lawn/grass parameters"
                     )
                 }
                 return .unlit
             case .stylized:
                 guard material.style != nil,
                       material.water == nil,
-                      material.lawn == nil else {
+                      material.lawn == nil,
+                      material.grassGround == nil else {
                     throw GaussianSplatRenderError.metalInitializationFailed(
                         "material \(materialIndex) kind stylized requires only style parameters"
                     )
@@ -263,7 +344,8 @@ enum GaussianMeshShaderFamily: Equatable {
             case .water:
                 guard material.water != nil,
                       material.style == nil,
-                      material.lawn == nil else {
+                      material.lawn == nil,
+                      material.grassGround == nil else {
                     throw GaussianSplatRenderError.metalInitializationFailed(
                         "material \(materialIndex) kind water requires only water parameters"
                     )
@@ -272,7 +354,8 @@ enum GaussianMeshShaderFamily: Equatable {
             case .lawn:
                 guard material.lawn != nil,
                       material.style == nil,
-                      material.water == nil else {
+                      material.water == nil,
+                      material.grassGround == nil else {
                     throw GaussianSplatRenderError.metalInitializationFailed(
                         "material \(materialIndex) kind lawn requires only lawn parameters"
                     )
@@ -283,6 +366,36 @@ enum GaussianMeshShaderFamily: Equatable {
                     )
                 }
                 return .lawn
+            case .grassGround:
+                guard material.grassGround != nil,
+                      material.style == nil,
+                      material.water == nil,
+                      material.lawn == nil else {
+                    throw GaussianSplatRenderError.metalInitializationFailed(
+                        "material \(materialIndex) kind grass_ground requires only grass_ground parameters"
+                    )
+                }
+                guard material.textureIndex != nil else {
+                    throw GaussianSplatRenderError.metalInitializationFailed(
+                        "material \(materialIndex) kind grass_ground requires a texture"
+                    )
+                }
+                return .grassGround
+            case .grassBlades:
+                guard material.style == nil,
+                      material.water == nil,
+                      material.lawn == nil,
+                      material.grassGround == nil else {
+                    throw GaussianSplatRenderError.metalInitializationFailed(
+                        "material \(materialIndex) kind grass_blades requires no parameters"
+                    )
+                }
+                guard material.textureIndex == nil else {
+                    throw GaussianSplatRenderError.metalInitializationFailed(
+                        "material \(materialIndex) kind grass_blades must be untextured"
+                    )
+                }
+                return .grassBlades
             }
         default:
             throw GaussianSplatRenderError.metalInitializationFailed(
@@ -315,6 +428,7 @@ final class GaussianMeshSubmeshDraw {
     let style: GaussianSplatMeshMaterialStyle?
     let water: GaussianSplatMeshWaterParameters?
     let lawn: GaussianSplatMeshLawnParameters?
+    let grassGround: GaussianSplatMeshGrassGroundParameters?
 
     init(
         indexOffset: Int,
@@ -330,7 +444,8 @@ final class GaussianMeshSubmeshDraw {
         isEmissive: Bool,
         style: GaussianSplatMeshMaterialStyle? = nil,
         water: GaussianSplatMeshWaterParameters? = nil,
-        lawn: GaussianSplatMeshLawnParameters? = nil
+        lawn: GaussianSplatMeshLawnParameters? = nil,
+        grassGround: GaussianSplatMeshGrassGroundParameters? = nil
     ) {
         self.indexOffset = indexOffset
         self.indexCount = indexCount
@@ -346,6 +461,7 @@ final class GaussianMeshSubmeshDraw {
         self.style = style
         self.water = water
         self.lawn = lawn
+        self.grassGround = grassGround
     }
 
     /// Shell-lawn submeshes draw `shellCount` instances; every other shader
@@ -456,7 +572,10 @@ final class GaussianSplatMeshResources {
               let stylizedFragmentFunction = library.makeFunction(name: "meshLayerStylizedFragment"),
               let waterFragmentFunction = library.makeFunction(name: "meshLayerWaterFragment"),
               let lawnVertexFunction = library.makeFunction(name: "meshLayerLawnVertex"),
-              let lawnFragmentFunction = library.makeFunction(name: "meshLayerLawnFragment") else {
+              let lawnFragmentFunction = library.makeFunction(name: "meshLayerLawnFragment"),
+              let grassGroundFragmentFunction = library.makeFunction(name: "meshLayerGrassGroundFragment"),
+              let grassBladesVertexFunction = library.makeFunction(name: "meshLayerGrassBladesVertex"),
+              let grassBladesFragmentFunction = library.makeFunction(name: "meshLayerGrassBladesFragment") else {
             report("mesh shader functions not found")
             return nil
         }
@@ -465,6 +584,8 @@ final class GaussianSplatMeshResources {
         let stylizedPipelines: [GaussianMeshBlendMode: MTLRenderPipelineState]
         let waterPipelines: [GaussianMeshBlendMode: MTLRenderPipelineState]
         let lawnPipelines: [GaussianMeshBlendMode: MTLRenderPipelineState]
+        let grassGroundPipelines: [GaussianMeshBlendMode: MTLRenderPipelineState]
+        let grassBladesPipelines: [GaussianMeshBlendMode: MTLRenderPipelineState]
         do {
             pipelines = try makePipelines(
                 device: device,
@@ -506,6 +627,26 @@ final class GaussianSplatMeshResources {
                 sampleCount: sampleCount,
                 maxVertexAmplificationCount: maxVertexAmplificationCount
             )
+            grassGroundPipelines = try makePipelines(
+                device: device,
+                vertexFunction: stylizedVertexFunction,
+                fragmentFunction: grassGroundFragmentFunction,
+                colorFormat: colorFormat,
+                depthFormat: depthFormat,
+                stencilFormat: stencilFormat,
+                sampleCount: sampleCount,
+                maxVertexAmplificationCount: maxVertexAmplificationCount
+            )
+            grassBladesPipelines = try makePipelines(
+                device: device,
+                vertexFunction: grassBladesVertexFunction,
+                fragmentFunction: grassBladesFragmentFunction,
+                colorFormat: colorFormat,
+                depthFormat: depthFormat,
+                stencilFormat: stencilFormat,
+                sampleCount: sampleCount,
+                maxVertexAmplificationCount: maxVertexAmplificationCount
+            )
         } catch {
             report("mesh pipeline setup failed: \(error.localizedDescription)")
             return nil
@@ -522,6 +663,8 @@ final class GaussianSplatMeshResources {
         allocations.append(contentsOf: stylizedPipelines.values.map { $0 as any MTLAllocation })
         allocations.append(contentsOf: waterPipelines.values.map { $0 as any MTLAllocation })
         allocations.append(contentsOf: lawnPipelines.values.map { $0 as any MTLAllocation })
+        allocations.append(contentsOf: grassGroundPipelines.values.map { $0 as any MTLAllocation })
+        allocations.append(contentsOf: grassBladesPipelines.values.map { $0 as any MTLAllocation })
         allocations.append(whiteTexture)
 
         let loader = MTKTextureLoader(device: device)
@@ -538,6 +681,8 @@ final class GaussianSplatMeshResources {
                     stylizedPipelines: stylizedPipelines,
                     waterPipelines: waterPipelines,
                     lawnPipelines: lawnPipelines,
+                    grassGroundPipelines: grassGroundPipelines,
+                    grassBladesPipelines: grassBladesPipelines,
                     whiteTexture: whiteTexture,
                     whiteSampler: whiteSampler
                 )
@@ -659,6 +804,8 @@ final class GaussianSplatMeshResources {
         stylizedPipelines: [GaussianMeshBlendMode: MTLRenderPipelineState],
         waterPipelines: [GaussianMeshBlendMode: MTLRenderPipelineState],
         lawnPipelines: [GaussianMeshBlendMode: MTLRenderPipelineState],
+        grassGroundPipelines: [GaussianMeshBlendMode: MTLRenderPipelineState],
+        grassBladesPipelines: [GaussianMeshBlendMode: MTLRenderPipelineState],
         whiteTexture: MTLTexture,
         whiteSampler: MTLSamplerState
     ) throws -> BuiltLayer {
@@ -799,6 +946,10 @@ final class GaussianSplatMeshResources {
                 pipelineTable = waterPipelines
             case .lawn:
                 pipelineTable = lawnPipelines
+            case .grassGround:
+                pipelineTable = grassGroundPipelines
+            case .grassBlades:
+                pipelineTable = grassBladesPipelines
             }
             guard let pipeline = pipelineTable[mode] else {
                 throw GaussianSplatRenderError.metalInitializationFailed(
@@ -814,7 +965,7 @@ final class GaussianSplatMeshResources {
                     )
                 }
                 vertexBuffer = legacyVertexBuffer
-            case .stylized, .water, .lawn:
+            case .stylized, .water, .lawn, .grassGround, .grassBlades:
                 guard let styledVertexBuffer else {
                     throw GaussianSplatRenderError.metalInitializationFailed(
                         "styled vertex buffer missing for \(family) submesh"
@@ -848,7 +999,8 @@ final class GaussianSplatMeshResources {
                 isEmissive: material.flags.contains(.emissive),
                 style: material.style,
                 water: material.water,
-                lawn: material.lawn
+                lawn: material.lawn,
+                grassGround: material.grassGround
             ))
         }
         guard !submeshes.isEmpty else {

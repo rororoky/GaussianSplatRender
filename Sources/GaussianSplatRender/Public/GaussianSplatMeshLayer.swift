@@ -192,78 +192,134 @@ public enum GaussianSplatMeshMaterialKind: UInt8, CaseIterable, Sendable, Equata
     case stylized = 1
     case water = 2
     case lawn = 3
+    case grassGround = 4
+    case grassBlades = 5
 }
 
-/// GMSL v3 opaque water material parameters.
+/// GMSL v3 opaque water material parameters (v21 five-layer procedural lake).
 ///
-/// The built-in water shader blends `nearColor -> farColor` by the view
-/// grazing factor `1 - saturate(dot(N, V))` remapped from
-/// `nearGrazing...farGrazing`, overlays two opposing scrolling cel ripple
-/// bands (`flowA`/`flowB` in UV units per second, driven by gated Mesh time so
-/// `t = 0` is the authored static pose), and adds baked shore/shallow
-/// brightening `shallowColor * shallowStrength * vertexColor.a`. It never
-/// binds scene depth and does no planar reflection or vertex wave motion.
+/// The built-in water shader is pure procedural and view-independent: it
+/// evaluates the shared wind frame W on runtime world XZ minus `origin`, moves
+/// the phase along W by `speed * t` (gated Mesh time; `t = 0` is the authored
+/// static frame), blends a five-stop deep-to-shore gradient driven by vertex
+/// color alpha (`shoreT`), overlays a static lakebed mottle, additive crest
+/// lines, static gold glints mixed twice around semi-transparent foam, and
+/// discards fragments with `shoreT > alphaCutoff`. No texture, scene depth,
+/// Fresnel or planar reflection is used.
 public struct GaussianSplatMeshWaterParameters: Sendable, Equatable {
-    /// UV scale of ripple layer A (both components > 0).
-    public var rippleScaleA: SIMD2<Float>
-    /// UV scale of ripple layer B (both components > 0).
-    public var rippleScaleB: SIMD2<Float>
-    /// UV velocity of ripple layer A in UV units per second.
-    public var flowA: SIMD2<Float>
-    /// UV velocity of ripple layer B in UV units per second. Must oppose
-    /// `flowA` (`dot(flowA, flowB) < 0`).
-    public var flowB: SIMD2<Float>
-    /// Cel ripple band frequency (> 0).
-    public var bandFrequency: Float
-    /// Cel band edge sharpness (>= 0).
-    public var bandSharpness: Float
-    /// Ripple band tint strength in `0...1`.
-    public var rippleContrast: Float
-    /// Baked shallow/shore brightening strength (>= 0).
-    public var shallowStrength: Float
-    /// Grazing threshold where the near color starts (0...1).
-    public var nearGrazing: Float
-    /// Grazing threshold where the far color is reached (0...1, > nearGrazing).
-    public var farGrazing: Float
-    /// Linear RGB deep/steep-view water color.
-    public var nearColor: SIMD3<Float>
-    /// Linear RGB far/grazing luminous water color.
-    public var farColor: SIMD3<Float>
-    /// Linear RGB cel ripple band tint.
-    public var bandColor: SIMD3<Float>
-    /// Linear RGB baked shallow/shore highlight color.
-    public var shallowColor: SIMD3<Float>
+    /// Wave number along W (> 0).
+    public var k: Float
+    /// Transverse quadratic curvature (>= 0).
+    public var curv: Float
+    /// Phase speed along W in metres per second (>= 0).
+    public var speed: Float
+    /// Lake centre subtracted from runtime world XZ before projecting on W.
+    public var origin: SIMD2<Float>
+    /// Shore foam ramp threshold pair (0 <= low < high <= 1).
+    public var shoreFoam: SIMD2<Float>
+    /// Adds `shoreFoamNoiseOffset * n1` to shoreT before the shore foam ramp.
+    public var shoreFoamNoiseOffset: Float
+    /// Crest foam ramp threshold pair (0 <= low < high <= 1).
+    public var crestFoam: SIMD2<Float>
+    /// Foam mix weight in 0...1.
+    public var foamMix: Float
+    /// Gold glint noise map-range threshold pair.
+    public var goldNoise: SIMD2<Float>
+    /// Gold glint wave gate threshold pair.
+    public var goldWave: SIMD2<Float>
+    /// Lakebed mottle visible shoreT range (low < high).
+    public var lakebedRange: SIMD2<Float>
+    /// Lakebed mix weight multiplier (>= 0).
+    public var lakebedStrength: Float
+    /// Additive crest strength (>= 0).
+    public var crestAdd: Float
+    /// Discard fragments with `shoreT > alphaCutoff` (0...1).
+    public var alphaCutoff: Float
+    /// Wave-noise FBM scale (> 0).
+    public var waveNoiseScale: Float
+    /// Lakebed-noise FBM scale (> 0).
+    public var lakebedNoiseScale: Float
+    /// Gold-noise FBM scale (> 0).
+    public var goldNoiseScale: Float
+    /// Linear RGB shoreT gradient stops (5, from deep water to shore).
+    public var l1Colors: [SIMD3<Float>]
+    /// Linear RGB lakebed mottle stop pair.
+    public var lakebedColors: [SIMD3<Float>]
+    /// Linear RGB additive crest ramp stops (5).
+    public var crestColors: [SIMD3<Float>]
+    /// Linear RGB gold glint color.
+    public var goldColor: SIMD3<Float>
+    /// Linear RGB foam color.
+    public var foamColor: SIMD3<Float>
 
     public init(
-        rippleScaleA: SIMD2<Float> = SIMD2(1, 1),
-        rippleScaleB: SIMD2<Float> = SIMD2(1, 1),
-        flowA: SIMD2<Float> = SIMD2(0, 0),
-        flowB: SIMD2<Float> = SIMD2(0, 0),
-        bandFrequency: Float = 1,
-        bandSharpness: Float = 0.1,
-        rippleContrast: Float = 0.5,
-        shallowStrength: Float = 0,
-        nearGrazing: Float = 0.2,
-        farGrazing: Float = 0.8,
-        nearColor: SIMD3<Float> = SIMD3(0, 0, 0),
-        farColor: SIMD3<Float> = SIMD3(1, 1, 1),
-        bandColor: SIMD3<Float> = SIMD3(1, 1, 1),
-        shallowColor: SIMD3<Float> = SIMD3(1, 1, 1)
+        k: Float = 10.5,
+        curv: Float = 0.70,
+        speed: Float = 0.3590392,
+        origin: SIMD2<Float> = SIMD2(0, 0),
+        shoreFoam: SIMD2<Float> = SIMD2(0.965, 0.99),
+        shoreFoamNoiseOffset: Float = 0.03,
+        crestFoam: SIMD2<Float> = SIMD2(0.988, 1.0),
+        foamMix: Float = 0.5,
+        goldNoise: SIMD2<Float> = SIMD2(0.66, 0.82),
+        goldWave: SIMD2<Float> = SIMD2(0.45, 0.75),
+        lakebedRange: SIMD2<Float> = SIMD2(0.52, 0.98),
+        lakebedStrength: Float = 0.42,
+        crestAdd: Float = 0.5,
+        alphaCutoff: Float = 0.9925,
+        waveNoiseScale: Float = 1.5,
+        lakebedNoiseScale: Float = 2.6,
+        goldNoiseScale: Float = 12.0,
+        l1Colors: [SIMD3<Float>] = [
+            SIMD3(0.035, 0.20, 0.34), SIMD3(0.07, 0.34, 0.45),
+            SIMD3(0.16, 0.58, 0.60), SIMD3(0.30, 0.76, 0.71),
+            SIMD3(0.46, 0.86, 0.80),
+        ],
+        lakebedColors: [SIMD3<Float>] = [
+            SIMD3(0.34, 0.60, 0.50), SIMD3(0.60, 0.84, 0.72),
+        ],
+        crestColors: [SIMD3<Float>] = [
+            SIMD3(0.0, 0.0, 0.0), SIMD3(0.01, 0.03, 0.03),
+            SIMD3(0.05, 0.13, 0.11), SIMD3(0.11, 0.24, 0.21),
+            SIMD3(0.16, 0.32, 0.28),
+        ],
+        goldColor: SIMD3<Float> = SIMD3(1.0, 0.82, 0.34),
+        foamColor: SIMD3<Float> = SIMD3(0.90, 0.98, 0.94)
     ) {
-        self.rippleScaleA = rippleScaleA
-        self.rippleScaleB = rippleScaleB
-        self.flowA = flowA
-        self.flowB = flowB
-        self.bandFrequency = bandFrequency
-        self.bandSharpness = bandSharpness
-        self.rippleContrast = rippleContrast
-        self.shallowStrength = shallowStrength
-        self.nearGrazing = nearGrazing
-        self.farGrazing = farGrazing
-        self.nearColor = nearColor
-        self.farColor = farColor
+        self.k = k
+        self.curv = curv
+        self.speed = speed
+        self.origin = origin
+        self.shoreFoam = shoreFoam
+        self.shoreFoamNoiseOffset = shoreFoamNoiseOffset
+        self.crestFoam = crestFoam
+        self.foamMix = foamMix
+        self.goldNoise = goldNoise
+        self.goldWave = goldWave
+        self.lakebedRange = lakebedRange
+        self.lakebedStrength = lakebedStrength
+        self.crestAdd = crestAdd
+        self.alphaCutoff = alphaCutoff
+        self.waveNoiseScale = waveNoiseScale
+        self.lakebedNoiseScale = lakebedNoiseScale
+        self.goldNoiseScale = goldNoiseScale
+        self.l1Colors = l1Colors
+        self.lakebedColors = lakebedColors
+        self.crestColors = crestColors
+        self.goldColor = goldColor
+        self.foamColor = foamColor
+    }
+}
+
+/// GMSL v3 `grass_ground` parameters: textured hand-painted grass carpet with
+/// a procedurally animated wind band (opaque, texture required).
+public struct GaussianSplatMeshGrassGroundParameters: Sendable, Equatable {
+    /// Linear RGBA wind-band tint end color. RGB finite >= 0; the unused
+    /// alpha channel must be 1.0.
+    public var bandColor: SIMD4<Float>
+
+    public init(bandColor: SIMD4<Float> = SIMD4(0.72, 0.80, 0.76, 1.0)) {
         self.bandColor = bandColor
-        self.shallowColor = shallowColor
     }
 }
 
@@ -351,6 +407,8 @@ public struct GaussianSplatMeshMaterial: Sendable, Equatable {
     public var water: GaussianSplatMeshWaterParameters?
     /// GMSL v3 shell-lawn parameters; present only for `.lawn` materials.
     public var lawn: GaussianSplatMeshLawnParameters?
+    /// GMSL v3 grass_ground parameters; present only for `.grassGround` materials.
+    public var grassGround: GaussianSplatMeshGrassGroundParameters?
 
     public init(
         flags: GaussianSplatMeshMaterialFlags = [],
@@ -360,7 +418,8 @@ public struct GaussianSplatMeshMaterial: Sendable, Equatable {
         style: GaussianSplatMeshMaterialStyle? = nil,
         kind: GaussianSplatMeshMaterialKind? = nil,
         water: GaussianSplatMeshWaterParameters? = nil,
-        lawn: GaussianSplatMeshLawnParameters? = nil
+        lawn: GaussianSplatMeshLawnParameters? = nil,
+        grassGround: GaussianSplatMeshGrassGroundParameters? = nil
     ) {
         self.flags = flags
         self.color = color
@@ -370,6 +429,7 @@ public struct GaussianSplatMeshMaterial: Sendable, Equatable {
         self.kind = kind
         self.water = water
         self.lawn = lawn
+        self.grassGround = grassGround
     }
 }
 
@@ -655,20 +715,34 @@ public struct GaussianSplatMeshLayer: Sendable, Equatable {
             let kind = material.kind.flatMap(GaussianSplatMeshMaterialKind.init(rawValue:))
             let water = material.water.map { value in
                 GaussianSplatMeshWaterParameters(
-                    rippleScaleA: value.rippleScaleA,
-                    rippleScaleB: value.rippleScaleB,
-                    flowA: value.flowA,
-                    flowB: value.flowB,
-                    bandFrequency: value.bandFrequency,
-                    bandSharpness: value.bandSharpness,
-                    rippleContrast: value.rippleContrast,
-                    shallowStrength: value.shallowStrength,
-                    nearGrazing: value.nearGrazing,
-                    farGrazing: value.farGrazing,
-                    nearColor: value.nearColor,
-                    farColor: value.farColor,
-                    bandColor: value.bandColor,
-                    shallowColor: value.shallowColor
+                    k: value.k,
+                    curv: value.curv,
+                    speed: value.speed,
+                    origin: value.origin,
+                    shoreFoam: value.shoreFoam,
+                    shoreFoamNoiseOffset: value.shoreFoamNoiseOffset,
+                    crestFoam: value.crestFoam,
+                    foamMix: value.foamMix,
+                    goldNoise: value.goldNoise,
+                    goldWave: value.goldWave,
+                    lakebedRange: value.lakebedRange,
+                    lakebedStrength: value.lakebedStrength,
+                    crestAdd: value.crestAdd,
+                    alphaCutoff: value.alphaCutoff,
+                    waveNoiseScale: value.waveNoiseScale,
+                    lakebedNoiseScale: value.lakebedNoiseScale,
+                    goldNoiseScale: value.goldNoiseScale,
+                    l1Colors: [
+                        value.l1Color0, value.l1Color1, value.l1Color2,
+                        value.l1Color3, value.l1Color4,
+                    ],
+                    lakebedColors: [value.lakebedColor0, value.lakebedColor1],
+                    crestColors: [
+                        value.crestColor0, value.crestColor1, value.crestColor2,
+                        value.crestColor3, value.crestColor4,
+                    ],
+                    goldColor: value.goldColor,
+                    foamColor: value.foamColor
                 )
             }
             let lawn = material.lawn.map { value in
@@ -687,6 +761,9 @@ public struct GaussianSplatMeshLayer: Sendable, Equatable {
                     topDensity: value.topDensity
                 )
             }
+            let grassGround = material.grassGround.map { value in
+                GaussianSplatMeshGrassGroundParameters(bandColor: value.bandColor)
+            }
             return GaussianSplatMeshMaterial(
                 flags: GaussianSplatMeshMaterialFlags(rawValue: material.flags),
                 color: material.color,
@@ -695,7 +772,8 @@ public struct GaussianSplatMeshLayer: Sendable, Equatable {
                 style: style,
                 kind: kind,
                 water: water,
-                lawn: lawn
+                lawn: lawn,
+                grassGround: grassGround
             )
         }
         self.textures = decoded.textures.map { texture in

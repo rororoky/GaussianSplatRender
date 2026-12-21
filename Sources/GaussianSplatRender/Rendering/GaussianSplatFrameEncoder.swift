@@ -1301,6 +1301,59 @@ final class GaussianSplatFrameEncoder {
                     length: MemoryLayout<GaussianMeshWaterMaterialUniforms>.stride,
                     index: 0
                 )
+            case .grassGround:
+                encoder.setVertexBytes(
+                    &stylizedUniforms,
+                    length: MemoryLayout<GaussianMeshStylizedUniformsArray>.stride,
+                    index: 1
+                )
+                var styleMaterial = makeStyleMaterialUniform(
+                    submesh,
+                    time: time,
+                    pulseAmplitude: pulseAmplitude,
+                    pulseAngle: pulseAngle
+                )
+                encoder.setVertexBytes(
+                    &styleMaterial,
+                    length: MemoryLayout<GaussianMeshStyleMaterialUniforms>.stride,
+                    index: 2
+                )
+                let grassGround = submesh.grassGround
+                    ?? GaussianSplatMeshGrassGroundParameters()
+                var material = makeGrassGroundMaterialUniform(
+                    submesh,
+                    grassGround: grassGround,
+                    time: time,
+                    pulseAmplitude: pulseAmplitude,
+                    pulseAngle: pulseAngle
+                )
+                encoder.setFragmentBytes(
+                    &material,
+                    length: MemoryLayout<GaussianMeshGrassGroundMaterialUniforms>.stride,
+                    index: 0
+                )
+            case .grassBlades:
+                encoder.setVertexBytes(
+                    &stylizedUniforms,
+                    length: MemoryLayout<GaussianMeshStylizedUniformsArray>.stride,
+                    index: 1
+                )
+                var material = makeGrassBladesMaterialUniform(
+                    submesh,
+                    time: time,
+                    pulseAmplitude: pulseAmplitude,
+                    pulseAngle: pulseAngle
+                )
+                encoder.setVertexBytes(
+                    &material,
+                    length: MemoryLayout<GaussianMeshGrassBladesMaterialUniforms>.stride,
+                    index: 2
+                )
+                encoder.setFragmentBytes(
+                    &material,
+                    length: MemoryLayout<GaussianMeshGrassBladesMaterialUniforms>.stride,
+                    index: 0
+                )
             case .lawn:
                 encoder.setVertexBytes(
                     &stylizedUniforms,
@@ -1441,7 +1494,16 @@ final class GaussianSplatFrameEncoder {
         pulseAmplitude: Float,
         pulseAngle: Float
     ) -> GaussianMeshWaterMaterialUniforms {
-        GaussianMeshWaterMaterialUniforms(
+        let l1 = water.l1Colors
+        let lakebed = water.lakebedColors
+        let crest = water.crestColors
+        func color(_ value: SIMD3<Float>) -> SIMD4<Float> {
+            SIMD4<Float>(value, 1)
+        }
+        func indexed(_ colors: [SIMD3<Float>], _ index: Int) -> SIMD4<Float> {
+            colors.indices.contains(index) ? color(colors[index]) : SIMD4<Float>(1, 1, 1, 1)
+        }
+        return GaussianMeshWaterMaterialUniforms(
             color: submesh.color,
             uvScroll: SIMD4<Float>(
                 submesh.scrollVelocity.x * time,
@@ -1455,34 +1517,104 @@ final class GaussianSplatFrameEncoder {
                 submesh.isEmissive ? 1 : 0,
                 0
             ),
-            rippleScale: SIMD4<Float>(
-                water.rippleScaleA.x,
-                water.rippleScaleA.y,
-                water.rippleScaleB.x,
-                water.rippleScaleB.y
+            params0: SIMD4<Float>(
+                water.k,
+                water.curv,
+                water.speed,
+                water.origin.x
             ),
-            flow: SIMD4<Float>(
-                water.flowA.x,
-                water.flowA.y,
-                water.flowB.x,
-                water.flowB.y
+            params1: SIMD4<Float>(
+                water.origin.y,
+                water.shoreFoam.x,
+                water.shoreFoam.y,
+                water.shoreFoamNoiseOffset
             ),
-            rippleParams: SIMD4<Float>(
-                water.bandFrequency,
-                water.bandSharpness,
-                water.rippleContrast,
-                water.shallowStrength
+            params2: SIMD4<Float>(
+                water.crestFoam.x,
+                water.crestFoam.y,
+                water.foamMix,
+                water.goldNoise.x
             ),
-            viewRamp: SIMD4<Float>(
-                water.nearGrazing,
-                water.farGrazing,
-                0,
+            params3: SIMD4<Float>(
+                water.goldNoise.y,
+                water.goldWave.x,
+                water.goldWave.y,
+                water.lakebedRange.x
+            ),
+            params4: SIMD4<Float>(
+                water.lakebedRange.y,
+                water.lakebedStrength,
+                water.crestAdd,
+                water.alphaCutoff
+            ),
+            params5: SIMD4<Float>(
+                water.waveNoiseScale,
+                water.lakebedNoiseScale,
+                water.goldNoiseScale,
                 0
             ),
-            nearColor: SIMD4<Float>(water.nearColor, 1),
-            farColor: SIMD4<Float>(water.farColor, 1),
-            bandColor: SIMD4<Float>(water.bandColor, 1),
-            shallowColor: SIMD4<Float>(water.shallowColor, 1)
+            l1Color0: indexed(l1, 0),
+            l1Color1: indexed(l1, 1),
+            l1Color2: indexed(l1, 2),
+            l1Color3: indexed(l1, 3),
+            l1Color4: indexed(l1, 4),
+            lakebedColor0: indexed(lakebed, 0),
+            lakebedColor1: indexed(lakebed, 1),
+            crestColor0: indexed(crest, 0),
+            crestColor1: indexed(crest, 1),
+            crestColor2: indexed(crest, 2),
+            crestColor3: indexed(crest, 3),
+            crestColor4: indexed(crest, 4),
+            goldColor: color(water.goldColor),
+            foamColor: color(water.foamColor)
+        )
+    }
+
+    private func makeGrassGroundMaterialUniform(
+        _ submesh: GaussianMeshSubmeshDraw,
+        grassGround: GaussianSplatMeshGrassGroundParameters,
+        time: Float,
+        pulseAmplitude: Float,
+        pulseAngle: Float
+    ) -> GaussianMeshGrassGroundMaterialUniforms {
+        GaussianMeshGrassGroundMaterialUniforms(
+            color: submesh.color,
+            uvScroll: SIMD4<Float>(
+                submesh.scrollVelocity.x * time,
+                submesh.scrollVelocity.y * time,
+                submesh.premultiplied ? 1 : 0,
+                0
+            ),
+            emissivePulse: SIMD4<Float>(
+                pulseAmplitude,
+                pulseAngle,
+                submesh.isEmissive ? 1 : 0,
+                0
+            ),
+            bandColor: grassGround.bandColor
+        )
+    }
+
+    private func makeGrassBladesMaterialUniform(
+        _ submesh: GaussianMeshSubmeshDraw,
+        time: Float,
+        pulseAmplitude: Float,
+        pulseAngle: Float
+    ) -> GaussianMeshGrassBladesMaterialUniforms {
+        GaussianMeshGrassBladesMaterialUniforms(
+            color: submesh.color,
+            uvScroll: SIMD4<Float>(
+                submesh.scrollVelocity.x * time,
+                submesh.scrollVelocity.y * time,
+                submesh.premultiplied ? 1 : 0,
+                0
+            ),
+            emissivePulse: SIMD4<Float>(
+                pulseAmplitude,
+                pulseAngle,
+                submesh.isEmissive ? 1 : 0,
+                0
+            )
         )
     }
 
