@@ -113,12 +113,14 @@ try session.setMeshLayers([foregroundLayer, backgroundLayer, emissiveProp])
   unit vector toward the light), per-vertex spherical/weighted normals, rim
   light, alpha-test discard (no blending; mutually exclusive with alpha/
   additive), and low-amplitude vertex wind gated by Mesh animation time.
-  GMSL v3 materials dispatch explicitly on `material.kind`: `unlit` uses the
-  base multiply path, `stylized` uses the stylized shader, `water` uses the
-  opaque built-in water shader (view-angle `nearColor -> farColor` ramp, two
-  opposing cel ripple band layers driven by gated Mesh time with `t = 0` as
-  the static authored pose, baked shore/shallow brightening from vertex alpha;
-  no scene-depth binding, planar reflection or vertex waves), and `lawn` uses
+  GMSL v3 materials dispatch explicitly per material on `material.kind`:
+  `unlit` uses the base unlit pipeline (`meshLayerVertex`/`meshLayerFragment`),
+  `stylized` uses the stylized shader, `water` uses the opaque built-in water
+  shader (view-angle `nearColor -> farColor` ramp, two opposing cel ripple band
+  layers whose `flowA`/`flowB` velocities must satisfy `dot(flowA, flowB) < 0`
+  and are driven by gated Mesh time with `t = 0` as the static authored pose,
+  baked shore/shallow brightening from vertex alpha; no scene-depth binding,
+  planar reflection or vertex waves), and `lawn` uses
   the shell-lawn shader (`shellCount` instanced shells extruded along vertex
   normals by `shellHeight * (instanceID + 1) / shellCount`, same tileable RGBA
   grass texture with alpha-test cutout, `rootColor -> tipColor` gradient,

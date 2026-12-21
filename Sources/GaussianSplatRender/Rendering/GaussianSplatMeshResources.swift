@@ -93,8 +93,11 @@ struct GaussianMeshStyleMaterialUniforms {
     var windParams: SIMD4<Float>
 }
 
-// MARK: GMSL v3 water / lawn Mesh GPU layouts (keep in sync with Metal)
+// MARK: GMSL v3 water / lawn Mesh GPU layouts
+// Keep in sync with MeshWaterMaterialUniforms / MeshLawnMaterialUniforms in
+// GaussianSplatShaders.metal.
 
+/// Keep in sync with `MeshWaterMaterialUniforms` in GaussianSplatShaders.metal.
 struct GaussianMeshWaterMaterialUniforms {
     var color: SIMD4<Float>
     /// xy: scroll offset; z: 1 when output is premultiplied; w: unused.
@@ -115,6 +118,7 @@ struct GaussianMeshWaterMaterialUniforms {
     var shallowColor: SIMD4<Float>
 }
 
+/// Keep in sync with `MeshLawnMaterialUniforms` in GaussianSplatShaders.metal.
 struct GaussianMeshLawnMaterialUniforms {
     var color: SIMD4<Float>
     /// xy: scroll offset; z: 1 when output is premultiplied; w: unused.
@@ -162,6 +166,129 @@ enum GaussianMeshGPUFormat {
                 "stylized mesh GPU struct layout mismatch: vertex=\(MemoryLayout<GaussianMeshStylizedGPUVertex>.stride) uniforms=\(MemoryLayout<GaussianMeshStylizedUniforms>.stride) array=\(MemoryLayout<GaussianMeshStylizedUniformsArray>.stride) styleMaterial=\(MemoryLayout<GaussianMeshStyleMaterialUniforms>.stride) waterMaterial=\(MemoryLayout<GaussianMeshWaterMaterialUniforms>.stride) lawnMaterial=\(MemoryLayout<GaussianMeshLawnMaterialUniforms>.stride)"
             )
         }
+        let waterOffsets: [(String, Int?)] = [
+            ("color", MemoryLayout<GaussianMeshWaterMaterialUniforms>.offset(of: \.color)),
+            ("uvScroll", MemoryLayout<GaussianMeshWaterMaterialUniforms>.offset(of: \.uvScroll)),
+            ("emissivePulse", MemoryLayout<GaussianMeshWaterMaterialUniforms>.offset(of: \.emissivePulse)),
+            ("rippleScale", MemoryLayout<GaussianMeshWaterMaterialUniforms>.offset(of: \.rippleScale)),
+            ("flow", MemoryLayout<GaussianMeshWaterMaterialUniforms>.offset(of: \.flow)),
+            ("rippleParams", MemoryLayout<GaussianMeshWaterMaterialUniforms>.offset(of: \.rippleParams)),
+            ("viewRamp", MemoryLayout<GaussianMeshWaterMaterialUniforms>.offset(of: \.viewRamp)),
+            ("nearColor", MemoryLayout<GaussianMeshWaterMaterialUniforms>.offset(of: \.nearColor)),
+            ("farColor", MemoryLayout<GaussianMeshWaterMaterialUniforms>.offset(of: \.farColor)),
+            ("bandColor", MemoryLayout<GaussianMeshWaterMaterialUniforms>.offset(of: \.bandColor)),
+            ("shallowColor", MemoryLayout<GaussianMeshWaterMaterialUniforms>.offset(of: \.shallowColor)),
+        ]
+        let expectedWaterOffsets = [0, 16, 32, 48, 64, 80, 96, 112, 128, 144, 160]
+        guard waterOffsets.map(\.1) == expectedWaterOffsets.map(Optional.some) else {
+            let found = waterOffsets.map { "\($0.0)=\($0.1.map(String.init) ?? "nil")" }.joined(separator: ",")
+            throw GaussianSplatRenderError.metalInitializationFailed(
+                "water mesh material uniform field offsets mismatch: \(found)"
+            )
+        }
+        let lawnOffsets: [(String, Int?)] = [
+            ("color", MemoryLayout<GaussianMeshLawnMaterialUniforms>.offset(of: \.color)),
+            ("uvScroll", MemoryLayout<GaussianMeshLawnMaterialUniforms>.offset(of: \.uvScroll)),
+            ("emissivePulse", MemoryLayout<GaussianMeshLawnMaterialUniforms>.offset(of: \.emissivePulse)),
+            ("shellParams", MemoryLayout<GaussianMeshLawnMaterialUniforms>.offset(of: \.shellParams)),
+            ("rootColor", MemoryLayout<GaussianMeshLawnMaterialUniforms>.offset(of: \.rootColor)),
+            ("tipColor", MemoryLayout<GaussianMeshLawnMaterialUniforms>.offset(of: \.tipColor)),
+            ("tileScale", MemoryLayout<GaussianMeshLawnMaterialUniforms>.offset(of: \.tileScale)),
+            ("windParams", MemoryLayout<GaussianMeshLawnMaterialUniforms>.offset(of: \.windParams)),
+        ]
+        let expectedLawnOffsets = [0, 16, 32, 48, 64, 80, 96, 112]
+        guard lawnOffsets.map(\.1) == expectedLawnOffsets.map(Optional.some) else {
+            let found = lawnOffsets.map { "\($0.0)=\($0.1.map(String.init) ?? "nil")" }.joined(separator: ",")
+            throw GaussianSplatRenderError.metalInitializationFailed(
+                "lawn mesh material uniform field offsets mismatch: \(found)"
+            )
+        }
+    }
+}
+
+/// Per-material shader pipeline family for a Mesh layer submesh.
+///
+/// GMSL v1 materials render through the legacy unlit pipeline, GMSL v2
+/// materials through the stylized pipeline, and GMSL v3 materials dispatch
+/// explicitly on their per-material kind. Mixed v3 layers therefore select a
+/// pipeline, vertex buffer layout and uniform layout per submesh material.
+enum GaussianMeshShaderFamily: Equatable {
+    case unlit
+    case stylized
+    case water
+    case lawn
+
+    static func resolve(
+        layerVersion: UInt16,
+        material: GaussianSplatMeshMaterial,
+        materialIndex: Int
+    ) throws -> GaussianMeshShaderFamily {
+        switch layerVersion {
+        case 1:
+            return .unlit
+        case 2:
+            guard material.style != nil,
+                  material.water == nil,
+                  material.lawn == nil else {
+                throw GaussianSplatRenderError.metalInitializationFailed(
+                    "material \(materialIndex) in GMSL v2 layer is missing its stylized style record"
+                )
+            }
+            return .stylized
+        case 3:
+            guard let kind = material.kind else {
+                throw GaussianSplatRenderError.metalInitializationFailed(
+                    "material \(materialIndex) in GMSL v3 layer has no explicit kind"
+                )
+            }
+            switch kind {
+            case .unlit:
+                guard material.style == nil,
+                      material.water == nil,
+                      material.lawn == nil else {
+                    throw GaussianSplatRenderError.metalInitializationFailed(
+                        "material \(materialIndex) kind unlit must not carry style/water/lawn parameters"
+                    )
+                }
+                return .unlit
+            case .stylized:
+                guard material.style != nil,
+                      material.water == nil,
+                      material.lawn == nil else {
+                    throw GaussianSplatRenderError.metalInitializationFailed(
+                        "material \(materialIndex) kind stylized requires only style parameters"
+                    )
+                }
+                return .stylized
+            case .water:
+                guard material.water != nil,
+                      material.style == nil,
+                      material.lawn == nil else {
+                    throw GaussianSplatRenderError.metalInitializationFailed(
+                        "material \(materialIndex) kind water requires only water parameters"
+                    )
+                }
+                return .water
+            case .lawn:
+                guard material.lawn != nil,
+                      material.style == nil,
+                      material.water == nil else {
+                    throw GaussianSplatRenderError.metalInitializationFailed(
+                        "material \(materialIndex) kind lawn requires only lawn parameters"
+                    )
+                }
+                guard material.textureIndex != nil else {
+                    throw GaussianSplatRenderError.metalInitializationFailed(
+                        "material \(materialIndex) kind lawn requires a texture"
+                    )
+                }
+                return .lawn
+            }
+        default:
+            throw GaussianSplatRenderError.metalInitializationFailed(
+                "unsupported GMSL layer version \(layerVersion)"
+            )
+        }
     }
 }
 
@@ -176,6 +303,8 @@ private enum GaussianMeshBlendMode: Int, CaseIterable {
 final class GaussianMeshSubmeshDraw {
     let indexOffset: Int
     let indexCount: Int
+    let family: GaussianMeshShaderFamily
+    let vertexBuffer: MTLBuffer
     let pipeline: MTLRenderPipelineState
     let texture: MTLTexture
     let sampler: MTLSamplerState
@@ -184,14 +313,14 @@ final class GaussianMeshSubmeshDraw {
     let premultiplied: Bool
     let isEmissive: Bool
     let style: GaussianSplatMeshMaterialStyle?
-    let kind: GaussianSplatMeshMaterialKind?
     let water: GaussianSplatMeshWaterParameters?
     let lawn: GaussianSplatMeshLawnParameters?
-    let shellCount: Int
 
     init(
         indexOffset: Int,
         indexCount: Int,
+        family: GaussianMeshShaderFamily,
+        vertexBuffer: MTLBuffer,
         pipeline: MTLRenderPipelineState,
         texture: MTLTexture,
         sampler: MTLSamplerState,
@@ -200,13 +329,13 @@ final class GaussianMeshSubmeshDraw {
         premultiplied: Bool,
         isEmissive: Bool,
         style: GaussianSplatMeshMaterialStyle? = nil,
-        kind: GaussianSplatMeshMaterialKind? = nil,
         water: GaussianSplatMeshWaterParameters? = nil,
-        lawn: GaussianSplatMeshLawnParameters? = nil,
-        shellCount: Int = 1
+        lawn: GaussianSplatMeshLawnParameters? = nil
     ) {
         self.indexOffset = indexOffset
         self.indexCount = indexCount
+        self.family = family
+        self.vertexBuffer = vertexBuffer
         self.pipeline = pipeline
         self.texture = texture
         self.sampler = sampler
@@ -215,10 +344,15 @@ final class GaussianMeshSubmeshDraw {
         self.premultiplied = premultiplied
         self.isEmissive = isEmissive
         self.style = style
-        self.kind = kind
         self.water = water
         self.lawn = lawn
-        self.shellCount = shellCount
+    }
+
+    /// Shell-lawn submeshes draw `shellCount` instances; every other shader
+    /// family draws a single instance.
+    var instanceCount: Int {
+        guard family == .lawn else { return 1 }
+        return max(lawn?.shellCount ?? 1, 1)
     }
 }
 
@@ -226,33 +360,32 @@ final class GaussianMeshLayerGPU {
     let name: String
     let stage: GaussianSplatMeshLayerStage
     let transform: simd_float4x4
-    let vertexBuffer: MTLBuffer
+    /// Vertex buffers backing the layer submeshes (legacy and/or styled
+    /// layout; mixed v3 layers may own both).
+    let vertexBuffers: [MTLBuffer]
     let indexBuffer: MTLBuffer
     let submeshes: [GaussianMeshSubmeshDraw]
     let sway: GaussianSplatMeshVertexSway?
     let emissivePulse: GaussianSplatMeshEmissivePulse?
-    let isStylized: Bool
 
     init(
         name: String,
         stage: GaussianSplatMeshLayerStage,
         transform: simd_float4x4,
-        vertexBuffer: MTLBuffer,
+        vertexBuffers: [MTLBuffer],
         indexBuffer: MTLBuffer,
         submeshes: [GaussianMeshSubmeshDraw],
         sway: GaussianSplatMeshVertexSway?,
-        emissivePulse: GaussianSplatMeshEmissivePulse?,
-        isStylized: Bool
+        emissivePulse: GaussianSplatMeshEmissivePulse?
     ) {
         self.name = name
         self.stage = stage
         self.transform = transform
-        self.vertexBuffer = vertexBuffer
+        self.vertexBuffers = vertexBuffers
         self.indexBuffer = indexBuffer
         self.submeshes = submeshes
         self.sway = sway
         self.emissivePulse = emissivePulse
-        self.isStylized = isStylized
     }
 }
 
@@ -409,7 +542,7 @@ final class GaussianSplatMeshResources {
                     whiteSampler: whiteSampler
                 )
                 gpuLayers.append(built.layer)
-                allocations.append(built.layer.vertexBuffer)
+                allocations.append(contentsOf: built.layer.vertexBuffers.map { $0 as any MTLAllocation })
                 allocations.append(built.layer.indexBuffer)
                 allocations.append(contentsOf: built.textures as [any MTLAllocation])
                 let hdr = built.layer.submeshes.contains {
@@ -530,10 +663,43 @@ final class GaussianSplatMeshResources {
         whiteSampler: MTLSamplerState
     ) throws -> BuiltLayer {
         let layer = registration.layer
-        let isStylized = layer.version >= 2
-        let vertexBuffer: MTLBuffer
-        if isStylized {
-            vertexBuffer = try Self.makeVertexBuffer(
+        let resolvedSubmeshes: [(submesh: GaussianSplatMeshSubmesh, material: GaussianSplatMeshMaterial, family: GaussianMeshShaderFamily)] = try layer.submeshes.enumerated().map { submeshIndex, submesh in
+            guard layer.materials.indices.contains(submesh.materialIndex) else {
+                throw GaussianSplatRenderError.metalInitializationFailed(
+                    "submesh \(submeshIndex) references missing material \(submesh.materialIndex)"
+                )
+            }
+            let material = layer.materials[submesh.materialIndex]
+            let family = try GaussianMeshShaderFamily.resolve(
+                layerVersion: layer.version,
+                material: material,
+                materialIndex: submesh.materialIndex
+            )
+            return (submesh, material, family)
+        }
+        let needsLegacyVertices = resolvedSubmeshes.contains { $0.family == .unlit }
+        let needsStyledVertices = resolvedSubmeshes.contains { $0.family != .unlit }
+        var vertexBuffers: [MTLBuffer] = []
+        let legacyVertexBuffer: MTLBuffer?
+        if needsLegacyVertices {
+            let buffer = try Self.makeVertexBuffer(
+                layer.vertices.map { vertex in
+                    GaussianMeshGPUVertex(
+                        position: vertex.position,
+                        uv: vertex.uv,
+                        color: vertex.color ?? SIMD4<Float>(1, 1, 1, 1)
+                    )
+                },
+                device: device
+            )
+            vertexBuffers.append(buffer)
+            legacyVertexBuffer = buffer
+        } else {
+            legacyVertexBuffer = nil
+        }
+        let styledVertexBuffer: MTLBuffer?
+        if needsStyledVertices {
+            let buffer = try Self.makeVertexBuffer(
                 layer.vertices.map { vertex in
                     GaussianMeshStylizedGPUVertex(
                         position: vertex.position,
@@ -545,17 +711,10 @@ final class GaussianSplatMeshResources {
                 },
                 device: device
             )
+            vertexBuffers.append(buffer)
+            styledVertexBuffer = buffer
         } else {
-            vertexBuffer = try Self.makeVertexBuffer(
-                layer.vertices.map { vertex in
-                    GaussianMeshGPUVertex(
-                        position: vertex.position,
-                        uv: vertex.uv,
-                        color: vertex.color ?? SIMD4<Float>(1, 1, 1, 1)
-                    )
-                },
-                device: device
-            )
+            styledVertexBuffer = nil
         }
         guard !layer.indices.isEmpty,
               let indexBuffer = device.makeBuffer(
@@ -617,44 +776,11 @@ final class GaussianSplatMeshResources {
         }
 
         var submeshes: [GaussianMeshSubmeshDraw] = []
-        submeshes.reserveCapacity(layer.submeshes.count)
-        for (submeshIndex, submesh) in layer.submeshes.enumerated() {
-            guard layer.materials.indices.contains(submesh.materialIndex) else {
-                throw GaussianSplatRenderError.metalInitializationFailed(
-                    "submesh \(submeshIndex) references missing material \(submesh.materialIndex)"
-                )
-            }
-            let material = layer.materials[submesh.materialIndex]
-            let kind = material.kind
-            if layer.version >= 3 {
-                guard let kind else {
-                    throw GaussianSplatRenderError.metalInitializationFailed(
-                        "material \(submesh.materialIndex) in GMSL v3 layer has no explicit kind"
-                    )
-                }
-                switch kind {
-                case .stylized:
-                    guard material.style != nil else {
-                        throw GaussianSplatRenderError.metalInitializationFailed(
-                            "material \(submesh.materialIndex) kind stylized is missing style parameters"
-                        )
-                    }
-                case .water:
-                    guard material.water != nil else {
-                        throw GaussianSplatRenderError.metalInitializationFailed(
-                            "material \(submesh.materialIndex) kind water is missing water parameters"
-                        )
-                    }
-                case .lawn:
-                    guard material.lawn != nil else {
-                        throw GaussianSplatRenderError.metalInitializationFailed(
-                            "material \(submesh.materialIndex) kind lawn is missing lawn parameters"
-                        )
-                    }
-                case .unlit:
-                    break
-                }
-            }
+        submeshes.reserveCapacity(resolvedSubmeshes.count)
+        for resolved in resolvedSubmeshes {
+            let submesh = resolved.submesh
+            let material = resolved.material
+            let family = resolved.family
             let mode: GaussianMeshBlendMode
             if material.flags.contains(.additive) {
                 mode = .additive
@@ -664,18 +790,37 @@ final class GaussianSplatMeshResources {
                 mode = .opaque
             }
             let pipelineTable: [GaussianMeshBlendMode: MTLRenderPipelineState]
-            switch kind {
+            switch family {
+            case .unlit:
+                pipelineTable = pipelines
+            case .stylized:
+                pipelineTable = stylizedPipelines
             case .water:
                 pipelineTable = waterPipelines
             case .lawn:
                 pipelineTable = lawnPipelines
-            default:
-                pipelineTable = isStylized ? stylizedPipelines : pipelines
             }
             guard let pipeline = pipelineTable[mode] else {
                 throw GaussianSplatRenderError.metalInitializationFailed(
-                    "pipeline missing for blend mode \(mode)"
+                    "pipeline missing for family \(family) blend mode \(mode)"
                 )
+            }
+            let vertexBuffer: MTLBuffer
+            switch family {
+            case .unlit:
+                guard let legacyVertexBuffer else {
+                    throw GaussianSplatRenderError.metalInitializationFailed(
+                        "legacy vertex buffer missing for unlit submesh"
+                    )
+                }
+                vertexBuffer = legacyVertexBuffer
+            case .stylized, .water, .lawn:
+                guard let styledVertexBuffer else {
+                    throw GaussianSplatRenderError.metalInitializationFailed(
+                        "styled vertex buffer missing for \(family) submesh"
+                    )
+                }
+                vertexBuffer = styledVertexBuffer
             }
             var texture = whiteTexture
             var sampler = whiteSampler
@@ -689,15 +834,11 @@ final class GaussianSplatMeshResources {
                 texture = textures[textureIndex]
                 sampler = samplers[textureIndex]
             }
-            let shellCount: Int
-            if kind == .lawn, let lawn = material.lawn {
-                shellCount = max(lawn.shellCount, 1)
-            } else {
-                shellCount = 1
-            }
             submeshes.append(GaussianMeshSubmeshDraw(
                 indexOffset: submesh.indexOffset,
                 indexCount: submesh.indexCount,
+                family: family,
+                vertexBuffer: vertexBuffer,
                 pipeline: pipeline,
                 texture: texture,
                 sampler: sampler,
@@ -706,10 +847,8 @@ final class GaussianSplatMeshResources {
                 premultiplied: mode != .opaque,
                 isEmissive: material.flags.contains(.emissive),
                 style: material.style,
-                kind: kind,
                 water: material.water,
-                lawn: material.lawn,
-                shellCount: shellCount
+                lawn: material.lawn
             ))
         }
         guard !submeshes.isEmpty else {
@@ -723,12 +862,11 @@ final class GaussianSplatMeshResources {
                 name: registration.name,
                 stage: registration.stage,
                 transform: registration.transform,
-                vertexBuffer: vertexBuffer,
+                vertexBuffers: vertexBuffers,
                 indexBuffer: indexBuffer,
                 submeshes: submeshes,
                 sway: layer.vertexSway,
-                emissivePulse: registration.emissivePulse?.validated(),
-                isStylized: isStylized
+                emissivePulse: registration.emissivePulse?.validated()
             ),
             textures: textures
         )

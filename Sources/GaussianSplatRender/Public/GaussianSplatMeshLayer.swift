@@ -210,7 +210,8 @@ public struct GaussianSplatMeshWaterParameters: Sendable, Equatable {
     public var rippleScaleB: SIMD2<Float>
     /// UV velocity of ripple layer A in UV units per second.
     public var flowA: SIMD2<Float>
-    /// UV velocity of ripple layer B in UV units per second (typically opposing).
+    /// UV velocity of ripple layer B in UV units per second. Must oppose
+    /// `flowA` (`dot(flowA, flowB) < 0`).
     public var flowB: SIMD2<Float>
     /// Cel ripple band frequency (> 0).
     public var bandFrequency: Float

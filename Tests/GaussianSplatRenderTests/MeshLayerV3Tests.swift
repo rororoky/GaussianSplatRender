@@ -1,4 +1,5 @@
 import XCTest
+import Metal
 import simd
 @testable import GaussianSplatCore
 @testable import GaussianSplatRender
@@ -463,6 +464,8 @@ final class MeshLayerV3FormatTests: XCTestCase {
             ("zero scale", { $0.scaleB.1 = 0 }),
             ("negative scale", { $0.scaleA.1 = -1 }),
             ("nan flow", { $0.flowA.0 = .infinity }),
+            ("same direction flow", { $0.flowA = (0.014, 0.006); $0.flowB = (0.014, 0.006) }),
+            ("orthogonal flow", { $0.flowA = (0.01, 0.0); $0.flowB = (0.0, 0.01) }),
             ("zero frequency", { $0.bandFrequency = 0 }),
             ("negative sharpness", { $0.bandSharpness = -0.1 }),
             ("contrast high", { $0.rippleContrast = 1.2 }),
@@ -692,7 +695,156 @@ final class MeshLayerV3RenderContractTests: XCTestCase {
         XCTAssertEqual(GaussianMeshGPUFormat.lawnMaterialUniformsStride, 128)
         XCTAssertEqual(MemoryLayout<GaussianMeshWaterMaterialUniforms>.stride, 176)
         XCTAssertEqual(MemoryLayout<GaussianMeshLawnMaterialUniforms>.stride, 128)
+
+        // Every field offset in the water uniform (matches Metal struct order).
+        XCTAssertEqual(MemoryLayout<GaussianMeshWaterMaterialUniforms>.offset(of: \.color), 0)
+        XCTAssertEqual(MemoryLayout<GaussianMeshWaterMaterialUniforms>.offset(of: \.uvScroll), 16)
+        XCTAssertEqual(MemoryLayout<GaussianMeshWaterMaterialUniforms>.offset(of: \.emissivePulse), 32)
+        XCTAssertEqual(MemoryLayout<GaussianMeshWaterMaterialUniforms>.offset(of: \.rippleScale), 48)
+        XCTAssertEqual(MemoryLayout<GaussianMeshWaterMaterialUniforms>.offset(of: \.flow), 64)
+        XCTAssertEqual(MemoryLayout<GaussianMeshWaterMaterialUniforms>.offset(of: \.rippleParams), 80)
+        XCTAssertEqual(MemoryLayout<GaussianMeshWaterMaterialUniforms>.offset(of: \.viewRamp), 96)
+        XCTAssertEqual(MemoryLayout<GaussianMeshWaterMaterialUniforms>.offset(of: \.nearColor), 112)
+        XCTAssertEqual(MemoryLayout<GaussianMeshWaterMaterialUniforms>.offset(of: \.farColor), 128)
+        XCTAssertEqual(MemoryLayout<GaussianMeshWaterMaterialUniforms>.offset(of: \.bandColor), 144)
+        XCTAssertEqual(MemoryLayout<GaussianMeshWaterMaterialUniforms>.offset(of: \.shallowColor), 160)
+
+        // Every field offset in the lawn uniform (matches Metal struct order).
+        XCTAssertEqual(MemoryLayout<GaussianMeshLawnMaterialUniforms>.offset(of: \.color), 0)
+        XCTAssertEqual(MemoryLayout<GaussianMeshLawnMaterialUniforms>.offset(of: \.uvScroll), 16)
+        XCTAssertEqual(MemoryLayout<GaussianMeshLawnMaterialUniforms>.offset(of: \.emissivePulse), 32)
+        XCTAssertEqual(MemoryLayout<GaussianMeshLawnMaterialUniforms>.offset(of: \.shellParams), 48)
+        XCTAssertEqual(MemoryLayout<GaussianMeshLawnMaterialUniforms>.offset(of: \.rootColor), 64)
+        XCTAssertEqual(MemoryLayout<GaussianMeshLawnMaterialUniforms>.offset(of: \.tipColor), 80)
+        XCTAssertEqual(MemoryLayout<GaussianMeshLawnMaterialUniforms>.offset(of: \.tileScale), 96)
+        XCTAssertEqual(MemoryLayout<GaussianMeshLawnMaterialUniforms>.offset(of: \.windParams), 112)
         try GaussianMeshGPUFormat.validateLayout()
+    }
+
+    func testV3ShaderFamilyDispatchCoversAllKindsAndMixedLayers() throws {
+        let layer = try GaussianSplatMeshLayer.load(data: fullV3Fixture().encoded())
+        let families = try layer.materials.enumerated().map { index, material in
+            try GaussianMeshShaderFamily.resolve(
+                layerVersion: layer.version,
+                material: material,
+                materialIndex: index
+            )
+        }
+        XCTAssertEqual(families, [.unlit, .stylized, .water, .lawn])
+
+        let unlit = GaussianSplatMeshMaterial(flags: [.unlit])
+        let stylized = GaussianSplatMeshMaterial(
+            style: GaussianSplatMeshMaterialStyle(isCelEnabled: true)
+        )
+        XCTAssertEqual(
+            try GaussianMeshShaderFamily.resolve(
+                layerVersion: 1, material: unlit, materialIndex: 0
+            ),
+            .unlit
+        )
+        XCTAssertEqual(
+            try GaussianMeshShaderFamily.resolve(
+                layerVersion: 2, material: stylized, materialIndex: 0
+            ),
+            .stylized
+        )
+        XCTAssertThrowsError(
+            try GaussianMeshShaderFamily.resolve(
+                layerVersion: 3,
+                material: GaussianSplatMeshMaterial(flags: [.unlit]),
+                materialIndex: 0
+            )
+        )
+        XCTAssertThrowsError(
+            try GaussianMeshShaderFamily.resolve(
+                layerVersion: 3,
+                material: GaussianSplatMeshMaterial(
+                    kind: .unlit,
+                    water: GaussianSplatMeshWaterParameters()
+                ),
+                materialIndex: 0
+            )
+        )
+    }
+
+    func testV3MixedLayerResourcesDispatchPerSubmeshFamily() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("Metal device unavailable in this test environment")
+        }
+        var fixture = MeshV3Fixture()
+        fixture.vertices = [
+            .init(position: (0, 0, 0), normal: (0, 1, 0), uv: (0, 0),
+                  color: (255, 255, 255, 255), style: (0, 128, 255, 64)),
+            .init(position: (1, 0, 0), normal: (0, 1, 0), uv: (1, 0),
+                  color: (255, 255, 255, 255), style: (0, 128, 255, 64)),
+            .init(position: (0, 1, 0), normal: (0, 1, 0), uv: (0, 1),
+                  color: (255, 255, 255, 255), style: (0, 128, 255, 64)),
+        ]
+        fixture.indices = [0, 1, 2, 0, 1, 2]
+        fixture.submeshes = [
+            .init(indexOffset: 0, indexCount: 3, materialIndex: 0),
+            .init(indexOffset: 3, indexCount: 3, materialIndex: 1),
+        ]
+        fixture.materials = [
+            .init(flags: 0x1, kind: 0, color: (1, 1, 1, 1), textureIndex: -1),
+            .init(flags: 0x1, kind: 1, color: (1, 1, 1, 1), textureIndex: -1,
+                  style: MeshV3Fixture.Style()),
+        ]
+        fixture.textures = []
+        let layer = try GaussianSplatMeshLayer.load(data: fixture.encoded())
+        let registration = GaussianSplatMeshLayerRegistration(
+            name: "mixed_v3",
+            stage: .background,
+            layer: layer
+        )
+        let composition = try GaussianSplatSceneComposition(layers: [registration])
+        let environment = GaussianSplatResourceEnvironment(
+            device: device,
+            colorFormat: .rgba8Unorm,
+            depthFormat: .depth32Float,
+            stencilFormat: .invalid,
+            sampleCount: 1,
+            maxVertexAmplificationCount: 1
+        )
+        var failures: [String] = []
+        let resources = GaussianSplatMeshResources.make(
+            composition: composition,
+            environment: environment,
+            logger: .disabled,
+            onFailure: { failures.append($0) }
+        )
+        XCTAssertEqual(failures, [])
+        let gpuLayer = try XCTUnwrap(resources?.layers.first)
+        XCTAssertEqual(gpuLayer.submeshes.map(\.family), [.unlit, .stylized])
+        XCTAssertEqual(gpuLayer.vertexBuffers.count, 2)
+        XCTAssertEqual(gpuLayer.submeshes.map(\.instanceCount), [1, 1])
+        XCTAssertTrue(gpuLayer.submeshes[0].vertexBuffer !== gpuLayer.submeshes[1].vertexBuffer)
+        XCTAssertTrue(gpuLayer.submeshes[0].pipeline !== gpuLayer.submeshes[1].pipeline)
+    }
+
+    func testMeshShaderLibraryCompilesAndExposesEveryEntryPoint() throws {
+        let shader = try shaderSource()
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("Metal device unavailable in this test environment")
+        }
+        let library: MTLLibrary
+        do {
+            library = try device.makeLibrary(source: shader, options: nil)
+        } catch {
+            XCTFail("shader source failed to compile: \(error)")
+            return
+        }
+        for name in [
+            "meshLayerVertex",
+            "meshLayerFragment",
+            "meshLayerStylizedVertex",
+            "meshLayerStylizedFragment",
+            "meshLayerWaterFragment",
+            "meshLayerLawnVertex",
+            "meshLayerLawnFragment",
+        ] {
+            XCTAssertNotNil(library.makeFunction(name: name), "missing Metal entry point \(name)")
+        }
     }
 
     func testV3MaterialKindEnumValuesMatchBinaryFormat() {

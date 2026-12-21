@@ -253,7 +253,8 @@ The kind parameter block follows immediately (offset 24 without UV scroll, 32
 with UV scroll):
 
 - **`kind = 0` unlit** — 0-byte block. Any valid blend flags. Renders through
-  the base multiply + emissive-pulse path (no cel/rim/alpha-test/wind).
+  the base unlit pipeline (`meshLayerVertex`/`meshLayerFragment`: multiply +
+  emissive-pulse path; no cel/rim/alpha-test/wind).
 - **`kind = 1` stylized** — 112-byte block, byte-for-byte identical to the v2
   style record above (`style flags/reserved`, cel thresholds and colors, rim
   color/params, alpha cutoff, wind params). Validation matches v2, including
@@ -263,7 +264,8 @@ with UV scroll):
   - `0`: `rippleScaleA` (2 × `f32`, each > 0)
   - `8`: `rippleScaleB` (2 × `f32`, each > 0)
   - `16`: `flowA` (2 × `f32`, UV/s, finite)
-  - `24`: `flowB` (2 × `f32`, UV/s, finite; typically opposing)
+  - `24`: `flowB` (2 × `f32`, UV/s, finite; must oppose `flowA`, i.e.
+    `flowA.x * flowB.x + flowA.y * flowB.y < 0`)
   - `32`: `bandFrequency` (`f32`, > 0)
   - `36`: `bandSharpness` (`f32`, ≥ 0)
   - `40`: `rippleContrast` (`f32`, `0...1`)
@@ -287,6 +289,15 @@ with UV scroll):
 
 ### v3 shader behavior and GPU layouts
 
+- **Per-material dispatch:** every GMSL v3 material selects its pipeline
+  explicitly from its `kind` byte — `unlit` through the base unlit pipeline
+  (`meshLayerVertex`/`meshLayerFragment`, legacy GPU vertex/uniform layout),
+  `stylized` through `meshLayerStylizedVertex`/`meshLayerStylizedFragment`,
+  `water` through the stylized vertex + `meshLayerWaterFragment`, and `lawn`
+  through `meshLayerLawnVertex`/`meshLayerLawnFragment`. Mixed v3 layers (for
+  example `lawn` + `stylized` submeshes, or `unlit` + `stylized`) choose the
+  pipeline, vertex buffer layout and uniform layout per submesh material; v1
+  layers stay on the unlit path and v2 layers on the stylized path.
 - **Water:** opaque; `ramp = clamp((grazing - nearGrazing) /
   (farGrazing - nearGrazing), 0, 1)` where `grazing = 1 - saturate(dot(N, V))`,
   `rampColor = mix(nearColor, farColor, ramp)`. Two cel ripple layers sample

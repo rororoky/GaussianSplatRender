@@ -657,6 +657,11 @@ nonisolated package enum MeshLayerBinary {
         let flowAY = try readFiniteF32(&reader, label: "\(label) flowA.y")
         let flowBX = try readFiniteF32(&reader, label: "\(label) flowB.x")
         let flowBY = try readFiniteF32(&reader, label: "\(label) flowB.y")
+        guard flowAX * flowBX + flowAY * flowBY < 0 else {
+            throw MeshLayerBinaryError.invalidData(
+                "\(label) flowA and flowB must point in opposing directions (dot < 0)"
+            )
+        }
         let bandFrequency = try readFiniteF32(&reader, label: "\(label) bandFrequency")
         guard bandFrequency > 0 else {
             throw MeshLayerBinaryError.invalidData(
