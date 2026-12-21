@@ -38,7 +38,7 @@ struct GaussianSplatFrameEncodeRequest {
     /// Effective Mesh-layer animation time in seconds (0 when Mesh animation
     /// is disabled) for UV scroll, vertex sway and emissive pulse.
     let time: Float
-    /// Validated scene-local GMSL v2 key-light direction (toward the light).
+    /// Validated scene-local GMSL v2/v3 key-light direction (toward the light).
     let styleLightDirection: SIMD3<Float>
     /// Validated lightweight post configuration for this frame.
     let post: GaussianSplatPostConfiguration
@@ -1241,7 +1241,8 @@ final class GaussianSplatFrameEncoder {
                 indexCount: submesh.indexCount,
                 indexType: .uint32,
                 indexBuffer: layer.indexBuffer,
-                indexBufferOffset: submesh.indexOffset * MemoryLayout<UInt32>.stride
+                indexBufferOffset: submesh.indexOffset * MemoryLayout<UInt32>.stride,
+                instanceCount: max(submesh.shellCount, 1)
             )
         }
     }
@@ -1266,7 +1267,7 @@ final class GaussianSplatFrameEncoder {
         let pulseAmplitude = layer.emissivePulse?.amplitude ?? 0
         drawMeshSubmeshes(layer, encoder: encoder, depthState: depthState) { submesh in
             let style = submesh.style ?? GaussianSplatMeshMaterialStyle()
-            var material = GaussianMeshStyleMaterialUniforms(
+            var styleMaterial = GaussianMeshStyleMaterialUniforms(
                 color: submesh.color,
                 uvScroll: SIMD4<Float>(
                     submesh.scrollVelocity.x * time,
@@ -1330,15 +1331,115 @@ final class GaussianSplatFrameEncoder {
                 )
             )
             encoder.setVertexBytes(
-                &material,
+                &styleMaterial,
                 length: MemoryLayout<GaussianMeshStyleMaterialUniforms>.stride,
                 index: 2
             )
-            encoder.setFragmentBytes(
-                &material,
-                length: MemoryLayout<GaussianMeshStyleMaterialUniforms>.stride,
-                index: 0
-            )
+            switch submesh.kind {
+            case .water:
+                let water = submesh.water ?? GaussianSplatMeshWaterParameters()
+                var material = GaussianMeshWaterMaterialUniforms(
+                    color: submesh.color,
+                    uvScroll: SIMD4<Float>(
+                        submesh.scrollVelocity.x * time,
+                        submesh.scrollVelocity.y * time,
+                        submesh.premultiplied ? 1 : 0,
+                        0
+                    ),
+                    emissivePulse: SIMD4<Float>(
+                        pulseAmplitude,
+                        pulseAngle,
+                        submesh.isEmissive ? 1 : 0,
+                        0
+                    ),
+                    rippleScale: SIMD4<Float>(
+                        water.rippleScaleA.x,
+                        water.rippleScaleA.y,
+                        water.rippleScaleB.x,
+                        water.rippleScaleB.y
+                    ),
+                    flow: SIMD4<Float>(
+                        water.flowA.x,
+                        water.flowA.y,
+                        water.flowB.x,
+                        water.flowB.y
+                    ),
+                    rippleParams: SIMD4<Float>(
+                        water.bandFrequency,
+                        water.bandSharpness,
+                        water.rippleContrast,
+                        water.shallowStrength
+                    ),
+                    viewRamp: SIMD4<Float>(
+                        water.nearGrazing,
+                        water.farGrazing,
+                        0,
+                        0
+                    ),
+                    nearColor: SIMD4<Float>(water.nearColor, 1),
+                    farColor: SIMD4<Float>(water.farColor, 1),
+                    bandColor: SIMD4<Float>(water.bandColor, 1),
+                    shallowColor: SIMD4<Float>(water.shallowColor, 1)
+                )
+                encoder.setFragmentBytes(
+                    &material,
+                    length: MemoryLayout<GaussianMeshWaterMaterialUniforms>.stride,
+                    index: 0
+                )
+            case .lawn:
+                let lawn = submesh.lawn ?? GaussianSplatMeshLawnParameters()
+                var material = GaussianMeshLawnMaterialUniforms(
+                    color: submesh.color,
+                    uvScroll: SIMD4<Float>(
+                        submesh.scrollVelocity.x * time,
+                        submesh.scrollVelocity.y * time,
+                        submesh.premultiplied ? 1 : 0,
+                        0
+                    ),
+                    emissivePulse: SIMD4<Float>(
+                        pulseAmplitude,
+                        pulseAngle,
+                        submesh.isEmissive ? 1 : 0,
+                        0
+                    ),
+                    shellParams: SIMD4<Float>(
+                        Float(lawn.shellCount),
+                        lawn.shellHeight,
+                        lawn.alphaCutoff,
+                        lawn.topDensity
+                    ),
+                    rootColor: SIMD4<Float>(lawn.rootColor, 1),
+                    tipColor: SIMD4<Float>(lawn.tipColor, 1),
+                    tileScale: SIMD4<Float>(
+                        lawn.tileScale.x,
+                        lawn.tileScale.y,
+                        lawn.windHeightWeight,
+                        0
+                    ),
+                    windParams: SIMD4<Float>(
+                        lawn.windAmplitude,
+                        lawn.windFrequency,
+                        lawn.windSpeed,
+                        lawn.windPhase
+                    )
+                )
+                encoder.setVertexBytes(
+                    &material,
+                    length: MemoryLayout<GaussianMeshLawnMaterialUniforms>.stride,
+                    index: 2
+                )
+                encoder.setFragmentBytes(
+                    &material,
+                    length: MemoryLayout<GaussianMeshLawnMaterialUniforms>.stride,
+                    index: 0
+                )
+            default:
+                encoder.setFragmentBytes(
+                    &styleMaterial,
+                    length: MemoryLayout<GaussianMeshStyleMaterialUniforms>.stride,
+                    index: 0
+                )
+            }
         }
     }
 

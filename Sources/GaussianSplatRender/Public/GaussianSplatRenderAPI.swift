@@ -13,7 +13,7 @@ import simd
 
 /// Semantic version of the renderer package, independent of the app version.
 public enum GaussianSplatRenderVersion {
-    public static let current = "0.6.0"
+    public static let current = "0.7.0"
 }
 
 // MARK: - Errors
@@ -353,11 +353,12 @@ public struct GaussianSplatPostConfiguration: Sendable, Equatable {
 }
 
 /// Gates time-driven Mesh-layer animation (UV scroll, legacy v1 vertex sway,
-/// GMSL v2 vertex wind and per-registration emissive pulse). Enabled by
-/// default, preserving the existing animated Mesh behavior. Disabling freezes
-/// every Mesh layer at time 0 (the static Gate 1 composition, with v2 wind
-/// returned to its authored rest pose) without affecting splats, effects,
-/// post-processing or HUD.
+/// GMSL v2/v3 stylized vertex wind, GMSL v3 water ripple flow and shell-lawn
+/// wind, and per-registration emissive pulse). Enabled by default, preserving
+/// the existing animated Mesh behavior. Disabling freezes every Mesh layer at
+/// time 0 (the static Gate 1 composition, with wind/ripple returned to their
+/// authored rest pose) without affecting splats, effects, post-processing or
+/// HUD.
 public struct GaussianSplatMeshAnimationConfiguration: Sendable, Equatable {
     /// When false, all Mesh-layer animation sees a frozen time of 0 seconds.
     public var isEnabled: Bool
@@ -368,12 +369,12 @@ public struct GaussianSplatMeshAnimationConfiguration: Sendable, Equatable {
 
 }
 
-/// Scene-level parameters for GMSL v2 stylized Mesh materials.
+/// Scene-level parameters for GMSL v2/v3 stylized Mesh materials.
 ///
 /// `lightDirection` is the single key-light direction in scene-local space,
 /// pointing from the surface toward the light source (the app derives it from
 /// the cool moon direction). Per-material cel tints, thresholds, rim and wind
-/// parameters stay in the GMSL v2 material record.
+/// parameters stay in the GMSL v2/v3 material record.
 public struct GaussianSplatMeshStyleConfiguration: Sendable, Equatable {
     /// Unit vector matching normalize(-0.45, 0.75, -0.48).
     public static let defaultLightDirection = SIMD3<Float>(

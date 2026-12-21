@@ -233,8 +233,8 @@ private func assertThrowsMeshLayerError(
 final class MeshLayerFormatTests: XCTestCase {
     func testFormatConstants() {
         XCTAssertEqual(GaussianSplatMeshLayer.magic, "GMSL")
-        XCTAssertEqual(GaussianSplatMeshLayer.formatVersion, 2)
-        XCTAssertEqual(GaussianSplatMeshLayer.supportedVersions, [1, 2])
+        XCTAssertEqual(GaussianSplatMeshLayer.formatVersion, 3)
+        XCTAssertEqual(GaussianSplatMeshLayer.supportedVersions, [1, 2, 3])
         XCTAssertEqual(GaussianSplatMeshLayer.fileExtension, "gmsl")
         XCTAssertEqual(GaussianSplatMeshMaterialFlags.unlit.rawValue, 1 << 0)
         XCTAssertEqual(GaussianSplatMeshMaterialFlags.emissive.rawValue, 1 << 1)
@@ -435,7 +435,7 @@ final class MeshLayerValidationTests: XCTestCase {
     }
 
     func testUnsupportedVersionRejected() {
-        for version: UInt16 in [0, 3, 99] {
+        for version: UInt16 in [0, 4, 99] {
             var fixture = minimalFixture()
             fixture.version = version
             assertThrowsMeshError(try GaussianSplatMeshLayer.load(data: fixture.encoded())) { error in
@@ -1360,7 +1360,7 @@ final class MeshLayerV2FormatTests: XCTestCase {
             .deletingLastPathComponent()
             .deletingLastPathComponent()
         let readme = try String(contentsOf: repoRoot.appendingPathComponent("README.md"), encoding: .utf8)
-        for needle in ["v1/v2 binary", "stylized", "80-byte", "176-byte", "0.6 API line"] {
+        for needle in ["v1/v2/v3 binary", "stylized", "80-byte", "176-byte", "0.7 API line"] {
             XCTAssertTrue(readme.contains(needle), "README missing \(needle)")
         }
         let layerDoc = try String(

@@ -1,4 +1,4 @@
-# GMSL v1/v2 — Mesh Layer Binary Format
+# GMSL v1/v2/v3 — Mesh Layer Binary Format
 
 `GMSL` ("Gaussian Mesh Layer") is the package's versioned, deterministic,
 lightweight runtime format for generic environment mesh layers. It is designed
@@ -11,7 +11,9 @@ let layer = try GaussianSplatMeshLayer.load(from: assetURL, textureBaseURL: reso
 
 - File extension: `.gmsl`
 - Magic: ASCII `GMSL` (`47 4D 53 4C`)
-- Version: `1` (unlit layers) or `2` (stylized v2 layers); both are little-endian `UInt16`. See "GMSL v2 stylized extension" below.
+- Version: `1` (unlit layers), `2` (stylized v2 layers) or `3` (explicit
+  material kinds); all are little-endian `UInt16`. See "GMSL v2 stylized
+  extension" and "GMSL v3 explicit material kinds" below.
 - Encoding: every integer is unsigned little-endian; every float is an
   IEEE-754 binary32 little-endian value. There is no padding or alignment
   between records.
@@ -36,17 +38,19 @@ Sections appear in this fixed order:
 6. Texture table (`textureCount` variable records)
 7. Optional vertex sway block (16 bytes, v1 only when header flag bit 2 is set)
 
-In v2, vertex records are fixed 40 bytes (position + normal + UV + color +
-style weights) and each material record is followed by a fixed 112-byte style
-record; the legacy sway block is not present.
+In v2 and v3, vertex records are fixed 40 bytes (position + normal + UV + color
++ style weights), the legacy sway block is not present, and header flag bit 2
+must be 0. v2 follows every material record with a fixed 112-byte style record;
+v3 adds an explicit `kind` byte and a kind-dependent fixed parameter block
+(see "GMSL v3 explicit material kinds").
 
 ## Header (28 bytes)
 
 | Offset | Size | Type | Field | Notes |
 |---:|---:|---|---|---|
 | 0 | 4 | bytes | `magic` | `"GMSL"` |
-| 4 | 2 | `u16` | `version` | `1` or `2`; other values return `.unsupportedVersion` |
-| 6 | 2 | `u16` | `flags` | bit 0 `hasVertexColors`, bit 1 `hasUVScroll`, bit 2 `hasVertexSway` (v1 only); in v2 bit 0 must be set, bit 2 and bits 3–15 must be 0 |
+| 4 | 2 | `u16` | `version` | `1`, `2` or `3`; other values return `.unsupportedVersion` |
+| 6 | 2 | `u16` | `flags` | bit 0 `hasVertexColors`, bit 1 `hasUVScroll`, bit 2 `hasVertexSway` (v1 only); in v2/v3 bit 0 must be set, bit 2 and bits 3–15 must be 0 |
 | 8 | 4 | `u32` | `vertexCount` | ≥ 1 |
 | 12 | 4 | `u32` | `indexCount` | ≥ 3, multiple of 3 |
 | 16 | 4 | `u32` | `materialCount` | ≥ 1 |
@@ -222,6 +226,88 @@ Style rules:
   and optional legacy sway block unchanged. The Python offline codec also
   accepts `version=2` via `MeshLayer(version=2, ...)`.
 
+## GMSL v3 explicit material kinds
+
+`version == 3` keeps the v2 40-byte vertex record, index/submesh/texture tables
+and header flag rules (bit 0 must be set, bit 1 optional, bits 2–15 zero, no
+sway block) byte-for-byte, and replaces the implicit "all materials are
+stylized" rule with an explicit per-material `kind` plus a fixed parameter
+block per kind. v1/v2 assets remain readable through their original paths.
+
+### v3 material record
+
+The base record is 24 bytes (or 32 bytes when header flag bit 1
+`hasUVScroll` is set, in which case the 8-byte scroll velocity is present on
+every material record just like v2):
+
+| Offset | Size | Type | Field | Notes |
+|---:|---:|---|---|---|
+| 0 | 2 | `u16` | `flags` | same bits as v1/v2 (`0x000F`); additive + alpha rejected |
+| 2 | 1 | `u8` | `kind` | `0` unlit, `1` stylized, `2` water, `3` lawn; other values rejected |
+| 3 | 1 | `u8` | `reserved` | must be 0 |
+| 4 | 16 | 4 × `f32` | `color` | linear RGBA; RGB finite ≥ 0, A finite in `0...1` |
+| 20 | 4 | `i32` | `textureIndex` | `-1` or `0 <= index < textureCount` |
+| 24 | 8 | 2 × `f32` | `uvScrollVelocity` | present only when header flag bit 1 is set; finite |
+
+The kind parameter block follows immediately (offset 24 without UV scroll, 32
+with UV scroll):
+
+- **`kind = 0` unlit** — 0-byte block. Any valid blend flags. Renders through
+  the base multiply + emissive-pulse path (no cel/rim/alpha-test/wind).
+- **`kind = 1` stylized** — 112-byte block, byte-for-byte identical to the v2
+  style record above (`style flags/reserved`, cel thresholds and colors, rim
+  color/params, alpha cutoff, wind params). Validation matches v2, including
+  alpha-test being mutually exclusive with `alpha`/`additive` blend flags.
+- **`kind = 2` water** — 120-byte block. `alpha` and `additive` blend flags
+  must be clear (opaque water); texture optional. All floats finite:
+  - `0`: `rippleScaleA` (2 × `f32`, each > 0)
+  - `8`: `rippleScaleB` (2 × `f32`, each > 0)
+  - `16`: `flowA` (2 × `f32`, UV/s, finite)
+  - `24`: `flowB` (2 × `f32`, UV/s, finite; typically opposing)
+  - `32`: `bandFrequency` (`f32`, > 0)
+  - `36`: `bandSharpness` (`f32`, ≥ 0)
+  - `40`: `rippleContrast` (`f32`, `0...1`)
+  - `44`: `shallowStrength` (`f32`, ≥ 0)
+  - `48`: `nearGrazing` (`f32`, `0...1`)
+  - `52`: `farGrazing` (`f32`, `0...1`, strictly > `nearGrazing`)
+  - `56`, `72`, `88`, `104`: `nearColor`, `farColor`, `bandColor`,
+    `shallowColor` (4 × `f32` each; RGB finite ≥ 0, A finite unused — write 1)
+- **`kind = 3` lawn** — 76-byte block. `alpha` and `additive` blend flags must
+  be clear (alpha-test cutout opaque) and `textureIndex` must be `>= 0`. All
+  floats finite:
+  - `0`: `shellCount` (`u32`, `1...8`; expected 4)
+  - `4`: `shellHeight` (`f32`, metres, > 0; expected 0.22)
+  - `8`: `alphaCutoff` (`f32`, `0...1`)
+  - `12`, `28`: `rootColor`, `tipColor` (4 × `f32` each; RGB ≥ 0, A unused)
+  - `44`: `tileScale` (2 × `f32`, each > 0)
+  - `52`: `windParams` (4 × `f32`: amplitude ≥ 0, frequency ≥ 0, speed finite,
+    phase finite)
+  - `68`: `windHeightWeight` (`f32`, ≥ 0)
+  - `72`: `topDensity` (`f32`, `0...1`)
+
+### v3 shader behavior and GPU layouts
+
+- **Water:** opaque; `ramp = clamp((grazing - nearGrazing) /
+  (farGrazing - nearGrazing), 0, 1)` where `grazing = 1 - saturate(dot(N, V))`,
+  `rampColor = mix(nearColor, farColor, ramp)`. Two cel ripple layers sample
+  `uv * rippleScaleA + flowA * t` and `uv * rippleScaleB + flowB * t` using the
+  gated Mesh time `t` (`t = 0` is the authored static pose). Ripple bands tint
+  by `bandColor * rippleContrast`; baked shore/shallow brightening adds
+  `shallowColor * shallowStrength * vertexColor.a` (no scene-depth binding, no
+  planar reflection, no vertex waves). GPU material uniform is 176 bytes.
+- **Lawn:** the submesh is drawn with `instanceCount = shellCount`; the vertex
+  shader extrudes each shell along the vertex normal by
+  `shellHeight * (instanceID + 1) / shellCount`, samples the tileable RGBA
+  grass texture at `uv * tileScale + uvScroll`, blends `rootColor -> tipColor`
+  from the lowest to the highest shell, multiplies alpha by
+  `mix(1, topDensity, gradient)` and discards below `alphaCutoff`. Wind weight
+  is `pow(heightFraction, windHeightWeight)` with world-position phase and
+  `sin(t * speed + spatial) - sin(spatial)`, so gated `t = 0` is the rest pose.
+  GPU material uniform is 128 bytes.
+- Both v3 kinds use the v2 40-byte vertex layout (80-byte GPU vertex) and the
+  176-byte per-eye stylized uniforms; all Mesh shaders use
+  `[[amplification_id]]` only and never emit render-target/viewport indices.
+
 ## Optional vertex sway block (v1 only)
 
 Present only when header flag bit 2 (`hasVertexSway`) is set in a v1 file, at
@@ -259,11 +345,12 @@ not GMSL v1 binary fields:
   frozen at `t = 0`.
 
 The legacy Mesh material GPU uniform is 48 bytes (`color`, `uvScroll`, and
-`emissivePulse` with amplitude, phase angle and emissive flag). GMSL v2 layers
-use the 80-byte stylized vertex, 176-byte per-eye uniform (view/model matrices,
-camera position, world light direction, gated time) and 176-byte style
-material uniform; `GaussianMeshGPUFormat.validateLayout()` checks all strides
-at setup.
+`emissivePulse` with amplitude, phase angle and emissive flag). GMSL v2/v3
+layers use the 80-byte stylized vertex, 176-byte per-eye uniform (view/model
+matrices, camera position, world light direction, gated time) and 176-byte
+style material uniform; GMSL v3 water uses a 176-byte material uniform and
+shell-lawn a 128-byte material uniform. `GaussianMeshGPUFormat.validateLayout()`
+checks all strides at setup.
 
 ## Errors
 
@@ -271,7 +358,7 @@ at setup.
 
 - `.fileReadFailed(detail)` — file missing/unreadable at the URL seam.
 - `.invalidMagic(found)` — first four bytes are not `GMSL`.
-- `.unsupportedVersion(version)` — version is not `1` or `2`.
+- `.unsupportedVersion(version)` — version is not `1`, `2` or `3`.
 - `.truncated(offset, needed, available)` — header or any section shorter than
   declared; checked before allocating arrays.
 - `.invalidData(detail)` — reserved bits set, non-finite floats, out-of-range
@@ -340,10 +427,12 @@ partition order every run so asset checksums are reproducible.
 ## Versioning
 
 Any change to the byte layout, flag meanings or record sizes requires a new
-`version` value and a corresponding decoder update. Version 1 and 2 decoders
+`version` value and a corresponding decoder update. Version 1, 2 and 3 decoders
 reject unknown versions rather than guessing. Header/material/texture/style
 reserved bits are reserved for forward-compatible flag additions only within a
 version when explicitly documented; currently they must be zero. v1 assets
 remain readable and render through the legacy unlit mesh shader; v2 assets
 render through the built-in stylized mesh shader (`cel`/`rim`/`alpha-test`/
-`wind`) selected by material style flags.
+`wind`) selected by material style flags; v3 assets dispatch on each
+material's explicit kind (`unlit`/`stylized`/`water`/`lawn`) to the matching
+built-in shader branch.

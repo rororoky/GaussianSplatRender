@@ -1,5 +1,5 @@
 /*
- GMSL v1/v2 — Gaussian Mesh Layer runtime binary decoder.
+ GMSL v1/v2/v3 — Gaussian Mesh Layer runtime binary decoder.
 
  A lightweight, deterministic, little-endian container for one environment
  mesh layer (see docs/mesh-layer-format.md for the authoritative byte layout).
@@ -24,7 +24,7 @@ nonisolated package enum MeshLayerBinaryError: Error, LocalizedError, Equatable,
         case .invalidMagic(let found):
             "Invalid mesh layer magic '\(found)' (expected 'GMSL')"
         case .unsupportedVersion(let version):
-            "Unsupported mesh layer format version \(version) (supported: 1, 2)"
+            "Unsupported mesh layer format version \(version) (supported: 1, 2, 3)"
         case .truncated(let offset, let needed, let available):
             "Truncated mesh layer data at offset \(offset): needed \(needed) bytes, \(available) available"
         case .invalidData(let detail):
@@ -73,12 +73,49 @@ nonisolated package struct MeshLayerBinaryData: Sendable, Equatable {
         package var windPhase: Float
     }
 
+    package struct WaterParameters: Sendable, Equatable {
+        package var rippleScaleA: SIMD2<Float>
+        package var rippleScaleB: SIMD2<Float>
+        package var flowA: SIMD2<Float>
+        package var flowB: SIMD2<Float>
+        package var bandFrequency: Float
+        package var bandSharpness: Float
+        package var rippleContrast: Float
+        package var shallowStrength: Float
+        package var nearGrazing: Float
+        package var farGrazing: Float
+        package var nearColor: SIMD3<Float>
+        package var farColor: SIMD3<Float>
+        package var bandColor: SIMD3<Float>
+        package var shallowColor: SIMD3<Float>
+    }
+
+    package struct LawnParameters: Sendable, Equatable {
+        package var shellCount: Int
+        package var shellHeight: Float
+        package var alphaCutoff: Float
+        package var rootColor: SIMD3<Float>
+        package var tipColor: SIMD3<Float>
+        package var tileScale: SIMD2<Float>
+        package var windAmplitude: Float
+        package var windFrequency: Float
+        package var windSpeed: Float
+        package var windPhase: Float
+        package var windHeightWeight: Float
+        package var topDensity: Float
+    }
+
     package struct Material: Sendable, Equatable {
         package var flags: UInt16
         package var color: SIMD4<Float>
         package var textureIndex: Int32
         package var scrollVelocity: SIMD2<Float>?
         package var style: MaterialStyle?
+        /// GMSL v3 explicit material kind: 0 unlit, 1 stylized, 2 water,
+        /// 3 lawn. Nil for v1/v2 materials.
+        package var kind: UInt8?
+        package var water: WaterParameters?
+        package var lawn: LawnParameters?
     }
 
     package struct Texture: Sendable, Equatable {
@@ -109,8 +146,26 @@ nonisolated package enum MeshLayerBinary {
     package static let magic = "GMSL"
     package static let version: UInt16 = 1
     package static let versionV2: UInt16 = 2
+    package static let versionV3: UInt16 = 3
     package static let headerByteCount = 28
     package static let v2StyleRecordByteCount = 112
+    package static let v3WaterBlockByteCount = 120
+    package static let v3LawnBlockByteCount = 76
+
+    package static let v3KindUnlit: UInt8 = 0
+    package static let v3KindStylized: UInt8 = 1
+    package static let v3KindWater: UInt8 = 2
+    package static let v3KindLawn: UInt8 = 3
+
+    package static func v3ParameterBlockByteCount(forKind kind: UInt8) -> Int? {
+        switch kind {
+        case v3KindUnlit: return 0
+        case v3KindStylized: return v2StyleRecordByteCount
+        case v3KindWater: return v3WaterBlockByteCount
+        case v3KindLawn: return v3LawnBlockByteCount
+        default: return nil
+        }
+    }
 
     package static func decode(_ data: Data) throws -> MeshLayerBinaryData {
         var reader = MeshLayerByteReader(bytes: [UInt8](data))
@@ -124,13 +179,17 @@ nonisolated package enum MeshLayerBinary {
         }
 
         let version = try reader.readU16()
-        guard version == Self.version || version == Self.versionV2 else {
+        guard version == Self.version
+            || version == Self.versionV2
+            || version == Self.versionV3 else {
             throw MeshLayerBinaryError.unsupportedVersion(version)
         }
         let isV2 = version == Self.versionV2
+        let isV3 = version == Self.versionV3
+        let isStyled = isV2 || isV3
 
         let flags = try reader.readU16()
-        let allowedHeaderFlags: UInt16 = isV2 ? 0x3 : 0x7
+        let allowedHeaderFlags: UInt16 = isStyled ? 0x3 : 0x7
         guard flags & ~allowedHeaderFlags == 0 else {
             throw MeshLayerBinaryError.invalidData(
                 "reserved header flag bits set: 0x\(String(flags, radix: 16))"
@@ -138,10 +197,10 @@ nonisolated package enum MeshLayerBinary {
         }
         let hasVertexColors = flags & 0x1 != 0
         let hasUVScroll = flags & 0x2 != 0
-        let hasVertexSway = !isV2 && flags & 0x4 != 0
-        if isV2 && !hasVertexColors {
+        let hasVertexSway = !isStyled && flags & 0x4 != 0
+        if isStyled && !hasVertexColors {
             throw MeshLayerBinaryError.invalidData(
-                "GMSL v2 requires vertex colors"
+                "GMSL v\(version) requires vertex colors"
             )
         }
 
@@ -168,7 +227,7 @@ nonisolated package enum MeshLayerBinary {
 
         // Reject counts that cannot fit in the remaining payload before
         // allocating arrays for them.
-        let vertexStride = isV2 ? 40 : (hasVertexColors ? 24 : 20)
+        let vertexStride = isStyled ? 40 : (hasVertexColors ? 24 : 20)
         let baseMaterialStride = hasUVScroll ? 32 : 24
         let materialStride = isV2
             ? baseMaterialStride + Self.v2StyleRecordByteCount
@@ -208,7 +267,7 @@ nonisolated package enum MeshLayerBinary {
                 )
             }
             var normal: SIMD3<Float>?
-            if isV2 {
+            if isStyled {
                 let decodedNormal = SIMD3<Float>(
                     try reader.readF32(),
                     try reader.readF32(),
@@ -249,7 +308,7 @@ nonisolated package enum MeshLayerBinary {
                 )
             }
             var style: SIMD4<Float>?
-            if isV2 {
+            if isStyled {
                 let weights = try reader.readBytes(4)
                 style = SIMD4<Float>(
                     Float(weights[weights.startIndex]) / 255,
@@ -331,11 +390,28 @@ nonisolated package enum MeshLayerBinary {
         materials.reserveCapacity(materialCount)
         for materialIndex in 0..<materialCount {
             let materialFlags = try reader.readU16()
-            let reserved = try reader.readU16()
-            guard reserved == 0 else {
-                throw MeshLayerBinaryError.invalidData(
-                    "material \(materialIndex) has non-zero reserved bits"
-                )
+            var materialKind: UInt8?
+            if isV3 {
+                let decodedKind = try reader.readU8()
+                let reservedByte = try reader.readU8()
+                guard reservedByte == 0 else {
+                    throw MeshLayerBinaryError.invalidData(
+                        "material \(materialIndex) has non-zero reserved bits"
+                    )
+                }
+                guard Self.v3ParameterBlockByteCount(forKind: decodedKind) != nil else {
+                    throw MeshLayerBinaryError.invalidData(
+                        "material \(materialIndex) has unknown kind \(decodedKind)"
+                    )
+                }
+                materialKind = decodedKind
+            } else {
+                let reserved = try reader.readU16()
+                guard reserved == 0 else {
+                    throw MeshLayerBinaryError.invalidData(
+                        "material \(materialIndex) has non-zero reserved bits"
+                    )
+                }
             }
             guard materialFlags & ~0x000F == 0 else {
                 throw MeshLayerBinaryError.invalidData(
@@ -347,6 +423,14 @@ nonisolated package enum MeshLayerBinary {
             guard !(isAdditive && isAlpha) else {
                 throw MeshLayerBinaryError.invalidData(
                     "material \(materialIndex) combines additive and alpha blending"
+                )
+            }
+            if let materialKind,
+               materialKind == Self.v3KindWater || materialKind == Self.v3KindLawn,
+               isAdditive || isAlpha {
+                let kindName = materialKind == Self.v3KindWater ? "water" : "lawn"
+                throw MeshLayerBinaryError.invalidData(
+                    "material \(materialIndex) kind \(kindName) must be opaque (alpha/additive blend flags are not allowed)"
                 )
             }
 
@@ -379,6 +463,10 @@ nonisolated package enum MeshLayerBinary {
                         "material \(materialIndex) references missing texture \(textureIndex)"
                     )
                 }
+            } else if materialKind == Self.v3KindLawn {
+                throw MeshLayerBinaryError.invalidReference(
+                    "material \(materialIndex) kind lawn requires a texture"
+                )
             }
 
             var scrollVelocity: SIMD2<Float>?
@@ -395,20 +483,49 @@ nonisolated package enum MeshLayerBinary {
                 scrollVelocity = scroll
             }
             var style: MeshLayerBinaryData.MaterialStyle?
+            var water: MeshLayerBinaryData.WaterParameters?
+            var lawn: MeshLayerBinaryData.LawnParameters?
             if isV2 {
-                let decodedStyle = try readV2MaterialStyle(
+                style = try readStylizedMaterialStyle(
                     reader: &reader,
                     materialIndex: materialIndex,
                     materialFlags: materialFlags
                 )
-                style = decodedStyle
+            } else if isV3, let materialKind {
+                switch materialKind {
+                case Self.v3KindUnlit:
+                    break
+                case Self.v3KindStylized:
+                    style = try readStylizedMaterialStyle(
+                        reader: &reader,
+                        materialIndex: materialIndex,
+                        materialFlags: materialFlags
+                    )
+                case Self.v3KindWater:
+                    water = try readWaterParameters(
+                        reader: &reader,
+                        materialIndex: materialIndex
+                    )
+                case Self.v3KindLawn:
+                    lawn = try readLawnParameters(
+                        reader: &reader,
+                        materialIndex: materialIndex
+                    )
+                default:
+                    throw MeshLayerBinaryError.invalidData(
+                        "material \(materialIndex) has unknown kind \(materialKind)"
+                    )
+                }
             }
             materials.append(.init(
                 flags: materialFlags,
                 color: color,
                 textureIndex: textureIndex,
                 scrollVelocity: scrollVelocity,
-                style: style
+                style: style,
+                kind: materialKind,
+                water: water,
+                lawn: lawn
             ))
         }
 
@@ -494,6 +611,176 @@ nonisolated package enum MeshLayerBinary {
         )
     }
 
+    private static func readFiniteF32(
+        _ reader: inout MeshLayerByteReader,
+        label: String
+    ) throws -> Float {
+        let value = try reader.readF32()
+        guard value.isFinite else {
+            throw MeshLayerBinaryError.invalidData("\(label) must be finite")
+        }
+        return value
+    }
+
+    private static func readFiniteNonNegativeRGB(
+        _ reader: inout MeshLayerByteReader,
+        label: String
+    ) throws -> SIMD3<Float> {
+        let r = try readFiniteF32(&reader, label: "\(label) R")
+        let g = try readFiniteF32(&reader, label: "\(label) G")
+        let b = try readFiniteF32(&reader, label: "\(label) B")
+        let a = try readFiniteF32(&reader, label: "\(label) A")
+        _ = a
+        guard r >= 0, g >= 0, b >= 0 else {
+            throw MeshLayerBinaryError.invalidData(
+                "\(label) must be non-negative"
+            )
+        }
+        return SIMD3<Float>(r, g, b)
+    }
+
+    private static func readWaterParameters(
+        reader: inout MeshLayerByteReader,
+        materialIndex: Int
+    ) throws -> MeshLayerBinaryData.WaterParameters {
+        let label = "material \(materialIndex) water"
+        let scaleAX = try readFiniteF32(&reader, label: "\(label) rippleScaleA.x")
+        let scaleAY = try readFiniteF32(&reader, label: "\(label) rippleScaleA.y")
+        let scaleBX = try readFiniteF32(&reader, label: "\(label) rippleScaleB.x")
+        let scaleBY = try readFiniteF32(&reader, label: "\(label) rippleScaleB.y")
+        guard scaleAX > 0, scaleAY > 0, scaleBX > 0, scaleBY > 0 else {
+            throw MeshLayerBinaryError.invalidData(
+                "\(label) ripple scales must be positive"
+            )
+        }
+        let flowAX = try readFiniteF32(&reader, label: "\(label) flowA.x")
+        let flowAY = try readFiniteF32(&reader, label: "\(label) flowA.y")
+        let flowBX = try readFiniteF32(&reader, label: "\(label) flowB.x")
+        let flowBY = try readFiniteF32(&reader, label: "\(label) flowB.y")
+        let bandFrequency = try readFiniteF32(&reader, label: "\(label) bandFrequency")
+        guard bandFrequency > 0 else {
+            throw MeshLayerBinaryError.invalidData(
+                "\(label) bandFrequency must be positive"
+            )
+        }
+        let bandSharpness = try readFiniteF32(&reader, label: "\(label) bandSharpness")
+        guard bandSharpness >= 0 else {
+            throw MeshLayerBinaryError.invalidData(
+                "\(label) bandSharpness must be non-negative"
+            )
+        }
+        let rippleContrast = try readFiniteF32(&reader, label: "\(label) rippleContrast")
+        guard rippleContrast >= 0, rippleContrast <= 1 else {
+            throw MeshLayerBinaryError.invalidData(
+                "\(label) rippleContrast must be in 0...1"
+            )
+        }
+        let shallowStrength = try readFiniteF32(&reader, label: "\(label) shallowStrength")
+        guard shallowStrength >= 0 else {
+            throw MeshLayerBinaryError.invalidData(
+                "\(label) shallowStrength must be non-negative"
+            )
+        }
+        let nearGrazing = try readFiniteF32(&reader, label: "\(label) nearGrazing")
+        let farGrazing = try readFiniteF32(&reader, label: "\(label) farGrazing")
+        guard nearGrazing >= 0, nearGrazing <= 1,
+              farGrazing >= 0, farGrazing <= 1,
+              nearGrazing < farGrazing else {
+            throw MeshLayerBinaryError.invalidData(
+                "\(label) grazing thresholds must satisfy 0 <= nearGrazing < farGrazing <= 1"
+            )
+        }
+        let nearColor = try readFiniteNonNegativeRGB(&reader, label: "\(label) nearColor")
+        let farColor = try readFiniteNonNegativeRGB(&reader, label: "\(label) farColor")
+        let bandColor = try readFiniteNonNegativeRGB(&reader, label: "\(label) bandColor")
+        let shallowColor = try readFiniteNonNegativeRGB(&reader, label: "\(label) shallowColor")
+        return MeshLayerBinaryData.WaterParameters(
+            rippleScaleA: SIMD2(scaleAX, scaleAY),
+            rippleScaleB: SIMD2(scaleBX, scaleBY),
+            flowA: SIMD2(flowAX, flowAY),
+            flowB: SIMD2(flowBX, flowBY),
+            bandFrequency: bandFrequency,
+            bandSharpness: bandSharpness,
+            rippleContrast: rippleContrast,
+            shallowStrength: shallowStrength,
+            nearGrazing: nearGrazing,
+            farGrazing: farGrazing,
+            nearColor: nearColor,
+            farColor: farColor,
+            bandColor: bandColor,
+            shallowColor: shallowColor
+        )
+    }
+
+    private static func readLawnParameters(
+        reader: inout MeshLayerByteReader,
+        materialIndex: Int
+    ) throws -> MeshLayerBinaryData.LawnParameters {
+        let label = "material \(materialIndex) lawn"
+        let shellCount = Int(try reader.readU32())
+        guard shellCount >= 1, shellCount <= 8 else {
+            throw MeshLayerBinaryError.invalidData(
+                "\(label) shellCount \(shellCount) is outside 1...8"
+            )
+        }
+        let shellHeight = try readFiniteF32(&reader, label: "\(label) shellHeight")
+        guard shellHeight > 0 else {
+            throw MeshLayerBinaryError.invalidData(
+                "\(label) shellHeight must be positive"
+            )
+        }
+        let alphaCutoff = try readFiniteF32(&reader, label: "\(label) alphaCutoff")
+        guard alphaCutoff >= 0, alphaCutoff <= 1 else {
+            throw MeshLayerBinaryError.invalidData(
+                "\(label) alphaCutoff must be in 0...1"
+            )
+        }
+        let rootColor = try readFiniteNonNegativeRGB(&reader, label: "\(label) rootColor")
+        let tipColor = try readFiniteNonNegativeRGB(&reader, label: "\(label) tipColor")
+        let tileScaleX = try readFiniteF32(&reader, label: "\(label) tileScale.x")
+        let tileScaleY = try readFiniteF32(&reader, label: "\(label) tileScale.y")
+        guard tileScaleX > 0, tileScaleY > 0 else {
+            throw MeshLayerBinaryError.invalidData(
+                "\(label) tileScale must be positive"
+            )
+        }
+        let windAmplitude = try readFiniteF32(&reader, label: "\(label) windAmplitude")
+        let windFrequency = try readFiniteF32(&reader, label: "\(label) windFrequency")
+        guard windAmplitude >= 0, windFrequency >= 0 else {
+            throw MeshLayerBinaryError.invalidData(
+                "\(label) wind amplitude/frequency must be non-negative"
+            )
+        }
+        let windSpeed = try readFiniteF32(&reader, label: "\(label) windSpeed")
+        let windPhase = try readFiniteF32(&reader, label: "\(label) windPhase")
+        let windHeightWeight = try readFiniteF32(&reader, label: "\(label) windHeightWeight")
+        guard windHeightWeight >= 0 else {
+            throw MeshLayerBinaryError.invalidData(
+                "\(label) windHeightWeight must be non-negative"
+            )
+        }
+        let topDensity = try readFiniteF32(&reader, label: "\(label) topDensity")
+        guard topDensity >= 0, topDensity <= 1 else {
+            throw MeshLayerBinaryError.invalidData(
+                "\(label) topDensity must be in 0...1"
+            )
+        }
+        return MeshLayerBinaryData.LawnParameters(
+            shellCount: shellCount,
+            shellHeight: shellHeight,
+            alphaCutoff: alphaCutoff,
+            rootColor: rootColor,
+            tipColor: tipColor,
+            tileScale: SIMD2(tileScaleX, tileScaleY),
+            windAmplitude: windAmplitude,
+            windFrequency: windFrequency,
+            windSpeed: windSpeed,
+            windPhase: windPhase,
+            windHeightWeight: windHeightWeight,
+            topDensity: topDensity
+        )
+    }
+
     private static func readFiniteVec4(
         _ reader: inout MeshLayerByteReader,
         label: String
@@ -510,7 +797,7 @@ nonisolated package enum MeshLayerBinary {
         return value
     }
 
-    private static func readV2MaterialStyle(
+    private static func readStylizedMaterialStyle(
         reader: inout MeshLayerByteReader,
         materialIndex: Int,
         materialFlags: UInt16
@@ -655,6 +942,11 @@ private struct MeshLayerByteReader {
         let slice = try readBytes(2)
         return UInt16(slice[slice.startIndex])
             | (UInt16(slice[slice.startIndex + 1]) << 8)
+    }
+
+    mutating func readU8() throws -> UInt8 {
+        let slice = try readBytes(1)
+        return slice[slice.startIndex]
     }
 
     mutating func readU32() throws -> UInt32 {

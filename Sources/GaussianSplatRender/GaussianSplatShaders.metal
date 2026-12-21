@@ -586,7 +586,7 @@ fragment float4 meshLayerFragment(
     return meshLayerBlendOutput(rgb, alpha, material.uvScroll.z);
 }
 
-// MARK: - GMSL v2 stylized Mesh environment layers
+// MARK: - GMSL v2/v3 stylized Mesh environment layers
 //
 // Keep in sync with GaussianMeshStylizedGPUVertex /
 // GaussianMeshStylizedUniforms / GaussianMeshStylizedUniformsArray /
@@ -635,6 +635,7 @@ struct MeshStylizedVaryings {
     float2 uv;
     float4 color;
     float4 style;
+    float time [[flat]];
 };
 
 vertex MeshStylizedVaryings meshLayerStylizedVertex(
@@ -674,6 +675,7 @@ vertex MeshStylizedVaryings meshLayerStylizedVertex(
     out.uv = v.uv + material.uvScroll.xy;
     out.color = v.color;
     out.style = v.style;
+    out.time = u.timeParams.x;
     return out;
 }
 
@@ -711,6 +713,173 @@ fragment float4 meshLayerStylizedFragment(
         rgb += material.rimColor.rgb * rim;
     }
     return meshLayerBlendOutput(rgb, alpha, material.uvScroll.z);
+}
+
+// MARK: - GMSL v3 water Mesh material
+//
+// Keep in sync with GaussianMeshWaterMaterialUniforms in
+// GaussianSplatMeshResources.swift. Water is opaque: a view-angle ramp from
+// nearColor to farColor, two opposing scrolling cel ripple bands driven by the
+// gated Mesh time passed through MeshStylizedVaryings.time, and baked
+// shore/shallow brightening from vertex color alpha (no scene-depth binding,
+// no planar reflection, no vertex wave motion).
+
+struct MeshWaterMaterialUniforms {
+    float4 color;         // linear RGBA multiplier
+    float4 uvScroll;      // xy: scroll offset, z: premultiplied flag
+    float4 emissivePulse; // x: amplitude, y: phase angle, z: emissive flag
+    float4 rippleScale;   // xy: layer A scale, zw: layer B scale
+    float4 flow;          // xy: layer A flow UV/s, zw: layer B flow UV/s
+    float4 rippleParams;  // x bandFrequency, y bandSharpness, z contrast, w shallowStrength
+    float4 viewRamp;      // x nearGrazing, y farGrazing
+    float4 nearColor;
+    float4 farColor;
+    float4 bandColor;
+    float4 shallowColor;
+};
+
+inline float meshWaterCelBand(float phase, float sharpness) {
+    float wave = sin(phase) * 0.5 + 0.5;
+    float edge = max(sharpness, 1e-4);
+    return smoothstep(0.5 - edge, 0.5 + edge, wave);
+}
+
+fragment float4 meshLayerWaterFragment(
+    MeshStylizedVaryings in [[stage_in]],
+    constant MeshWaterMaterialUniforms &material [[buffer(0)]],
+    texture2d<float> baseColorTexture [[texture(0)]],
+    sampler baseColorSampler [[sampler(0)]]
+) {
+    float4 texel = baseColorTexture.sample(baseColorSampler, in.uv);
+    float3 base = material.color.rgb * in.color.rgb * texel.rgb;
+
+    float3 n = normalize(in.normal);
+    float3 viewVector = normalize(in.cameraWorld - in.worldPosition);
+    float ndv = clamp(dot(n, viewVector), 0.0, 1.0);
+    float grazing = 1.0 - ndv;
+    float span = max(material.viewRamp.y - material.viewRamp.x, 1e-4);
+    float ramp = clamp((grazing - material.viewRamp.x) / span, 0.0, 1.0);
+    float3 rampColor = mix(material.nearColor.rgb, material.farColor.rgb, ramp);
+
+    float time = in.time;
+    float2 uvA = in.uv * material.rippleScale.xy + material.flow.xy * time;
+    float2 uvB = in.uv * material.rippleScale.zw + material.flow.zw * time;
+    float frequency = max(material.rippleParams.x, 1e-3);
+    float sharpness = max(material.rippleParams.y, 1e-4);
+    float phaseA = (uvA.x + uvA.y) * 6.2831853 * frequency;
+    float phaseB = (uvB.x - uvB.y) * 6.2831853 * frequency;
+    float rippleA = meshWaterCelBand(phaseA, sharpness);
+    float rippleB = meshWaterCelBand(phaseB, sharpness);
+    float ripple = max(rippleA, rippleB);
+
+    float3 rgb = base * rampColor;
+    rgb = mix(
+        rgb,
+        rgb + material.bandColor.rgb,
+        ripple * clamp(material.rippleParams.z, 0.0, 1.0)
+    );
+    float shoreMask = clamp(in.color.a, 0.0, 1.0);
+    rgb += material.shallowColor.rgb * (shoreMask * max(material.rippleParams.w, 0.0));
+    rgb = meshLayerApplyEmissivePulse(rgb, material.emissivePulse);
+    return meshLayerBlendOutput(rgb, 1.0, material.uvScroll.z);
+}
+
+// MARK: - GMSL v3 shell-lawn Mesh material
+//
+// Keep in sync with GaussianMeshLawnMaterialUniforms in
+// GaussianSplatMeshResources.swift. The mesh is drawn with shellCount
+// instances; each shell extrudes along the vertex normal and samples the same
+// tileable RGBA grass texture. Wind is gated by Mesh time and returns to the
+// authored rest pose at t = 0.
+
+struct MeshLawnMaterialUniforms {
+    float4 color;         // linear RGBA multiplier
+    float4 uvScroll;      // xy: scroll offset, z: premultiplied flag
+    float4 emissivePulse; // x: amplitude, y: phase angle, z: emissive flag
+    float4 shellParams;   // x shellCount, y shellHeight, z alphaCutoff, w topDensity
+    float4 rootColor;
+    float4 tipColor;
+    float4 tileScale;     // xy tileScale, z windHeightWeight
+    float4 windParams;    // x amplitude, y frequency rad/m, z speed rad/s, w phase
+};
+
+struct MeshLawnVaryings {
+    float4 position [[position]];
+    float3 normal;
+    float3 worldPosition;
+    float2 uv;
+    float4 color;
+    float4 style;
+    float2 shellParams;   // x gradient 0...1 (root to tip), y height fraction (0...1]
+};
+
+vertex MeshLawnVaryings meshLayerLawnVertex(
+    uint vertexID [[vertex_id]],
+    uint instanceID [[instance_id]],
+    ushort amplificationID [[amplification_id]],
+    device const MeshStylizedGPUVertex *vertices [[buffer(0)]],
+    constant MeshStylizedUniformsArray &uniformsArray [[buffer(1)]],
+    constant MeshLawnMaterialUniforms &material [[buffer(2)]]
+) {
+    MeshStylizedUniforms u = uniformsArray.values[min(int(amplificationID), 1)];
+    MeshStylizedGPUVertex v = vertices[vertexID];
+    float shellCount = max(material.shellParams.x, 1.0);
+    float shellIndex = float(instanceID);
+    float heightFraction = clamp((shellIndex + 1.0) / shellCount, 0.0, 1.0);
+    float gradient = shellCount > 1.0
+        ? clamp(shellIndex / (shellCount - 1.0), 0.0, 1.0)
+        : 1.0;
+
+    float3 localPosition = v.position
+        + normalize(v.normal) * (material.shellParams.y * heightFraction);
+    if (material.windParams.x > 0.0) {
+        float weight = pow(
+            clamp(heightFraction, 0.0, 1.0),
+            max(material.tileScale.z, 0.0)
+        );
+        if (weight > 0.0) {
+            float4 restWorld = u.worldModel * float4(v.position, 1.0);
+            float spatial = (restWorld.x + restWorld.z) * material.windParams.y
+                + material.windParams.w;
+            float wave = sin(u.timeParams.x * material.windParams.z + spatial)
+                - sin(spatial);
+            float offset = wave * material.windParams.x * weight;
+            localPosition.x += offset;
+            localPosition.z += offset;
+        }
+    }
+
+    float4 world = u.worldModel * float4(localPosition, 1.0);
+    float3 worldNormal = normalize((u.worldModel * float4(v.normal, 0.0)).xyz);
+    MeshLawnVaryings out;
+    out.position = u.viewProjectionModel * float4(localPosition, 1.0);
+    out.normal = worldNormal;
+    out.worldPosition = world.xyz;
+    out.uv = v.uv * material.tileScale.xy + material.uvScroll.xy;
+    out.color = v.color;
+    out.style = v.style;
+    out.shellParams = float2(gradient, heightFraction);
+    return out;
+}
+
+fragment float4 meshLayerLawnFragment(
+    MeshLawnVaryings in [[stage_in]],
+    constant MeshLawnMaterialUniforms &material [[buffer(0)]],
+    texture2d<float> baseColorTexture [[texture(0)]],
+    sampler baseColorSampler [[sampler(0)]]
+) {
+    float4 texel = baseColorTexture.sample(baseColorSampler, in.uv);
+    float gradient = clamp(in.shellParams.x, 0.0, 1.0);
+    float3 grass = mix(material.rootColor.rgb, material.tipColor.rgb, gradient);
+    float3 rgb = material.color.rgb * in.color.rgb * grass * texel.rgb;
+    rgb = meshLayerApplyEmissivePulse(rgb, material.emissivePulse);
+
+    float alpha = clamp(material.color.a * in.color.a * texel.a, 0.0, 1.0);
+    alpha *= mix(1.0, clamp(material.shellParams.w, 0.0, 1.0), gradient);
+    if (alpha < material.shellParams.z) {
+        discard_fragment();
+    }
+    return float4(rgb, 1.0);
 }
 
 // MARK: - Stereo post processing
