@@ -1105,7 +1105,8 @@ final class MeshLayerV3RenderContractTests: XCTestCase {
             to: "// MARK: - GMSL v3 shell-lawn"
         )
         // v21 five-layer procedural water: params0..5, 14 palette colors,
-        // cylinder FBM, shoreT discard, no view/depth/reflection terms.
+        // radial concentric ripples around origin, distance attenuation,
+        // shoreT discard, no view/depth/reflection terms.
         for needle in [
             "material.params0", "material.params1", "material.params2",
             "material.params3", "material.params4", "material.params5",
@@ -1114,10 +1115,21 @@ final class MeshLayerV3RenderContractTests: XCTestCase {
             "material.crestColor0", "material.crestColor4",
             "material.goldColor", "material.foamColor",
             "in.color.a", "in.time", "discard_fragment()", "meshNoiseFBM",
+            "float r = length(p)", "float theta = atan2(p.y, p.x)",
+            "float ud = r - material.params0.z * in.time",
+            "material.params0.x * ud + material.params0.y * sin(3.0 * theta + 0.7)",
             "1.6 * cos(3.5 * ud)", "1.6 * sin(3.5 * ud)",
+            "0.9 * sin(2.0 * theta + 0.5)",
+            "float rippleFade = 1.0 - smoothstep(14.0, 48.0, r)",
+            "n1 *= mix(0.35, 1.0, rippleFade)",
+            "float wave01 = mix(0.40, rawWave01, rippleFade)",
+            "goldMask *= rippleFade",
         ] {
             XCTAssertTrue(waterBlock.contains(needle), "water shader missing \(needle)")
         }
+        XCTAssertFalse(waterBlock.contains("const float2 wind"))
+        XCTAssertFalse(waterBlock.contains("0.9271839"))
+        XCTAssertFalse(waterBlock.contains("curv * v * v"))
         XCTAssertFalse(waterBlock.contains("nearGrazing"))
         XCTAssertFalse(waterBlock.contains("rippleScale"))
         XCTAssertFalse(waterBlock.contains("sceneDepth"))

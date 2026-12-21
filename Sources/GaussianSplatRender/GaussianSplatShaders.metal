@@ -805,11 +805,14 @@ static float3 meshEaseRamp5(
 // Keep in sync with GaussianMeshWaterMaterialUniforms in
 // GaussianSplatMeshResources.swift. Pure procedural, view-independent v21
 // five-layer lake: L1 shoreT depth gradient, L1b static lakebed mottle,
-// L2 additive crest lines, L4 gold glints, L5 shore/crest foam, and an
-// opaque/discard cut at shoreT > alphaCutoff. The wave noise follows the
-// co-moving coordinate ud via a cylindrical mapping; gated Mesh time keeps
-// t = 0 as the authored static frame. No texture, scene depth, Fresnel or
-// planar reflection is used.
+// L2 additive crest lines, L4 cyan/blue-white glints, L5 shore/crest foam,
+// and an opaque/discard cut at shoreT > alphaCutoff. Ripples radiate as
+// concentric polar rings around the viewport centre (`origin`, the Hero
+// camera runtime XZ), moving outward along radius r with cylindrical wave
+// noise; a near-to-far ripple fade calms the lake before the island/far
+// shore so distant moire is suppressed. Gated Mesh time keeps t = 0 as the
+// authored static frame. No texture, scene depth, Fresnel or planar
+// reflection is used.
 
 struct MeshWaterMaterialUniforms {
     float4 color;         // linear RGBA multiplier
@@ -841,24 +844,22 @@ fragment float4 meshLayerWaterFragment(
     MeshStylizedVaryings in [[stage_in]],
     constant MeshWaterMaterialUniforms &material [[buffer(0)]]
 ) {
-    // Runtime world XZ minus the lake centre, projected on the shared 22° wind frame.
-    const float2 wind = float2(0.9271839, 0.3746066);
-    const float2 perpWind = float2(-0.3746066, 0.9271839);
+    // Runtime world XZ minus the radial origin (viewport / Hero camera XZ):
+    // ripples spread outward from the wearer toward the island and far shore.
     float2 origin = float2(material.params0.w, material.params1.x);
     float2 p = in.worldPosition.xz - origin;
-    float u = dot(p, wind);
-    float v = dot(p, perpWind);
-    float k = material.params0.x;
-    float curv = material.params0.y;
-    float speed = material.params0.z;
-    float ud = u - speed * in.time;
-    float phase = k * ud + curv * v * v;
+    float r = length(p);
+    float theta = atan2(p.y, p.x);
+    float ud = r - material.params0.z * in.time;
+    float phase = material.params0.x * ud + material.params0.y * sin(3.0 * theta + 0.7);
+    // Near-to-far attenuation: full ripples within 14 m, calm by 48 m.
+    float rippleFade = 1.0 - smoothstep(14.0, 48.0, r);
 
-    // Wave noise sampled on the co-moving cylinder (r=1.6, 3.5 rad, 0.9 axial).
+    // Wave noise sampled on the co-moving cylinder (r=1.6, 3.5 rad, 0.9 angular).
     float3 cylinder = float3(
         1.6 * cos(3.5 * ud),
         1.6 * sin(3.5 * ud),
-        0.9 * v
+        0.9 * sin(2.0 * theta + 0.5)
     );
     float waveNoise = meshNoiseFBM(
         cylinder * material.params5.x, 2.0, 0.6
@@ -868,7 +869,10 @@ fragment float4 meshLayerWaterFragment(
         1.1,
         clamp((waveNoise - 0.3) / 0.4, 0.0, 1.0)
     );
-    float wave01 = 0.5 * sin(phase + n1) + 0.5;
+    n1 *= mix(0.35, 1.0, rippleFade);
+    float rawWave01 = 0.5 * sin(phase + n1) + 0.5;
+    // Calm baseline 0.40 sits below crest (0.55) and glint (0.45) gates.
+    float wave01 = mix(0.40, rawWave01, rippleFade);
     float shoreT = clamp(in.color.a, 0.0, 1.0);
     if (shoreT > material.params4.w) {
         discard_fragment();
@@ -916,7 +920,7 @@ fragment float4 meshLayerWaterFragment(
     );
     float3 rgb = base + material.params4.z * crest;
 
-    // L4 static gold glints, gated by wave01 and mixed twice around foam.
+    // L4 static cyan/blue-white glints, gated by wave01, faded far, mixed twice around foam.
     float goldNoiseValue = meshNoiseFBM(
         localXZ * material.params5.z, 1.0, 0.5
     );
@@ -933,6 +937,7 @@ fragment float4 meshLayerWaterFragment(
         1.0
     );
     float goldMask = goldNoiseMask * goldWaveMask;
+    goldMask *= rippleFade;
     rgb = mix(rgb, material.goldColor.rgb, goldMask);
 
     // L5 shore/crest foam union (MAXIMUM), semi-transparent mix.

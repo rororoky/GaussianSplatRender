@@ -319,12 +319,12 @@ Then 14 RGBA color entries (224 bytes), each four little-endian `f32` values
 | 240 | `crestColor2` | L2 stop at `wave01 = 0.78` |
 | 256 | `crestColor3` | L2 stop at `wave01 = 0.92` |
 | 272 | `crestColor4` | L2 stop at `wave01 = 1.0` |
-| 288 | `goldColor` | L4/L4b mixed gold glint color |
+| 288 | `goldColor` | L4/L4b mixed glint color (cyan/blue-white for the night lake; legacy field name) |
 | 304 | `foamColor` | L5 mixed foam color |
 
 Encoding reference defaults (v21 Blender constants/colors; scenes override the
 palette, e.g. the night teal palette lives in the asset generator):
-`K=10.5`, `curv=0.70`, `speed=0.3590392`, `origin=(0,0)`,
+`K=10.5`, `curv=0.70`, `speed=0.3590392`, `origin=(0,-41)` (Hero camera runtime XZ),
 `shoreFoam=(0.965,0.99)`, `shoreFoamNoiseOffset=0.03`,
 `crestFoam=(0.988,1.0)`, `foamMix=0.5`, `goldNoise=(0.66,0.82)`,
 `goldWave=(0.45,0.75)`, `lakebedRange=(0.52,0.98)`, `lakebedStrength=0.42`,
@@ -332,7 +332,7 @@ palette, e.g. the night teal palette lives in the asset generator):
 `(0.035,0.20,0.34) (0.07,0.34,0.45) (0.16,0.58,0.60) (0.30,0.76,0.71)
 (0.46,0.86,0.80)`; lakebed `(0.34,0.60,0.50) (0.60,0.84,0.72)`; crest
 `(0,0,0) (0.01,0.03,0.03) (0.05,0.13,0.11) (0.11,0.24,0.21)
-(0.16,0.32,0.28)`; gold `(1.0,0.82,0.34)`; foam `(0.90,0.98,0.94)`.
+(0.16,0.32,0.28)`; glint `goldColor` `(1.0,0.82,0.34)` format default (night lake palette uses cyan/blue-white `(0.62,0.90,1.0)`); foam `(0.90,0.98,0.94)`.
 
 #### `kind = 3` lawn block (76 bytes, legacy)
 
@@ -373,24 +373,33 @@ carry all inputs.
   `unlit` + `stylized`) choose the pipeline, vertex buffer layout and uniform
   layout per submesh material; v1 layers stay on the unlit path and v2 layers
   on the stylized path.
-- **Shared wind frame and gated time:** all procedural motion uses the gated
-  Mesh time `t` (`meshAnimation.isEnabled == false` freezes it at `0`, the
-  authored static frame). Water/grass/ground use runtime world XZ with the
-  shared 22° wind frame `W = (0.9271839, 0, 0.3746066)` and
-  `perp(W) = (-0.3746066, 0, 0.9271839)`. Noise is a deterministic
-  Blender-like 3D value-noise FBM approximation: `detail` is the rounded
-  octave count above the base octave (detail 2 → 3 octaves, detail 1 → 2
-  octaves), `roughness` is the per-octave amplitude falloff, and output is
+- **Shared time and frames:** all procedural motion uses the gated Mesh time
+  `t` (`meshAnimation.isEnabled == false` freezes it at `0`, the authored
+  static frame). Grass/ground use runtime world XZ with the shared 22° wind
+  frame `W = (0.9271839, 0, 0.3746066)` and
+  `perp(W) = (-0.3746066, 0, 0.9271839)`; water instead uses polar coordinates
+  `(r, theta)` around `origin` (the viewport/Hero camera runtime XZ), with
+  ripples radiating outward toward the island and far shore. Noise is a
+  deterministic Blender-like 3D value-noise FBM approximation: `detail` is the
+  rounded octave count above the base octave (detail 2 → 3 octaves, detail 1
+  → 2 octaves), `roughness` is the per-octave amplitude falloff, and output is
   normalized to `0...1` (~0.5 mean). ColorRamp EASE interpolation is smoothstep
   `e(t) = t²(3 - 2t)` within each stop span.
 - **Water (v21 five-layer, view-independent):** pure procedural, opaque with
-  fragment discard. Let `p = world.xz - origin`, `u = dot(p, W)`,
-  `v = dot(p, perp(W))`, `ud = u - speed * t`,
-  `phase = K * ud + curv * v²`, and `shoreT = vertexColor.a` (the water mesh
-  stores `shoreT` in the alpha byte; vertex RGB is unused). Wave noise samples
-  `noiseFBM(vec3(1.6・cos(3.5・ud), 1.6・sin(3.5・ud), 0.9・v) * waveNoiseScale;
-  detail 2, roughness 0.6)`, mapped linearly from `0.3...0.7` to `-1.1...1.1`
-  as `n1`; `wave01 = 0.5・sin(phase + n1) + 0.5`. If
+  fragment discard. `origin` is the radial ripple centre (viewport/Hero camera
+  runtime XZ). Let `p = world.xz - origin`, `r = length(p)`,
+  `theta = atan2(p.y, p.x)`, `ud = r - speed * t`,
+  `phase = K * ud + curv * sin(3・theta + 0.7)`, and
+  `shoreT = vertexColor.a` (the water mesh stores `shoreT` in the alpha byte;
+  vertex RGB is unused). Distance attenuation is
+  `rippleFade = 1 - smoothstep(14, 48, r)` (full near ≤14 m, zero by 48 m).
+  Wave noise samples
+  `noiseFBM(vec3(1.6・cos(3.5・ud), 1.6・sin(3.5・ud), 0.9・sin(2・theta + 0.5))
+  * waveNoiseScale; detail 2, roughness 0.6)`, mapped linearly from
+  `0.3...0.7` to `-1.1...1.1` as `n1`, then `n1 *= mix(0.35, 1.0, rippleFade)`.
+  Compute `rawWave01 = 0.5・sin(phase + n1) + 0.5` and blend toward the calm
+  baseline `wave01 = mix(0.40, rawWave01, rippleFade)` (0.40 is below the
+  crest 0.55 and glint 0.45 gates, so far water shows no crests/glints). If
   `shoreT > alphaCutoff` the fragment is discarded. Then:
   1. `L1 = easeRamp5(shoreT)` over `l1Color0..4` at stops `0, 0.3, 0.62,
      0.85, 1.0`.
@@ -400,16 +409,18 @@ carry all inputs.
      0, 1) * lakebedStrength`; `base = mix(L1, lakebed, lakebedMask)`.
   3. `crest = easeRamp5(wave01)` over `crestColor0..4` at stops `0, 0.55,
      0.78, 0.92, 1.0`; `rgb = base + crestAdd * crest` (unclamped).
-  4. Static gold mask: `goldNoiseMask = clamp((noiseFBM(vec3(p.x, p.y, 0) *
+  4. Static glint mask: `goldNoiseMask = clamp((noiseFBM(vec3(p.x, p.y, 0) *
      goldNoiseScale; detail 1, roughness 0.5) - goldNoiseLow) / (goldNoiseHigh
      - goldNoiseLow), 0, 1)`; `goldWaveMask = clamp((wave01 - goldWaveLow) /
-     (goldWaveHigh - goldWaveLow), 0, 1)`; `goldMask = product`.
-     `rgb = mix(rgb, goldColor, goldMask)`.
+     (goldWaveHigh - goldWaveLow), 0, 1)`;
+     `goldMask = goldNoiseMask * goldWaveMask * rippleFade`.
+     `rgb = mix(rgb, goldColor, goldMask)`. The format field keeps the name
+     `goldColor`; the night lake palette sets it to cyan/blue-white.
   5. `shoreFoam = easeRamp(shoreT + shoreFoamNoiseOffset * n1,
      shoreFoamLow, shoreFoamHigh)`; `crestFoam = easeRamp(wave01, crestFoamLow,
      crestFoamHigh)`; `foamMask = max(shoreFoam, crestFoam)`;
      `rgb = mix(rgb, foamColor, foamMix * foamMask)`.
-  6. Apply gold a second time: `rgb = mix(rgb, goldColor, goldMask)`. Then
+  6. Apply glint a second time: `rgb = mix(rgb, goldColor, goldMask)`. Then
      multiply by linear material `color.rgb` and the optional emissive pulse;
      output alpha is opaque `1.0`.
 

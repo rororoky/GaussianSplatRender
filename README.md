@@ -42,7 +42,8 @@ the v2 40-byte vertex layout and explicit per-material `kind`
 (`unlit`, `stylized`, `water`, `lawn`, `grass_ground`, `grass_blades`) with
 fixed per-kind parameter blocks: stylized reuses the 112-byte v2 style record,
 water carries the 320-byte v21 five-layer procedural lake block (14 RGBA
-palette entries plus wave, lakebed, gold-glint and foam constants), legacy
+palette entries plus radial wave, lakebed, cyan/blue-white glint and foam
+constants), legacy
 lawn keeps its 76-byte shell block, grass_ground adds a 16-byte RGBA wind-band
 tint, and grass_blades has a zero-byte block (untextured vertex-color blade
 carpet with baked blade height/style bytes). Malformed, truncated,
@@ -118,12 +119,16 @@ try session.setMeshLayers([foregroundLayer, backgroundLayer, emissiveProp])
   GMSL v3 materials dispatch explicitly per material on `material.kind`:
   `unlit` uses the base unlit pipeline (`meshLayerVertex`/`meshLayerFragment`),
   `stylized` uses the stylized shader, `water` uses the opaque built-in v21
-  water shader (pure procedural, view-independent: `shoreT` from vertex alpha
+  water shader (pure procedural, view-independent: radial concentric ripples
+  around `origin` (viewport/Hero camera XZ) spread outward with
+  `r - speed*t`, angular irregularity `sin(3*theta+0.7)`, and near-to-far
+  `rippleFade` 14...48 m into a calm 0.40 baseline; `shoreT` from vertex alpha
   drives a five-stop L1 depth gradient, static L1b lakebed mottle, L2 additive
-  crest lines, static L4 gold glints mixed twice around L5 shore/crest foam,
-  fragment discard where `shoreT > alphaCutoff`, wave constant defaults
-  `K=10.5`, `CURV=0.70`, `SPEED=0.3590392`; no texture, scene-depth binding,
-  Fresnel, planar reflection or vertex waves), `lawn` keeps the legacy
+  crest lines, static L4 cyan/blue-white glints mixed twice around L5
+  shore/crest foam, fragment discard where `shoreT > alphaCutoff`, wave
+  constant defaults `K=10.5`, `CURV=0.70`, `SPEED=0.3590392`; no texture,
+  scene-depth binding, Fresnel, planar reflection or vertex waves), `lawn`
+  keeps the legacy
   shell-lawn shader (`shellCount` instanced shells extruded along vertex
   normals by `shellHeight * (instanceID + 1) / shellCount`, same tileable RGBA
   grass texture with alpha-test cutout, `rootColor -> tipColor` gradient,
@@ -155,7 +160,7 @@ try session.setMeshLayers([foregroundLayer, backgroundLayer, emissiveProp])
   `session.updateConfiguration { $0.meshAnimation.isEnabled = false }` works.
   When disabled, every Mesh layer receives a frozen animation time of `0`
   (UV scroll stops, v1 vertex sway evaluates its static `t = 0` pose, v2/v3
-  stylized wind returns to its authored rest pose, v3 water waves show the
+  stylized wind returns to its authored rest pose, v3 water ripples hold the
   static `t = 0` authored pose, v3 grass_ground bands, grass_blades wind and
   shell-lawn wind rest, and an emissive pulse freezes at its phase). Splats,
   effects, post-processing and HUD keep their own animation time and are
@@ -526,9 +531,11 @@ structs are validated the same way: vertex 48 bytes, per-eye uniforms 96 bytes
 v3 40-byte record uses the same GPU layout), 176-byte per-eye uniforms (array
 352 bytes; model/world matrices, camera world, light direction and gated time),
 and 176-byte style material uniform (`color`, `uvScroll`, `emissivePulse`,
-flags, cel thresholds/colours, rim, wind). GMSL v3 water adds a 176-byte water
-material uniform (`color`, `uvScroll`, `emissivePulse`, ripple scales/flows,
-ripple params, view ramp and near/far/band/shallow colors); v3 lawn adds a
+flags, cel thresholds/colours, rim, wind). GMSL v3 water adds a 368-byte v21
+water material uniform (`color`, `uvScroll`, `emissivePulse`, `params0..5`,
+five L1 color stops, two lakebed colors, five crest colors, `goldColor` and
+`foamColor`); v3 `grass_ground` adds a 64-byte uniform (band color plus
+stylized fields), v3 `grass_blades` uses a 48-byte uniform, and v3 lawn adds a
 128-byte lawn material uniform (`color`, `uvScroll`, `emissivePulse`, shell
 params, root/tip colors, tile scale/wind weight and wind params) and draws each
 lawn submesh with `instanceCount = shellCount` for shell extrusion. All Mesh

@@ -199,21 +199,26 @@ public enum GaussianSplatMeshMaterialKind: UInt8, CaseIterable, Sendable, Equata
 /// GMSL v3 opaque water material parameters (v21 five-layer procedural lake).
 ///
 /// The built-in water shader is pure procedural and view-independent: it
-/// evaluates the shared wind frame W on runtime world XZ minus `origin`, moves
-/// the phase along W by `speed * t` (gated Mesh time; `t = 0` is the authored
-/// static frame), blends a five-stop deep-to-shore gradient driven by vertex
-/// color alpha (`shoreT`), overlays a static lakebed mottle, additive crest
-/// lines, static gold glints mixed twice around semi-transparent foam, and
+/// treats runtime world XZ minus `origin` as polar coordinates `(r, theta)`
+/// around the viewport/wearer radial centre, advances the ripple phase outward
+/// by `speed * t` (gated Mesh time; `t = 0` is the authored static frame),
+/// modulates the wavefront with angular `sin(3*theta + 0.7)`, and fades
+/// ripples/crests/glints near-to-far (`rippleFade` 14...48 m) into a calm
+/// baseline so distant water stays calm. It blends a five-stop deep-to-shore
+/// gradient driven by vertex color alpha (`shoreT`), overlays a static lakebed
+/// mottle, additive crest lines, static cyan/blue-white glints (stored in the
+/// compatible `goldColor` field) mixed twice around semi-transparent foam, and
 /// discards fragments with `shoreT > alphaCutoff`. No texture, scene depth,
 /// Fresnel or planar reflection is used.
 public struct GaussianSplatMeshWaterParameters: Sendable, Equatable {
-    /// Wave number along W (> 0).
+    /// Radial wave number along radius r (> 0).
     public var k: Float
-    /// Transverse quadratic curvature (>= 0).
+    /// Angular wavefront irregularity weight for `sin(3*theta + 0.7)` (>= 0).
     public var curv: Float
-    /// Phase speed along W in metres per second (>= 0).
+    /// Outward radial phase speed in metres per second (>= 0).
     public var speed: Float
-    /// Lake centre subtracted from runtime world XZ before projecting on W.
+    /// Radial ripple centre (viewport/Hero camera runtime world XZ) subtracted
+    /// from runtime world XZ before computing polar coordinates.
     public var origin: SIMD2<Float>
     /// Shore foam ramp threshold pair (0 <= low < high <= 1).
     public var shoreFoam: SIMD2<Float>
@@ -223,9 +228,9 @@ public struct GaussianSplatMeshWaterParameters: Sendable, Equatable {
     public var crestFoam: SIMD2<Float>
     /// Foam mix weight in 0...1.
     public var foamMix: Float
-    /// Gold glint noise map-range threshold pair.
+    /// Glint noise map-range threshold pair (format field name `goldNoise`).
     public var goldNoise: SIMD2<Float>
-    /// Gold glint wave gate threshold pair.
+    /// Glint wave gate threshold pair (format field name `goldWave`).
     public var goldWave: SIMD2<Float>
     /// Lakebed mottle visible shoreT range (low < high).
     public var lakebedRange: SIMD2<Float>
@@ -239,7 +244,7 @@ public struct GaussianSplatMeshWaterParameters: Sendable, Equatable {
     public var waveNoiseScale: Float
     /// Lakebed-noise FBM scale (> 0).
     public var lakebedNoiseScale: Float
-    /// Gold-noise FBM scale (> 0).
+    /// Glint-noise FBM scale (> 0; format field name `goldNoiseScale`).
     public var goldNoiseScale: Float
     /// Linear RGB shoreT gradient stops (5, from deep water to shore).
     public var l1Colors: [SIMD3<Float>]
@@ -247,7 +252,8 @@ public struct GaussianSplatMeshWaterParameters: Sendable, Equatable {
     public var lakebedColors: [SIMD3<Float>]
     /// Linear RGB additive crest ramp stops (5).
     public var crestColors: [SIMD3<Float>]
-    /// Linear RGB gold glint color.
+    /// Linear RGB glint color (cyan/blue-white for the night lake; the GMSL
+    /// field keeps the name `goldColor` for format compatibility).
     public var goldColor: SIMD3<Float>
     /// Linear RGB foam color.
     public var foamColor: SIMD3<Float>
