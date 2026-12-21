@@ -2,7 +2,7 @@
  Public generic mesh-layer asset API.
 
  `GaussianSplatMeshLayer` is the decoded form of a versioned `.gmsl` binary asset
- (GMSL v1/v2, documented in docs/mesh-layer-format.md). It is intentionally
+ (GMSL v1/v2/v3, documented in docs/mesh-layer-format.md). It is intentionally
  theme-agnostic: environment layers, props or overlays can be authored as mesh
  layers without app-specific naming or paths in this package.
 
@@ -120,7 +120,7 @@ public struct GaussianSplatMeshTexture: Sendable, Equatable {
     }
 }
 
-/// Optional GMSL v2 stylized shading parameters for one material.
+/// Optional GMSL v2/v3 stylized shading parameters for one material.
 ///
 /// The runtime evaluates a single scene-level key light against vertex
 /// normals using a half-Lambert value in 0...1 split into three hard cel
@@ -184,6 +184,223 @@ public struct GaussianSplatMeshMaterialStyle: Sendable, Equatable {
     }
 }
 
+/// Explicit GMSL v3 per-material shading kind. v1/v2 materials do not carry
+/// an explicit kind (`GaussianSplatMeshMaterial.kind == nil`); v1 layers render
+/// unlit and v2 layers render stylized.
+public enum GaussianSplatMeshMaterialKind: UInt8, CaseIterable, Sendable, Equatable {
+    case unlit = 0
+    case stylized = 1
+    case water = 2
+    case lawn = 3
+    case grassGround = 4
+    case grassBlades = 5
+}
+
+/// GMSL v3 opaque water material parameters (v21 five-layer procedural lake).
+///
+/// The built-in water shader is pure procedural and view-independent: it
+/// treats render/world XZ (the shaded `worldPosition`, after `worldModel` and
+/// layer alignment) minus `origin` as polar coordinates `(r, theta)` around
+/// the radial centre. `origin` must be expressed in that same aligned space:
+/// for the Hero-aligned progressive scene the viewport/wearer sits at local
+/// surface XZ `(0, 0)` (not the unaligned runtime camera XZ `(0, -41)`).
+/// The phase `K * (r - speed * t)` advances radii outward from `origin` over
+/// gated Mesh time (`t = 0` is the authored static frame), modulated by
+/// angular `sin(3*theta + 0.7)`; ripples/crests/glints fade near-to-far
+/// (`rippleFade` 14...48 m) into a calm baseline so distant water stays calm.
+/// It blends a five-stop deep-to-shore
+/// gradient driven by vertex color alpha (`shoreT`), overlays a static lakebed
+/// mottle, additive crest lines, static cyan/blue-white glints (stored in the
+/// compatible `goldColor` field) mixed twice around semi-transparent foam, and
+/// discards fragments with `shoreT > alphaCutoff`. No texture, scene depth,
+/// Fresnel or planar reflection is used.
+public struct GaussianSplatMeshWaterParameters: Sendable, Equatable {
+    /// Radial wave number along radius r (> 0).
+    public var k: Float
+    /// Angular wavefront irregularity weight for `sin(3*theta + 0.7)` (>= 0).
+    public var curv: Float
+    /// Outward radial phase speed in metres per second (>= 0).
+    public var speed: Float
+    /// Radial ripple centre in the same render/world XZ space as shaded
+    /// `worldPosition` (after layer alignment). For the Hero-aligned
+    /// progressive scene the viewport sits at local XZ `(0, 0)`; radii grow
+    /// outward from this point as `K * (r - speed * t)`.
+    public var origin: SIMD2<Float>
+    /// Shore foam ramp threshold pair (0 <= low < high <= 1).
+    public var shoreFoam: SIMD2<Float>
+    /// Adds `shoreFoamNoiseOffset * n1` to shoreT before the shore foam ramp.
+    public var shoreFoamNoiseOffset: Float
+    /// Crest foam ramp threshold pair (0 <= low < high <= 1).
+    public var crestFoam: SIMD2<Float>
+    /// Foam mix weight in 0...1.
+    public var foamMix: Float
+    /// Glint noise map-range threshold pair (format field name `goldNoise`).
+    public var goldNoise: SIMD2<Float>
+    /// Glint wave gate threshold pair (format field name `goldWave`).
+    public var goldWave: SIMD2<Float>
+    /// Lakebed mottle visible shoreT range (low < high).
+    public var lakebedRange: SIMD2<Float>
+    /// Lakebed mix weight multiplier (>= 0).
+    public var lakebedStrength: Float
+    /// Additive crest strength (>= 0).
+    public var crestAdd: Float
+    /// Discard fragments with `shoreT > alphaCutoff` (0...1).
+    public var alphaCutoff: Float
+    /// Wave-noise FBM scale (> 0).
+    public var waveNoiseScale: Float
+    /// Lakebed-noise FBM scale (> 0).
+    public var lakebedNoiseScale: Float
+    /// Glint-noise FBM scale (> 0; format field name `goldNoiseScale`).
+    public var goldNoiseScale: Float
+    /// Linear RGB shoreT gradient stops (5, from deep water to shore).
+    public var l1Colors: [SIMD3<Float>]
+    /// Linear RGB lakebed mottle stop pair.
+    public var lakebedColors: [SIMD3<Float>]
+    /// Linear RGB additive crest ramp stops (5).
+    public var crestColors: [SIMD3<Float>]
+    /// Linear RGB glint color (cyan/blue-white for the night lake; the GMSL
+    /// field keeps the name `goldColor` for format compatibility).
+    public var goldColor: SIMD3<Float>
+    /// Linear RGB foam color.
+    public var foamColor: SIMD3<Float>
+
+    public init(
+        k: Float = 10.5,
+        curv: Float = 0.70,
+        speed: Float = 0.3590392,
+        origin: SIMD2<Float> = SIMD2(0, 0),
+        shoreFoam: SIMD2<Float> = SIMD2(0.965, 0.99),
+        shoreFoamNoiseOffset: Float = 0.03,
+        crestFoam: SIMD2<Float> = SIMD2(0.988, 1.0),
+        foamMix: Float = 0.5,
+        goldNoise: SIMD2<Float> = SIMD2(0.66, 0.82),
+        goldWave: SIMD2<Float> = SIMD2(0.45, 0.75),
+        lakebedRange: SIMD2<Float> = SIMD2(0.52, 0.98),
+        lakebedStrength: Float = 0.42,
+        crestAdd: Float = 0.5,
+        alphaCutoff: Float = 0.9925,
+        waveNoiseScale: Float = 1.5,
+        lakebedNoiseScale: Float = 2.6,
+        goldNoiseScale: Float = 12.0,
+        l1Colors: [SIMD3<Float>] = [
+            SIMD3(0.035, 0.20, 0.34), SIMD3(0.07, 0.34, 0.45),
+            SIMD3(0.16, 0.58, 0.60), SIMD3(0.30, 0.76, 0.71),
+            SIMD3(0.46, 0.86, 0.80),
+        ],
+        lakebedColors: [SIMD3<Float>] = [
+            SIMD3(0.34, 0.60, 0.50), SIMD3(0.60, 0.84, 0.72),
+        ],
+        crestColors: [SIMD3<Float>] = [
+            SIMD3(0.0, 0.0, 0.0), SIMD3(0.01, 0.03, 0.03),
+            SIMD3(0.05, 0.13, 0.11), SIMD3(0.11, 0.24, 0.21),
+            SIMD3(0.16, 0.32, 0.28),
+        ],
+        goldColor: SIMD3<Float> = SIMD3(1.0, 0.82, 0.34),
+        foamColor: SIMD3<Float> = SIMD3(0.90, 0.98, 0.94)
+    ) {
+        self.k = k
+        self.curv = curv
+        self.speed = speed
+        self.origin = origin
+        self.shoreFoam = shoreFoam
+        self.shoreFoamNoiseOffset = shoreFoamNoiseOffset
+        self.crestFoam = crestFoam
+        self.foamMix = foamMix
+        self.goldNoise = goldNoise
+        self.goldWave = goldWave
+        self.lakebedRange = lakebedRange
+        self.lakebedStrength = lakebedStrength
+        self.crestAdd = crestAdd
+        self.alphaCutoff = alphaCutoff
+        self.waveNoiseScale = waveNoiseScale
+        self.lakebedNoiseScale = lakebedNoiseScale
+        self.goldNoiseScale = goldNoiseScale
+        self.l1Colors = l1Colors
+        self.lakebedColors = lakebedColors
+        self.crestColors = crestColors
+        self.goldColor = goldColor
+        self.foamColor = foamColor
+    }
+}
+
+/// GMSL v3 `grass_ground` parameters: textured hand-painted grass carpet with
+/// a procedurally animated wind band (opaque, texture required).
+public struct GaussianSplatMeshGrassGroundParameters: Sendable, Equatable {
+    /// Linear RGBA wind-band tint end color. RGB finite >= 0; the unused
+    /// alpha channel must be 1.0.
+    public var bandColor: SIMD4<Float>
+
+    public init(bandColor: SIMD4<Float> = SIMD4(0.72, 0.80, 0.76, 1.0)) {
+        self.bandColor = bandColor
+    }
+}
+
+/// GMSL v3 GPU shell-lawn material parameters.
+///
+/// The mesh is drawn once per shell (`shellCount` instances, 1...8). Each
+/// shell is extruded along the vertex normal by
+/// `shellHeight * (instanceID + 1) / shellCount` and samples the same tileable
+/// RGBA grass texture at `uv * tileScale`. Color blends `rootColor -> tipColor`
+/// from the lowest to the highest shell; alpha is alpha-tested against
+/// `alphaCutoff` with lower shells denser (`topDensity` scales the top shell).
+/// Wind amplitude scales with shell height by `pow(heightFraction,
+/// windHeightWeight)` and is driven by gated Mesh time (`t = 0` rest pose).
+public struct GaussianSplatMeshLawnParameters: Sendable, Equatable {
+    /// Number of extruded shells (1...8; expected 4).
+    public var shellCount: Int
+    /// Total grass shell height in metres (> 0); shell spacing is
+    /// `shellHeight / shellCount`.
+    public var shellHeight: Float
+    /// Alpha-test cutoff in `0...1`.
+    public var alphaCutoff: Float
+    /// Linear RGB color at the lowest shell/root.
+    public var rootColor: SIMD3<Float>
+    /// Linear RGB color at the top shell/tip.
+    public var tipColor: SIMD3<Float>
+    /// Tileable grass texture UV scale (both components > 0).
+    public var tileScale: SIMD2<Float>
+    /// Wind displacement amplitude in metres (>= 0).
+    public var windAmplitude: Float
+    /// Wind spatial frequency in radians per metre (>= 0).
+    public var windFrequency: Float
+    /// Wind speed in radians per second.
+    public var windSpeed: Float
+    /// Wind phase in radians.
+    public var windPhase: Float
+    /// Exponent applied to the normalized shell height for wind weighting (>= 0).
+    public var windHeightWeight: Float
+    /// Alpha multiplier at the top shell in `0...1` (lower shells use 1).
+    public var topDensity: Float
+
+    public init(
+        shellCount: Int = 4,
+        shellHeight: Float = 0.22,
+        alphaCutoff: Float = 0.5,
+        rootColor: SIMD3<Float> = SIMD3(0, 0, 0),
+        tipColor: SIMD3<Float> = SIMD3(1, 1, 1),
+        tileScale: SIMD2<Float> = SIMD2(1, 1),
+        windAmplitude: Float = 0,
+        windFrequency: Float = 1.5,
+        windSpeed: Float = 1.8,
+        windPhase: Float = 0,
+        windHeightWeight: Float = 1,
+        topDensity: Float = 1
+    ) {
+        self.shellCount = shellCount
+        self.shellHeight = shellHeight
+        self.alphaCutoff = alphaCutoff
+        self.rootColor = rootColor
+        self.tipColor = tipColor
+        self.tileScale = tileScale
+        self.windAmplitude = windAmplitude
+        self.windFrequency = windFrequency
+        self.windSpeed = windSpeed
+        self.windPhase = windPhase
+        self.windHeightWeight = windHeightWeight
+        self.topDensity = topDensity
+    }
+}
+
 public struct GaussianSplatMeshMaterial: Sendable, Equatable {
     public var flags: GaussianSplatMeshMaterialFlags
     /// Linear RGBA multiplier. RGB may exceed 1.0 for HDR emissive surfaces;
@@ -194,32 +411,48 @@ public struct GaussianSplatMeshMaterial: Sendable, Equatable {
     /// UV scroll velocity in UV units per second. Present when the asset sets
     /// the UV-scroll header flag; zero disables motion for this material.
     public var uvScrollVelocity: SIMD2<Float>?
-    /// GMSL v2 stylized material parameters; nil for v1/unstyled materials.
+    /// GMSL v2/v3 stylized material parameters; nil for other kinds.
     public var style: GaussianSplatMeshMaterialStyle?
+    /// Explicit GMSL v3 material kind; nil for v1/v2 assets.
+    public var kind: GaussianSplatMeshMaterialKind?
+    /// GMSL v3 water parameters; present only for `.water` materials.
+    public var water: GaussianSplatMeshWaterParameters?
+    /// GMSL v3 shell-lawn parameters; present only for `.lawn` materials.
+    public var lawn: GaussianSplatMeshLawnParameters?
+    /// GMSL v3 grass_ground parameters; present only for `.grassGround` materials.
+    public var grassGround: GaussianSplatMeshGrassGroundParameters?
 
     public init(
         flags: GaussianSplatMeshMaterialFlags = [],
         color: SIMD4<Float> = SIMD4(1, 1, 1, 1),
         textureIndex: Int? = nil,
         uvScrollVelocity: SIMD2<Float>? = nil,
-        style: GaussianSplatMeshMaterialStyle? = nil
+        style: GaussianSplatMeshMaterialStyle? = nil,
+        kind: GaussianSplatMeshMaterialKind? = nil,
+        water: GaussianSplatMeshWaterParameters? = nil,
+        lawn: GaussianSplatMeshLawnParameters? = nil,
+        grassGround: GaussianSplatMeshGrassGroundParameters? = nil
     ) {
         self.flags = flags
         self.color = color
         self.textureIndex = textureIndex
         self.uvScrollVelocity = uvScrollVelocity
         self.style = style
+        self.kind = kind
+        self.water = water
+        self.lawn = lawn
+        self.grassGround = grassGround
     }
 }
 
 public struct GaussianSplatMeshVertex: Sendable, Equatable {
     public var position: SIMD3<Float>
-    /// GMSL v2 vertex normal (may be a custom/envelope normal); nil for v1.
+    /// GMSL v2/v3 vertex normal (may be a custom/envelope normal); nil for v1.
     public var normal: SIMD3<Float>?
     public var uv: SIMD2<Float>
     /// Linear RGBA vertex color, or nil when the asset has no vertex colors.
     public var color: SIMD4<Float>?
-    /// GMSL v2 style weights (x wind, y rim mask, z cel weight, w light bias);
+    /// GMSL v2/v3 style weights (x wind, y rim mask, z cel weight, w light bias);
     /// nil for v1.
     public var style: SIMD4<Float>?
 
@@ -297,12 +530,12 @@ public struct GaussianSplatMeshBounds: Sendable, Equatable {
 
 // MARK: - Asset
 
-/// Decoded GMSL v1/v2 mesh-layer asset.
+/// Decoded GMSL v1/v2/v3 mesh-layer asset.
 public struct GaussianSplatMeshLayer: Sendable, Equatable {
     public static let magic = "GMSL"
-    /// Highest supported GMSL version (v1 unlit layers stay readable).
-    public static let formatVersion: UInt16 = 2
-    public static let supportedVersions: [UInt16] = [1, 2]
+    /// Highest supported GMSL version (v1/v2 assets stay readable).
+    public static let formatVersion: UInt16 = 3
+    public static let supportedVersions: [UInt16] = [1, 2, 3]
     public static let fileExtension = "gmsl"
     /// Upper bound checked before reading a `.gmsl` file into memory.
     public static let maximumFileSizeBytes = 512 * 1024 * 1024
@@ -325,12 +558,12 @@ public struct GaussianSplatMeshLayer: Sendable, Equatable {
         vertices.contains { $0.color != nil }
     }
 
-    /// True when the layer carries GMSL v2 vertex normals/style weights.
+    /// True when the layer carries GMSL v2/v3 vertex normals/style weights.
     public var hasVertexNormals: Bool {
         vertices.contains { $0.normal != nil }
     }
 
-    /// True when any material carries GMSL v2 stylized parameters.
+    /// True when any material carries GMSL v2/v3 stylized parameters.
     public var hasStylizedMaterials: Bool {
         materials.contains { $0.style != nil }
     }
@@ -491,12 +724,68 @@ public struct GaussianSplatMeshLayer: Sendable, Equatable {
                     windPhase: value.windPhase
                 )
             }
+            let kind = material.kind.flatMap(GaussianSplatMeshMaterialKind.init(rawValue:))
+            let water = material.water.map { value in
+                GaussianSplatMeshWaterParameters(
+                    k: value.k,
+                    curv: value.curv,
+                    speed: value.speed,
+                    origin: value.origin,
+                    shoreFoam: value.shoreFoam,
+                    shoreFoamNoiseOffset: value.shoreFoamNoiseOffset,
+                    crestFoam: value.crestFoam,
+                    foamMix: value.foamMix,
+                    goldNoise: value.goldNoise,
+                    goldWave: value.goldWave,
+                    lakebedRange: value.lakebedRange,
+                    lakebedStrength: value.lakebedStrength,
+                    crestAdd: value.crestAdd,
+                    alphaCutoff: value.alphaCutoff,
+                    waveNoiseScale: value.waveNoiseScale,
+                    lakebedNoiseScale: value.lakebedNoiseScale,
+                    goldNoiseScale: value.goldNoiseScale,
+                    l1Colors: [
+                        value.l1Color0, value.l1Color1, value.l1Color2,
+                        value.l1Color3, value.l1Color4,
+                    ],
+                    lakebedColors: [value.lakebedColor0, value.lakebedColor1],
+                    crestColors: [
+                        value.crestColor0, value.crestColor1, value.crestColor2,
+                        value.crestColor3, value.crestColor4,
+                    ],
+                    goldColor: value.goldColor,
+                    foamColor: value.foamColor
+                )
+            }
+            let lawn = material.lawn.map { value in
+                GaussianSplatMeshLawnParameters(
+                    shellCount: value.shellCount,
+                    shellHeight: value.shellHeight,
+                    alphaCutoff: value.alphaCutoff,
+                    rootColor: value.rootColor,
+                    tipColor: value.tipColor,
+                    tileScale: value.tileScale,
+                    windAmplitude: value.windAmplitude,
+                    windFrequency: value.windFrequency,
+                    windSpeed: value.windSpeed,
+                    windPhase: value.windPhase,
+                    windHeightWeight: value.windHeightWeight,
+                    topDensity: value.topDensity
+                )
+            }
+            let grassGround = material.grassGround.map { value in
+                GaussianSplatMeshGrassGroundParameters(bandColor: value.bandColor)
+            }
             return GaussianSplatMeshMaterial(
                 flags: GaussianSplatMeshMaterialFlags(rawValue: material.flags),
                 color: material.color,
                 textureIndex: material.textureIndex >= 0 ? Int(material.textureIndex) : nil,
                 uvScrollVelocity: material.scrollVelocity,
-                style: style
+                style: style,
+                kind: kind,
+                water: water,
+                lawn: lawn,
+                grassGround: grassGround
             )
         }
         self.textures = decoded.textures.map { texture in

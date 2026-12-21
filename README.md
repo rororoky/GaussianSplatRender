@@ -7,7 +7,7 @@ injection and shaders, so it can be upgraded without changing the app modules
 that consume it.
 
 - Location: `~/Development/GaussianSplatRender`
-- Version: `0.6.0`
+- Version: `0.8.0`
 - The app project references it as the local package `../GaussianSplatRender`.
 
 Supported scene formats today:
@@ -22,7 +22,7 @@ the renderer loop.
 
 ## Mesh layer assets
 
-Generic environment mesh layers load from the versioned `GMSL` v1/v2 binary
+Generic environment mesh layers load from the versioned `GMSL` v1/v2/v3 binary
 (`.gmsl`, documented in [`docs/mesh-layer-format.md`](docs/mesh-layer-format.md)):
 
 ```swift
@@ -37,12 +37,22 @@ optional UV scroll), a relative-path texture table with wrap modes, and
 optional vertex-sway parameters. v2 adds a vertex normal + style weights and a
 112-byte stylized material record (`cel` three-tone ramp, `rim`, `alpha-test`
 cutout, deterministic vertex `wind`) selected automatically by the built-in
-stylized mesh shader; v1 layers keep their original unlit path. Malformed,
-truncated, unsupported-version or bad-reference inputs throw typed
-`GaussianSplatMeshLayerError` values. Texture paths are resolved relative to
-`textureBaseURL` with symlink resolution and root-containment validation;
-`.gmsl` files larger than `GaussianSplatMeshLayer.maximumFileSizeBytes`
-(512 MiB) are rejected before reading.
+stylized mesh shader; v1 layers keep their original unlit path. GMSL v3 keeps
+the v2 40-byte vertex layout and explicit per-material `kind`
+(`unlit`, `stylized`, `water`, `lawn`, `grass_ground`, `grass_blades`) with
+fixed per-kind parameter blocks: stylized reuses the 112-byte v2 style record,
+water carries the 320-byte v21 five-layer procedural lake block (14 RGBA
+palette entries plus radial wave, lakebed, cyan/blue-white glint and foam
+constants), legacy
+lawn keeps its 76-byte shell block, grass_ground adds a 16-byte RGBA wind-band
+tint, and grass_blades has a zero-byte block (untextured vertex-color blade
+carpet with baked blade height/style bytes). Malformed, truncated,
+unsupported-version or
+bad-reference inputs throw typed `GaussianSplatMeshLayerError` values. Texture
+paths are resolved relative to `textureBaseURL` with symlink resolution and
+root-containment validation; `.gmsl` files larger than
+`GaussianSplatMeshLayer.maximumFileSizeBytes` (512 MiB) are rejected before
+reading.
 
 ### Staged mesh rendering
 
@@ -105,10 +115,40 @@ try session.setMeshLayers([foregroundLayer, backgroundLayer, emissiveProp])
   (`GaussianSplatRenderConfiguration.meshStyle.lightDirection`, scene-local
   unit vector toward the light), per-vertex spherical/weighted normals, rim
   light, alpha-test discard (no blending; mutually exclusive with alpha/
-  additive), and low-amplitude vertex wind gated by Mesh animation time. RGB
-  above `1.0` linear is passed through untouched for HDR emissive elements
-  into HDR targets (`RGBA16Float` on device; simulator's native LDR color
-  format clamps as expected).
+  additive), and low-amplitude vertex wind gated by Mesh animation time.
+  GMSL v3 materials dispatch explicitly per material on `material.kind`:
+  `unlit` uses the base unlit pipeline (`meshLayerVertex`/`meshLayerFragment`),
+  `stylized` uses the stylized shader, `water` uses the opaque built-in v21
+  water shader (pure procedural, view-independent: radial concentric ripples
+  around `origin` in render/world space (same space as shaded `worldPosition`;
+  the Hero-aligned viewport is local XZ `(0, 0)`) spread outward with
+  `r - speed*t`, angular irregularity `sin(3*theta+0.7)`, and near-to-far
+  `rippleFade` 14...48 m into a calm 0.40 baseline; `shoreT` from vertex alpha
+  drives a five-stop L1 depth gradient, static L1b lakebed mottle, L2 additive
+  crest lines, static L4 cyan/blue-white glints mixed twice around L5
+  shore/crest foam, fragment discard where `shoreT > alphaCutoff`, wave
+  constant defaults `K=10.5`, `CURV=0.70`, `SPEED=0.3590392`; no texture,
+  scene-depth binding, Fresnel, planar reflection or vertex waves), `lawn`
+  keeps the legacy
+  shell-lawn shader (`shellCount` instanced shells extruded along vertex
+  normals by `shellHeight * (instanceID + 1) / shellCount`, same tileable RGBA
+  grass texture with alpha-test cutout, `rootColor -> tipColor` gradient,
+  density falloff toward the top shell, and gated Mesh-time wind whose weight
+  rises with shell height and is exactly the rest pose at `t = 0`),
+  `grass_ground` uses the textured wind-band shader (texture * wind-band
+  `mix(1, bandColor.rgb, band)` * material color, `phase = 1.3 * dot(world.xz,
+  W) - t * 1.2566371`, FBM gust modulation, gated Mesh time), and
+  `grass_blades` uses the untextured opaque vertex-color blade shader
+  (vertex style `x` carries blade height in metres, style `y` wind weight
+  `0 = 1.0`; vertex wind `phase = 2.6 * dot(restWorld.xz, W) - 0.8π・t`,
+  `wave = sin(phase) + 0.30 * sin(2.3 * phase + 1.7)`, unclamped
+  `bend = (wave + 1) / 2`, offset along `W = (bend(t) - bend(0)) * 7.0 *
+  height * 0.055 * weight` so `t = 0` is the authored rest pose; fragment
+  multiplies vertex color by world-space FBM shading at scale 9 and material
+  color). RGB above
+  `1.0` linear is passed through untouched for HDR emissive elements into HDR
+  targets (`RGBA16Float` on device; simulator's native LDR color format clamps
+  as expected).
 - **Animation:** only configured parameters animate. Per-material
   `uvScrollVelocity` offsets UVs by `velocity * frameTime`; layer
   `vertexSway` offsets local XZ by
@@ -120,10 +160,12 @@ try session.setMeshLayers([foregroundLayer, backgroundLayer, emissiveProp])
   configuration snapshot every frame, so live
   `session.updateConfiguration { $0.meshAnimation.isEnabled = false }` works.
   When disabled, every Mesh layer receives a frozen animation time of `0`
-  (UV scroll stops, v1 vertex sway evaluates its static `t = 0` pose, v2 wind
-  returns to its authored rest pose and an emissive pulse freezes at its
-  phase). Splats, effects, post-processing and HUD keep their own animation
-  time and are unaffected.
+  (UV scroll stops, v1 vertex sway evaluates its static `t = 0` pose, v2/v3
+  stylized wind returns to its authored rest pose, v3 water ripples hold the
+  static `t = 0` authored pose, v3 grass_ground bands, grass_blades wind and
+  shell-lawn wind rest, and an emissive pulse freezes at its phase). Splats,
+  effects, post-processing and HUD keep their own animation time and are
+  unaffected.
 - **Emissive pulse:** optional per-registration
   `GaussianSplatMeshEmissivePulse` applies only to materials carrying the
   `.emissive` flag. Linear RGB is multiplied by
@@ -276,7 +318,7 @@ standard deviation `1.5...2.8284271`, render quality `0.3...1.0`, fixed
 interior eye height `0...5`. `meshAnimation` defaults to enabled; disable it
 to freeze Mesh-layer animation at time `0`. `meshStyle`
 (`GaussianSplatMeshStyleConfiguration`) holds the validated scene-local key
-light direction for GMSL v2 stylized materials; non-finite/zero vectors fall
+light direction for GMSL v2/v3 stylized materials; non-finite/zero vectors fall
 back to the default cool key direction.
 
 The package does **not** read `CommandLine.arguments`. App launch/debug flags
@@ -486,10 +528,20 @@ against their Metal layout at resource creation (`SplatGPU` 36 bytes,
 `ChunkedSplatIndex` 8 bytes, `GPUChunkInfo` 32 bytes). Legacy GMSL v1 Mesh GPU
 structs are validated the same way: vertex 48 bytes, per-eye uniforms 96 bytes
 (array 192 bytes) and material uniforms 48 bytes (`color`, `uvScroll`,
-`emissivePulse`). GMSL v2 stylized Mesh structs add an 80-byte vertex, 176-byte
-per-eye uniforms (array 352 bytes; model/world matrices, camera world, light
-direction and gated time) and 176-byte style material uniform (`color`,
-`uvScroll`, `emissivePulse`, flags, cel thresholds/colours, rim, wind).
+`emissivePulse`). GMSL v2/v3 stylized Mesh structs add an 80-byte vertex (the
+v3 40-byte record uses the same GPU layout), 176-byte per-eye uniforms (array
+352 bytes; model/world matrices, camera world, light direction and gated time),
+and 176-byte style material uniform (`color`, `uvScroll`, `emissivePulse`,
+flags, cel thresholds/colours, rim, wind). GMSL v3 water adds a 368-byte v21
+water material uniform (`color`, `uvScroll`, `emissivePulse`, `params0..5`,
+five L1 color stops, two lakebed colors, five crest colors, `goldColor` and
+`foamColor`); v3 `grass_ground` adds a 64-byte uniform (band color plus
+stylized fields), v3 `grass_blades` uses a 48-byte uniform, and v3 lawn adds a
+128-byte lawn material uniform (`color`, `uvScroll`, `emissivePulse`, shell
+params, root/tip colors, tile scale/wind weight and wind params) and draws each
+lawn submesh with `instanceCount = shellCount` for shell extrusion. All Mesh
+shaders select per-eye uniforms with `[[amplification_id]]` and never emit
+render-target/viewport indices.
 
 ## Performance and adaptive quality
 
@@ -543,9 +595,10 @@ xcodebuild -project ../VisionSplatAR/VisionSplatAR.xcodeproj \
 ```
 
 Tests cover radix sorting (serial and parallel), placement bounds/solver,
-RAD codec primitives and path-escape rejection, GMSL mesh-layer decoding and
-validation, mesh stage composition/validation and GPU layout strides, quality
-governor behavior and public configuration/post validation.
+RAD codec primitives and path-escape rejection, GMSL v1/v2/v3 mesh-layer
+decoding and validation, mesh stage composition/validation and GPU layout
+strides (including v3 water/lawn uniforms and shader source constraints),
+quality governor behavior and public configuration/post validation.
 
 ## Adding it to another target
 
@@ -568,7 +621,7 @@ with `package`-level visibility and is not required in app imports.
 - Keep `GaussianSplatScene`, `GaussianSplatRenderConfiguration`,
   `GaussianSplatSession` (`load`/`apply`/`updateConfiguration`/`setEffects`),
   `GaussianSplatCompositorContent`, `GaussianSplatEffect` and
-  `GaussianSplatViewerModel` source-compatible within the 0.6 API line.
+  `GaussianSplatViewerModel` source-compatible within the 0.8 API line.
 - Renderer internals (RAD/PLY decoders, streamer, sort, placement solver,
   encoder, shaders) can change freely behind those types.
 - The current verified device behavior is the constant-depth-proxy baseline;
