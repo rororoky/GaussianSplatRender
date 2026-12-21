@@ -194,6 +194,7 @@ public enum GaussianSplatMeshMaterialKind: UInt8, CaseIterable, Sendable, Equata
     case lawn = 3
     case grassGround = 4
     case grassBlades = 5
+    case waterSurface = 6
 }
 
 /// GMSL v3 opaque water material parameters (v21 five-layer procedural lake).
@@ -335,6 +336,455 @@ public struct GaussianSplatMeshGrassGroundParameters: Sendable, Equatable {
     }
 }
 
+/// One GMSL v3 `water_surface` geometry (Gerstner) wave: wave number, XZ
+/// propagation direction in aligned render space (the 22° shared wind frame
+/// or any authored direction), angular frequency, amplitude in metres and
+/// initial phase. Inactive slots are zero; a slot with `amplitude > 0` must
+/// carry `k > 0` and a non-zero finite direction.
+public struct GaussianSplatMeshWaterSurfaceWave: Sendable, Equatable {
+    /// Wave number in radians per metre (>= 0; > 0 for active waves).
+    public var k: Float
+    /// XZ propagation direction in aligned render space (non-zero finite for
+    /// active waves; exporters write unit vectors).
+    public var direction: SIMD2<Float>
+    /// Angular frequency in radians per second. `2π·n/5` (integer n) keeps the
+    /// 5-second loop seamless.
+    public var omega: Float
+    /// Vertical/horizontal Gerstner amplitude in metres (>= 0).
+    public var amplitude: Float
+    /// Initial phase in radians.
+    public var phase0: Float
+
+    public init(
+        k: Float = 0,
+        direction: SIMD2<Float> = .zero,
+        omega: Float = 0,
+        amplitude: Float = 0,
+        phase0: Float = 0
+    ) {
+        self.k = k
+        self.direction = direction
+        self.omega = omega
+        self.amplitude = amplitude
+        self.phase0 = phase0
+    }
+}
+
+/// One GMSL v3 `water_surface` ripple (fragment) wave: the geometry wave
+/// fields plus the phase-noise weight (0...1) and crest-line weight (0...1)
+/// used by the ripple height, analytic gradient and line fields.
+public struct GaussianSplatMeshWaterSurfaceRippleWave: Sendable, Equatable {
+    /// Wave number in radians per metre (>= 0; > 0 for active waves).
+    public var k: Float
+    /// XZ propagation direction in aligned render space.
+    public var direction: SIMD2<Float>
+    /// Angular frequency in radians per second (`2π·n/5`, integer n).
+    public var omega: Float
+    /// Relative ripple amplitude weight (>= 0).
+    public var amplitude: Float
+    /// Initial phase in radians.
+    public var phase0: Float
+    /// 0...1 weight of the B-channel phase noise added to this wave's phase.
+    public var phaseNoiseWeight: Float
+    /// 0...1 weight of this wave in the crest-line field `lineH`.
+    public var lineWeight: Float
+
+    public init(
+        k: Float = 0,
+        direction: SIMD2<Float> = .zero,
+        omega: Float = 0,
+        amplitude: Float = 0,
+        phase0: Float = 0,
+        phaseNoiseWeight: Float = 0,
+        lineWeight: Float = 0
+    ) {
+        self.k = k
+        self.direction = direction
+        self.omega = omega
+        self.amplitude = amplitude
+        self.phase0 = phase0
+        self.phaseNoiseWeight = phaseNoiseWeight
+        self.lineWeight = lineWeight
+    }
+}
+
+/// GMSL v3 `water_surface` parameters (kind = 6, opaque, requires exactly one
+/// base texture — the tileable RGBA noise texture).
+///
+/// The dedicated `meshLayerWaterVertex`/`meshLayerWaterSurfaceFragment` shader
+/// pair displaces the surface with 5 Gerstner geometry waves on aligned
+/// render-space XZ (shore-faded to zero at the waterline, `y = 0` centred, no
+/// ground bias) and shades 6 ripple waves, domain warp, phase noise, caustic
+/// contour lines, crest glow/lines, Schlick Fresnel, shore/crest foam and
+/// waveH-gated glints — every procedural field sampled at the undisplaced
+/// rest XZ through the single RGBA noise texture (R/G warp vector, B phase
+/// noise, A broad/break noise) with circular `2π·t/5` drifts. All motion uses
+/// gated Mesh time (`t = 0` is the authored static wave frame); the distance
+/// LOD fade (`lodStart`/`lodEnd`) calms crest glow, lines, caustic, crest
+/// foam and glints far away. Decoded values are strictly validated against
+/// the shared 880-byte block layout (see docs/mesh-layer-format.md): floats
+/// finite, `alphaCutoff` in (0, 1], range pairs `low < high`, factors and
+/// weights in 0...1, noise scales and caustic widths > 0, drift radii,
+/// amplitudes, `caustic2Weight`, `warpStrength`, `phaseNoiseGain` and
+/// `bedWobble` >= 0, `causticMax > 0`, reserved scalar slots zero bits, and
+/// RGB color channels >= 0.
+public struct GaussianSplatMeshWaterSurfaceParameters: Sendable, Equatable {
+    /// Five geometry Gerstner wave slots (inactive slots zero).
+    public var geometryWaves: [GaussianSplatMeshWaterSurfaceWave]
+    /// Six ripple wave slots (inactive slots zero).
+    public var rippleWaves: [GaussianSplatMeshWaterSurfaceRippleWave]
+    /// Discard fragments with `shoreT > alphaCutoff` (in (0, 1]).
+    public var alphaCutoff: Float
+    /// Shore fade smoothstep start on `shoreT` (0 = lake centre); waves decay
+    /// to zero displacement between `shoreFadeStart` and `shoreFadeEnd`
+    /// (`shoreFadeStart < shoreFadeEnd`).
+    public var shoreFadeStart: Float
+    public var shoreFadeEnd: Float
+    /// Domain-warp offset magnitude in metres (>= 0).
+    public var warpStrength: Float
+    /// Phase-noise gain in radians applied to the B noise channel (>= 0).
+    public var phaseNoiseGain: Float
+    /// Noise-texture sampling scales (all > 0) for the warp/phase sample,
+    /// broad break noise, two caustic contour fields, lakebed mottle, glint
+    /// noise, crest-foam break noise and shore-foam noise.
+    public var noiseWarpScale: Float
+    public var noiseBroadScale: Float
+    public var noiseCaustic1Scale: Float
+    public var noiseCaustic2Scale: Float
+    public var noiseBedScale: Float
+    public var noiseGlintScale: Float
+    public var noiseCrestScale: Float
+    public var noiseShoreScale: Float
+    /// Circular `2π·t/5` drift radii in noise-UV units (all >= 0).
+    public var warpDriftRadius: Float
+    public var caustic1DriftRadius: Float
+    public var caustic2DriftRadius: Float
+    public var shoreDriftRadius: Float
+    public var crestDriftRadius: Float
+    /// Caustic contour ridge widths (both > 0).
+    public var caustic1Width: Float
+    public var caustic2Width: Float
+    /// Second caustic field weight (>= 0).
+    public var caustic2Weight: Float
+    /// Caustic mix strength (0...1).
+    public var causticStrength: Float
+    /// Caustic factor clamp (> 0).
+    public var causticMax: Float
+    /// Broad-noise patch gating pair for caustic visibility (`low < high`).
+    public var causticPatchLow: Float
+    public var causticPatchHigh: Float
+    /// Soft crest-line smoothstep pair and mix factor (0...1).
+    public var softLineLow: Float
+    public var softLineHigh: Float
+    public var softLineFactor: Float
+    /// Sharp crest-line smoothstep pair and mix factor (0...1).
+    public var sharpLineLow: Float
+    public var sharpLineHigh: Float
+    public var sharpLineFactor: Float
+    /// Sharp-line break blend: base plus gain scaled by a broad-noise
+    /// smoothstep (both 0...1; break pair `low < high`).
+    public var lineBreakBase: Float
+    public var lineBreakGain: Float
+    public var lineBreakLow: Float
+    public var lineBreakHigh: Float
+    /// Crest glow smoothstep pair on `waveH` and mix factor (0...1).
+    public var crestGlowLow: Float
+    public var crestGlowHigh: Float
+    public var crestGlowFactor: Float
+    /// Shade-band weights (0...1) on ripple height `hN`, geometry `waveH`
+    /// and broad noise, plus the additive crest ramp factor (0...1).
+    public var shadeHnWeight: Float
+    public var shadeWaveHWeight: Float
+    public var shadeNoiseWeight: Float
+    public var shadeAddFactor: Float
+    /// Lakebed mottle visible `shoreT` range (`low < high`), mix strength
+    /// (0...1) and ripple-gradient refraction wobble coefficient (>= 0).
+    public var lakebedLow: Float
+    public var lakebedHigh: Float
+    public var lakebedStrength: Float
+    public var bedWobble: Float
+    /// Shore foam ramp pair (`low < high`) and the noise offset added to
+    /// `shoreT` before the ramp (finite).
+    public var shoreFoamLow: Float
+    public var shoreFoamHigh: Float
+    public var shoreFoamNoiseOffset: Float
+    /// Crest foam smoothstep pair on `waveH` and the break-noise gate pair
+    /// (both pairs `low < high`).
+    public var crestFoamLow: Float
+    public var crestFoamHigh: Float
+    public var crestFoamBreakLow: Float
+    public var crestFoamBreakHigh: Float
+    /// Foam mix weight (0...1).
+    public var foamMix: Float
+    /// Glint noise map-range pair and `waveH` smoothstep gate (pairs
+    /// `low < high`).
+    public var glintNoiseLow: Float
+    public var glintNoiseHigh: Float
+    public var glintWaveLow: Float
+    public var glintWaveHigh: Float
+    /// Schlick Fresnel reflectance at normal incidence (0...1).
+    public var fresnelF0: Float
+    /// Fresnel stylized mapping pair and mix weight (pair `low < high`,
+    /// weight 0...1; 0 disables the view-dependent sky gloss entirely).
+    public var fresnelMapLow: Float
+    public var fresnelMapHigh: Float
+    public var fresnelWeight: Float
+    /// Distance LOD fade pair in metres on aligned render-space XZ
+    /// (`lodStart < lodEnd`); crest glow, soft/sharp lines, caustic, crest
+    /// foam and glints fade out beyond it.
+    public var lodStart: Float
+    public var lodEnd: Float
+    /// Linear RGB shoreT depth gradient stops (5, deep water to shore).
+    public var l1Colors: [SIMD3<Float>]
+    /// Linear RGB lakebed mottle stop pair.
+    public var lakebedColors: [SIMD3<Float>]
+    /// Linear RGB shade-band crest ramp stops (5).
+    public var crestColors: [SIMD3<Float>]
+    /// Linear RGB glint (cyan/blue-white sparkle) color.
+    public var glintColor: SIMD3<Float>
+    /// Linear RGB foam color.
+    public var foamColor: SIMD3<Float>
+    /// Linear RGB crest glow color.
+    public var crestGlowColor: SIMD3<Float>
+    /// Linear RGB soft crest-line color.
+    public var softLineColor: SIMD3<Float>
+    /// Linear RGB sharp crest-line color.
+    public var sharpLineColor: SIMD3<Float>
+    /// Linear RGB caustic contour-line color.
+    public var causticLineColor: SIMD3<Float>
+    /// Linear RGB Fresnel sky reflection color.
+    public var fresnelSkyColor: SIMD3<Float>
+
+    public init(
+        geometryWaves: [GaussianSplatMeshWaterSurfaceWave] = [
+            GaussianSplatMeshWaterSurfaceWave(
+                k: 0.85,
+                direction: SIMD2(0.9271839, 0.3746066),
+                omega: 2.5132742,
+                amplitude: 0.18,
+                phase0: 0.4
+            ),
+            GaussianSplatMeshWaterSurfaceWave(
+                k: 1.30,
+                direction: SIMD2(-0.3746066, 0.9271839),
+                omega: 3.7699112,
+                amplitude: 0.09,
+                phase0: 2.1
+            ),
+            GaussianSplatMeshWaterSurfaceWave(
+                k: 2.10,
+                direction: SIMD2(0.9271839, 0.3746066),
+                omega: 5.0265482,
+                amplitude: 0.05,
+                phase0: 4.4
+            ),
+            GaussianSplatMeshWaterSurfaceWave(),
+            GaussianSplatMeshWaterSurfaceWave(),
+        ],
+        rippleWaves: [GaussianSplatMeshWaterSurfaceRippleWave] = [
+            GaussianSplatMeshWaterSurfaceRippleWave(
+                k: 3.1,
+                direction: SIMD2(1.0, 0.15),
+                omega: 6.2831853,
+                amplitude: 1.0,
+                phase0: 0.7,
+                phaseNoiseWeight: 0.8,
+                lineWeight: 0.9
+            ),
+            GaussianSplatMeshWaterSurfaceRippleWave(
+                k: 5.2,
+                direction: SIMD2(-0.45, 0.89),
+                omega: 8.7964594,
+                amplitude: 0.7,
+                phase0: 2.9,
+                phaseNoiseWeight: 0.5,
+                lineWeight: 0.6
+            ),
+            GaussianSplatMeshWaterSurfaceRippleWave(
+                k: 7.7,
+                direction: SIMD2(0.62, -0.78),
+                omega: 11.3097336,
+                amplitude: 0.5,
+                phase0: 5.1,
+                phaseNoiseWeight: 0.3,
+                lineWeight: 0.4
+            ),
+            GaussianSplatMeshWaterSurfaceRippleWave(
+                k: 11.3,
+                direction: SIMD2(0.10, 0.99),
+                omega: 13.8230077,
+                amplitude: 0.35,
+                phase0: 1.3,
+                phaseNoiseWeight: 0.6,
+                lineWeight: 0.3
+            ),
+            GaussianSplatMeshWaterSurfaceRippleWave(),
+            GaussianSplatMeshWaterSurfaceRippleWave(),
+        ],
+        alphaCutoff: Float = 0.9925,
+        shoreFadeStart: Float = 0.90,
+        shoreFadeEnd: Float = 0.992,
+        warpStrength: Float = 0.38,
+        phaseNoiseGain: Float = 1.25,
+        noiseWarpScale: Float = 0.045,
+        noiseBroadScale: Float = 0.028,
+        noiseCaustic1Scale: Float = 0.085,
+        noiseCaustic2Scale: Float = 0.155,
+        noiseBedScale: Float = 0.12,
+        noiseGlintScale: Float = 0.26,
+        noiseCrestScale: Float = 0.19,
+        noiseShoreScale: Float = 0.09,
+        warpDriftRadius: Float = 0.16,
+        caustic1DriftRadius: Float = 0.11,
+        caustic2DriftRadius: Float = 0.23,
+        shoreDriftRadius: Float = 0.19,
+        crestDriftRadius: Float = 0.27,
+        caustic1Width: Float = 0.055,
+        caustic2Width: Float = 0.075,
+        caustic2Weight: Float = 0.65,
+        causticStrength: Float = 0.55,
+        causticMax: Float = 0.42,
+        causticPatchLow: Float = 0.32,
+        causticPatchHigh: Float = 0.72,
+        softLineLow: Float = 0.34,
+        softLineHigh: Float = 0.62,
+        softLineFactor: Float = 0.36,
+        sharpLineLow: Float = 0.55,
+        sharpLineHigh: Float = 0.81,
+        sharpLineFactor: Float = 0.52,
+        lineBreakBase: Float = 0.45,
+        lineBreakGain: Float = 0.55,
+        lineBreakLow: Float = 0.35,
+        lineBreakHigh: Float = 0.78,
+        crestGlowLow: Float = 0.36,
+        crestGlowHigh: Float = 0.76,
+        crestGlowFactor: Float = 0.30,
+        shadeHnWeight: Float = 0.34,
+        shadeWaveHWeight: Float = 0.38,
+        shadeNoiseWeight: Float = 0.28,
+        shadeAddFactor: Float = 0.50,
+        lakebedLow: Float = 0.52,
+        lakebedHigh: Float = 0.98,
+        lakebedStrength: Float = 0.42,
+        bedWobble: Float = 0.08,
+        shoreFoamLow: Float = 0.90,
+        shoreFoamHigh: Float = 0.985,
+        shoreFoamNoiseOffset: Float = 0.035,
+        crestFoamLow: Float = 0.72,
+        crestFoamHigh: Float = 0.94,
+        crestFoamBreakLow: Float = 0.33,
+        crestFoamBreakHigh: Float = 0.73,
+        foamMix: Float = 0.50,
+        glintNoiseLow: Float = 0.60,
+        glintNoiseHigh: Float = 0.82,
+        glintWaveLow: Float = 0.42,
+        glintWaveHigh: Float = 0.78,
+        fresnelF0: Float = 0.02,
+        fresnelMapLow: Float = 0.25,
+        fresnelMapHigh: Float = 0.90,
+        fresnelWeight: Float = 0.13,
+        lodStart: Float = 14.0,
+        lodEnd: Float = 48.0,
+        l1Colors: [SIMD3<Float>] = [
+            SIMD3(0.020, 0.075, 0.170), SIMD3(0.042, 0.210, 0.330),
+            SIMD3(0.090, 0.395, 0.480), SIMD3(0.240, 0.700, 0.690),
+            SIMD3(0.390, 0.860, 0.830),
+        ],
+        lakebedColors: [SIMD3<Float>] = [
+            SIMD3(0.09, 0.31, 0.26), SIMD3(0.30, 0.65, 0.52),
+        ],
+        crestColors: [SIMD3<Float>] = [
+            SIMD3(0.0, 0.0, 0.0), SIMD3(0.008, 0.026, 0.028),
+            SIMD3(0.045, 0.125, 0.115), SIMD3(0.105, 0.245, 0.215),
+            SIMD3(0.165, 0.335, 0.290),
+        ],
+        glintColor: SIMD3<Float> = SIMD3(0.62, 0.90, 1.0),
+        foamColor: SIMD3<Float> = SIMD3(0.88, 0.97, 0.96),
+        crestGlowColor: SIMD3<Float> = SIMD3(0.30, 0.62, 0.66),
+        softLineColor: SIMD3<Float> = SIMD3(0.36, 0.74, 0.78),
+        sharpLineColor: SIMD3<Float> = SIMD3(0.55, 0.95, 0.98),
+        causticLineColor: SIMD3<Float> = SIMD3(0.42, 0.86, 0.90),
+        fresnelSkyColor: SIMD3<Float> = SIMD3(0.10, 0.16, 0.24)
+    ) {
+        self.geometryWaves = geometryWaves
+        self.rippleWaves = rippleWaves
+        self.alphaCutoff = alphaCutoff
+        self.shoreFadeStart = shoreFadeStart
+        self.shoreFadeEnd = shoreFadeEnd
+        self.warpStrength = warpStrength
+        self.phaseNoiseGain = phaseNoiseGain
+        self.noiseWarpScale = noiseWarpScale
+        self.noiseBroadScale = noiseBroadScale
+        self.noiseCaustic1Scale = noiseCaustic1Scale
+        self.noiseCaustic2Scale = noiseCaustic2Scale
+        self.noiseBedScale = noiseBedScale
+        self.noiseGlintScale = noiseGlintScale
+        self.noiseCrestScale = noiseCrestScale
+        self.noiseShoreScale = noiseShoreScale
+        self.warpDriftRadius = warpDriftRadius
+        self.caustic1DriftRadius = caustic1DriftRadius
+        self.caustic2DriftRadius = caustic2DriftRadius
+        self.shoreDriftRadius = shoreDriftRadius
+        self.crestDriftRadius = crestDriftRadius
+        self.caustic1Width = caustic1Width
+        self.caustic2Width = caustic2Width
+        self.caustic2Weight = caustic2Weight
+        self.causticStrength = causticStrength
+        self.causticMax = causticMax
+        self.causticPatchLow = causticPatchLow
+        self.causticPatchHigh = causticPatchHigh
+        self.softLineLow = softLineLow
+        self.softLineHigh = softLineHigh
+        self.softLineFactor = softLineFactor
+        self.sharpLineLow = sharpLineLow
+        self.sharpLineHigh = sharpLineHigh
+        self.sharpLineFactor = sharpLineFactor
+        self.lineBreakBase = lineBreakBase
+        self.lineBreakGain = lineBreakGain
+        self.lineBreakLow = lineBreakLow
+        self.lineBreakHigh = lineBreakHigh
+        self.crestGlowLow = crestGlowLow
+        self.crestGlowHigh = crestGlowHigh
+        self.crestGlowFactor = crestGlowFactor
+        self.shadeHnWeight = shadeHnWeight
+        self.shadeWaveHWeight = shadeWaveHWeight
+        self.shadeNoiseWeight = shadeNoiseWeight
+        self.shadeAddFactor = shadeAddFactor
+        self.lakebedLow = lakebedLow
+        self.lakebedHigh = lakebedHigh
+        self.lakebedStrength = lakebedStrength
+        self.bedWobble = bedWobble
+        self.shoreFoamLow = shoreFoamLow
+        self.shoreFoamHigh = shoreFoamHigh
+        self.shoreFoamNoiseOffset = shoreFoamNoiseOffset
+        self.crestFoamLow = crestFoamLow
+        self.crestFoamHigh = crestFoamHigh
+        self.crestFoamBreakLow = crestFoamBreakLow
+        self.crestFoamBreakHigh = crestFoamBreakHigh
+        self.foamMix = foamMix
+        self.glintNoiseLow = glintNoiseLow
+        self.glintNoiseHigh = glintNoiseHigh
+        self.glintWaveLow = glintWaveLow
+        self.glintWaveHigh = glintWaveHigh
+        self.fresnelF0 = fresnelF0
+        self.fresnelMapLow = fresnelMapLow
+        self.fresnelMapHigh = fresnelMapHigh
+        self.fresnelWeight = fresnelWeight
+        self.lodStart = lodStart
+        self.lodEnd = lodEnd
+        self.l1Colors = l1Colors
+        self.lakebedColors = lakebedColors
+        self.crestColors = crestColors
+        self.glintColor = glintColor
+        self.foamColor = foamColor
+        self.crestGlowColor = crestGlowColor
+        self.softLineColor = softLineColor
+        self.sharpLineColor = sharpLineColor
+        self.causticLineColor = causticLineColor
+        self.fresnelSkyColor = fresnelSkyColor
+    }
+}
+
 /// GMSL v3 GPU shell-lawn material parameters.
 ///
 /// The mesh is drawn once per shell (`shellCount` instances, 1...8). Each
@@ -421,6 +871,9 @@ public struct GaussianSplatMeshMaterial: Sendable, Equatable {
     public var lawn: GaussianSplatMeshLawnParameters?
     /// GMSL v3 grass_ground parameters; present only for `.grassGround` materials.
     public var grassGround: GaussianSplatMeshGrassGroundParameters?
+    /// GMSL v3 water_surface parameters; present only for `.waterSurface`
+    /// materials.
+    public var waterSurface: GaussianSplatMeshWaterSurfaceParameters?
 
     public init(
         flags: GaussianSplatMeshMaterialFlags = [],
@@ -431,7 +884,8 @@ public struct GaussianSplatMeshMaterial: Sendable, Equatable {
         kind: GaussianSplatMeshMaterialKind? = nil,
         water: GaussianSplatMeshWaterParameters? = nil,
         lawn: GaussianSplatMeshLawnParameters? = nil,
-        grassGround: GaussianSplatMeshGrassGroundParameters? = nil
+        grassGround: GaussianSplatMeshGrassGroundParameters? = nil,
+        waterSurface: GaussianSplatMeshWaterSurfaceParameters? = nil
     ) {
         self.flags = flags
         self.color = color
@@ -442,6 +896,7 @@ public struct GaussianSplatMeshMaterial: Sendable, Equatable {
         self.water = water
         self.lawn = lawn
         self.grassGround = grassGround
+        self.waterSurface = waterSurface
     }
 }
 
@@ -776,6 +1231,110 @@ public struct GaussianSplatMeshLayer: Sendable, Equatable {
             let grassGround = material.grassGround.map { value in
                 GaussianSplatMeshGrassGroundParameters(bandColor: value.bandColor)
             }
+            let waterSurface = material.waterSurface.map { value in
+                GaussianSplatMeshWaterSurfaceParameters(
+                    geometryWaves: value.geometryWaves.map {
+                        GaussianSplatMeshWaterSurfaceWave(
+                            k: $0.k,
+                            direction: SIMD2($0.dirX, $0.dirZ),
+                            omega: $0.omega,
+                            amplitude: $0.amplitude,
+                            phase0: $0.phase0
+                        )
+                    },
+                    rippleWaves: value.rippleWaves.map {
+                        GaussianSplatMeshWaterSurfaceRippleWave(
+                            k: $0.k,
+                            direction: SIMD2($0.dirX, $0.dirZ),
+                            omega: $0.omega,
+                            amplitude: $0.amplitude,
+                            phase0: $0.phase0,
+                            phaseNoiseWeight: $0.phaseNoiseWeight,
+                            lineWeight: $0.lineWeight
+                        )
+                    },
+                    alphaCutoff: value.alphaCutoff,
+                    shoreFadeStart: value.shoreFadeStart,
+                    shoreFadeEnd: value.shoreFadeEnd,
+                    warpStrength: value.warpStrength,
+                    phaseNoiseGain: value.phaseNoiseGain,
+                    noiseWarpScale: value.noiseWarpScale,
+                    noiseBroadScale: value.noiseBroadScale,
+                    noiseCaustic1Scale: value.noiseCaustic1Scale,
+                    noiseCaustic2Scale: value.noiseCaustic2Scale,
+                    noiseBedScale: value.noiseBedScale,
+                    noiseGlintScale: value.noiseGlintScale,
+                    noiseCrestScale: value.noiseCrestScale,
+                    noiseShoreScale: value.noiseShoreScale,
+                    warpDriftRadius: value.warpDriftRadius,
+                    caustic1DriftRadius: value.caustic1DriftRadius,
+                    caustic2DriftRadius: value.caustic2DriftRadius,
+                    shoreDriftRadius: value.shoreDriftRadius,
+                    crestDriftRadius: value.crestDriftRadius,
+                    caustic1Width: value.caustic1Width,
+                    caustic2Width: value.caustic2Width,
+                    caustic2Weight: value.caustic2Weight,
+                    causticStrength: value.causticStrength,
+                    causticMax: value.causticMax,
+                    causticPatchLow: value.causticPatchLow,
+                    causticPatchHigh: value.causticPatchHigh,
+                    softLineLow: value.softLineLow,
+                    softLineHigh: value.softLineHigh,
+                    softLineFactor: value.softLineFactor,
+                    sharpLineLow: value.sharpLineLow,
+                    sharpLineHigh: value.sharpLineHigh,
+                    sharpLineFactor: value.sharpLineFactor,
+                    lineBreakBase: value.lineBreakBase,
+                    lineBreakGain: value.lineBreakGain,
+                    lineBreakLow: value.lineBreakLow,
+                    lineBreakHigh: value.lineBreakHigh,
+                    crestGlowLow: value.crestGlowLow,
+                    crestGlowHigh: value.crestGlowHigh,
+                    crestGlowFactor: value.crestGlowFactor,
+                    shadeHnWeight: value.shadeHnWeight,
+                    shadeWaveHWeight: value.shadeWaveHWeight,
+                    shadeNoiseWeight: value.shadeNoiseWeight,
+                    shadeAddFactor: value.shadeAddFactor,
+                    lakebedLow: value.lakebedLow,
+                    lakebedHigh: value.lakebedHigh,
+                    lakebedStrength: value.lakebedStrength,
+                    bedWobble: value.bedWobble,
+                    shoreFoamLow: value.shoreFoamLow,
+                    shoreFoamHigh: value.shoreFoamHigh,
+                    shoreFoamNoiseOffset: value.shoreFoamNoiseOffset,
+                    crestFoamLow: value.crestFoamLow,
+                    crestFoamHigh: value.crestFoamHigh,
+                    crestFoamBreakLow: value.crestFoamBreakLow,
+                    crestFoamBreakHigh: value.crestFoamBreakHigh,
+                    foamMix: value.foamMix,
+                    glintNoiseLow: value.glintNoiseLow,
+                    glintNoiseHigh: value.glintNoiseHigh,
+                    glintWaveLow: value.glintWaveLow,
+                    glintWaveHigh: value.glintWaveHigh,
+                    fresnelF0: value.fresnelF0,
+                    fresnelMapLow: value.fresnelMapLow,
+                    fresnelMapHigh: value.fresnelMapHigh,
+                    fresnelWeight: value.fresnelWeight,
+                    lodStart: value.lodStart,
+                    lodEnd: value.lodEnd,
+                    l1Colors: [
+                        value.l1Color0, value.l1Color1, value.l1Color2,
+                        value.l1Color3, value.l1Color4,
+                    ],
+                    lakebedColors: [value.lakebedColor0, value.lakebedColor1],
+                    crestColors: [
+                        value.crestColor0, value.crestColor1, value.crestColor2,
+                        value.crestColor3, value.crestColor4,
+                    ],
+                    glintColor: value.glintColor,
+                    foamColor: value.foamColor,
+                    crestGlowColor: value.crestGlowColor,
+                    softLineColor: value.softLineColor,
+                    sharpLineColor: value.sharpLineColor,
+                    causticLineColor: value.causticLineColor,
+                    fresnelSkyColor: value.fresnelSkyColor
+                )
+            }
             return GaussianSplatMeshMaterial(
                 flags: GaussianSplatMeshMaterialFlags(rawValue: material.flags),
                 color: material.color,
@@ -785,7 +1344,8 @@ public struct GaussianSplatMeshLayer: Sendable, Equatable {
                 kind: kind,
                 water: water,
                 lawn: lawn,
-                grassGround: grassGround
+                grassGround: grassGround,
+                waterSurface: waterSurface
             )
         }
         self.textures = decoded.textures.map { texture in

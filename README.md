@@ -7,7 +7,7 @@ injection and shaders, so it can be upgraded without changing the app modules
 that consume it.
 
 - Location: `~/Development/GaussianSplatRender`
-- Version: `0.8.0`
+- Version: `0.9.0`
 - The app project references it as the local package `../GaussianSplatRender`.
 
 Supported scene formats today:
@@ -39,14 +39,18 @@ optional vertex-sway parameters. v2 adds a vertex normal + style weights and a
 cutout, deterministic vertex `wind`) selected automatically by the built-in
 stylized mesh shader; v1 layers keep their original unlit path. GMSL v3 keeps
 the v2 40-byte vertex layout and explicit per-material `kind`
-(`unlit`, `stylized`, `water`, `lawn`, `grass_ground`, `grass_blades`) with
+(`unlit`, `stylized`, `water`, `lawn`, `grass_ground`, `grass_blades`,
+`water_surface`) with
 fixed per-kind parameter blocks: stylized reuses the 112-byte v2 style record,
 water carries the 320-byte v21 five-layer procedural lake block (14 RGBA
 palette entries plus radial wave, lakebed, cyan/blue-white glint and foam
 constants), legacy
 lawn keeps its 76-byte shell block, grass_ground adds a 16-byte RGBA wind-band
-tint, and grass_blades has a zero-byte block (untextured vertex-color blade
-carpet with baked blade height/style bytes). Malformed, truncated,
+tint, grass_blades has a zero-byte block (untextured vertex-color blade
+carpet with baked blade height/style bytes), and water_surface carries the
+880-byte v22 animated-lake block (5 Gerstner geometry waves, 6 ripple waves,
+64 named scalars, 19 linear RGB colors) with a required single base texture —
+the tileable RGBA noise texture. Malformed, truncated,
 unsupported-version or
 bad-reference inputs throw typed `GaussianSplatMeshLayerError` values. Texture
 paths are resolved relative to `textureBaseURL` with symlink resolution and
@@ -145,7 +149,23 @@ try session.setMeshLayers([foregroundLayer, backgroundLayer, emissiveProp])
   `bend = (wave + 1) / 2`, offset along `W = (bend(t) - bend(0)) * 7.0 *
   height * 0.055 * weight` so `t = 0` is the authored rest pose; fragment
   multiplies vertex color by world-space FBM shading at scale 9 and material
-  color). RGB above
+  color), and `water_surface` uses the dedicated
+  `meshLayerWaterVertex`/`meshLayerWaterSurfaceFragment` pair (opaque, one
+  required tileable RGBA noise texture, no UV scroll): the vertex stage sums
+  5 shore-faded Gerstner geometry waves on aligned render-space XZ (phases
+  `k*dot(restWorld.xz, D) - omega*t + phase0`, vertical and horizontal
+  displacement centred on `y = 0` with no ground bias, analytic world-Y-up
+  normal and normalized `waveH`) and the fragment stage evaluates every
+  procedural field on the undisplaced rest XZ — 6 ripple waves with domain
+  warp, B-channel phase noise and crest-line fields, the L1 depth gradient,
+  gradient-wobbled lakebed mottle, shade bands, crest glow, soft/sharp crest
+  lines, two drifted caustic contour fields, Schlick Fresnel toward
+  `fresnelSkyColor` (before foam/glint, weight 0 disables), shore and crest
+  foam, and a single waveH-gated glint — sampling the noise texture (R/G warp
+  vector, B phase noise, A broad/break noise) at per-field scales with
+  circular `2πt/5` drifts; `shoreT > alphaCutoff` discards, and crest
+  glow/lines/caustic/crest foam/glint fade out over the `lodStart..lodEnd`
+  distance envelope. RGB above
   `1.0` linear is passed through untouched for HDR emissive elements into HDR
   targets (`RGBA16Float` on device; simulator's native LDR color format clamps
   as expected).
@@ -162,7 +182,9 @@ try session.setMeshLayers([foregroundLayer, backgroundLayer, emissiveProp])
   When disabled, every Mesh layer receives a frozen animation time of `0`
   (UV scroll stops, v1 vertex sway evaluates its static `t = 0` pose, v2/v3
   stylized wind returns to its authored rest pose, v3 water ripples hold the
-  static `t = 0` authored pose, v3 grass_ground bands, grass_blades wind and
+  static `t = 0` authored pose, v3 water_surface Gerstner waves, ripple phases
+  and circular noise drifts freeze on the authored `t = 0` wave frame, v3
+  grass_ground bands, grass_blades wind and
   shell-lawn wind rest, and an emissive pulse freezes at its phase). Splats,
   effects, post-processing and HUD keep their own animation time and are
   unaffected.
@@ -535,7 +557,10 @@ and 176-byte style material uniform (`color`, `uvScroll`, `emissivePulse`,
 flags, cel thresholds/colours, rim, wind). GMSL v3 water adds a 368-byte v21
 water material uniform (`color`, `uvScroll`, `emissivePulse`, `params0..5`,
 five L1 color stops, two lakebed colors, five crest colors, `goldColor` and
-`foamColor`); v3 `grass_ground` adds a 64-byte uniform (band color plus
+`foamColor`); v3 `water_surface` adds a 960-byte uniform (the 3 base fields,
+each of the 5 Gerstner waves and 6 ripple waves as two `float4`, the 64 block
+scalars packed in order into `scalars0..15`, and the 19 palette colors);
+v3 `grass_ground` adds a 64-byte uniform (band color plus
 stylized fields), v3 `grass_blades` uses a 48-byte uniform, and v3 lawn adds a
 128-byte lawn material uniform (`color`, `uvScroll`, `emissivePulse`, shell
 params, root/tip colors, tile scale/wind weight and wind params) and draws each
@@ -621,7 +646,7 @@ with `package`-level visibility and is not required in app imports.
 - Keep `GaussianSplatScene`, `GaussianSplatRenderConfiguration`,
   `GaussianSplatSession` (`load`/`apply`/`updateConfiguration`/`setEffects`),
   `GaussianSplatCompositorContent`, `GaussianSplatEffect` and
-  `GaussianSplatViewerModel` source-compatible within the 0.8 API line.
+  `GaussianSplatViewerModel` source-compatible within the 0.9 API line.
 - Renderer internals (RAD/PLY decoders, streamer, sort, placement solver,
   encoder, shaders) can change freely behind those types.
 - The current verified device behavior is the constant-depth-proxy baseline;
