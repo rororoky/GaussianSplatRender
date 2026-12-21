@@ -199,12 +199,16 @@ public enum GaussianSplatMeshMaterialKind: UInt8, CaseIterable, Sendable, Equata
 /// GMSL v3 opaque water material parameters (v21 five-layer procedural lake).
 ///
 /// The built-in water shader is pure procedural and view-independent: it
-/// treats runtime world XZ minus `origin` as polar coordinates `(r, theta)`
-/// around the viewport/wearer radial centre, advances the ripple phase outward
-/// by `speed * t` (gated Mesh time; `t = 0` is the authored static frame),
-/// modulates the wavefront with angular `sin(3*theta + 0.7)`, and fades
-/// ripples/crests/glints near-to-far (`rippleFade` 14...48 m) into a calm
-/// baseline so distant water stays calm. It blends a five-stop deep-to-shore
+/// treats render/world XZ (the shaded `worldPosition`, after `worldModel` and
+/// layer alignment) minus `origin` as polar coordinates `(r, theta)` around
+/// the radial centre. `origin` must be expressed in that same aligned space:
+/// for the Hero-aligned progressive scene the viewport/wearer sits at local
+/// surface XZ `(0, 0)` (not the unaligned runtime camera XZ `(0, -41)`).
+/// The phase `K * (r - speed * t)` advances radii outward from `origin` over
+/// gated Mesh time (`t = 0` is the authored static frame), modulated by
+/// angular `sin(3*theta + 0.7)`; ripples/crests/glints fade near-to-far
+/// (`rippleFade` 14...48 m) into a calm baseline so distant water stays calm.
+/// It blends a five-stop deep-to-shore
 /// gradient driven by vertex color alpha (`shoreT`), overlays a static lakebed
 /// mottle, additive crest lines, static cyan/blue-white glints (stored in the
 /// compatible `goldColor` field) mixed twice around semi-transparent foam, and
@@ -217,8 +221,10 @@ public struct GaussianSplatMeshWaterParameters: Sendable, Equatable {
     public var curv: Float
     /// Outward radial phase speed in metres per second (>= 0).
     public var speed: Float
-    /// Radial ripple centre (viewport/Hero camera runtime world XZ) subtracted
-    /// from runtime world XZ before computing polar coordinates.
+    /// Radial ripple centre in the same render/world XZ space as shaded
+    /// `worldPosition` (after layer alignment). For the Hero-aligned
+    /// progressive scene the viewport sits at local XZ `(0, 0)`; radii grow
+    /// outward from this point as `K * (r - speed * t)`.
     public var origin: SIMD2<Float>
     /// Shore foam ramp threshold pair (0 <= low < high <= 1).
     public var shoreFoam: SIMD2<Float>

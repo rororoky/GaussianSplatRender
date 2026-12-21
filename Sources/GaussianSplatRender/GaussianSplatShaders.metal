@@ -807,12 +807,15 @@ static float3 meshEaseRamp5(
 // five-layer lake: L1 shoreT depth gradient, L1b static lakebed mottle,
 // L2 additive crest lines, L4 cyan/blue-white glints, L5 shore/crest foam,
 // and an opaque/discard cut at shoreT > alphaCutoff. Ripples radiate as
-// concentric polar rings around the viewport centre (`origin`, the Hero
-// camera runtime XZ), moving outward along radius r with cylindrical wave
-// noise; a near-to-far ripple fade calms the lake before the island/far
-// shore so distant moire is suppressed. Gated Mesh time keeps t = 0 as the
-// authored static frame. No texture, scene depth, Fresnel or planar
-// reflection is used.
+// concentric polar rings around `origin`, expressed in the same render-space
+// XZ as `worldPosition` (after `worldModel`/layer alignment). In the
+// Hero-aligned progressive scene the viewport/wearer sits at local surface
+// XZ (0, 0); do not store its unaligned runtime camera XZ there. The phase
+// `K * (r - speed * t)` makes radii grow outward from `origin` over time
+// with cylindrical wave noise; a near-to-far ripple fade calms the lake
+// before the island/far shore so distant moire is suppressed. Gated Mesh
+// time keeps t = 0 as the authored static frame. No texture, scene depth,
+// Fresnel or planar reflection is used.
 
 struct MeshWaterMaterialUniforms {
     float4 color;         // linear RGBA multiplier
@@ -844,8 +847,10 @@ fragment float4 meshLayerWaterFragment(
     MeshStylizedVaryings in [[stage_in]],
     constant MeshWaterMaterialUniforms &material [[buffer(0)]]
 ) {
-    // Runtime world XZ minus the radial origin (viewport / Hero camera XZ):
-    // ripples spread outward from the wearer toward the island and far shore.
+    // Render/world XZ minus the radial origin, both in the same space as
+    // in.worldPosition after layer alignment; the Hero-aligned viewport sits
+    // at local XZ (0, 0). Phase K * (r - speed * t) makes radii grow outward
+    // from the origin (shore/near viewport toward the island/far shore).
     float2 origin = float2(material.params0.w, material.params1.x);
     float2 p = in.worldPosition.xz - origin;
     float r = length(p);

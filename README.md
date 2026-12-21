@@ -120,7 +120,8 @@ try session.setMeshLayers([foregroundLayer, backgroundLayer, emissiveProp])
   `unlit` uses the base unlit pipeline (`meshLayerVertex`/`meshLayerFragment`),
   `stylized` uses the stylized shader, `water` uses the opaque built-in v21
   water shader (pure procedural, view-independent: radial concentric ripples
-  around `origin` (viewport/Hero camera XZ) spread outward with
+  around `origin` in render/world space (same space as shaded `worldPosition`;
+  the Hero-aligned viewport is local XZ `(0, 0)`) spread outward with
   `r - speed*t`, angular irregularity `sin(3*theta+0.7)`, and near-to-far
   `rippleFade` 14...48 m into a calm 0.40 baseline; `shoreT` from vertex alpha
   drives a five-stop L1 depth gradient, static L1b lakebed mottle, L2 additive

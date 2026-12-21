@@ -324,7 +324,7 @@ Then 14 RGBA color entries (224 bytes), each four little-endian `f32` values
 
 Encoding reference defaults (v21 Blender constants/colors; scenes override the
 palette, e.g. the night teal palette lives in the asset generator):
-`K=10.5`, `curv=0.70`, `speed=0.3590392`, `origin=(0,-41)` (Hero camera runtime XZ),
+`K=10.5`, `curv=0.70`, `speed=0.3590392`, `origin=(0,0)` (aligned Hero viewport local XZ; the unaligned runtime eye is `(0,-41)`),
 `shoreFoam=(0.965,0.99)`, `shoreFoamNoiseOffset=0.03`,
 `crestFoam=(0.988,1.0)`, `foamMix=0.5`, `goldNoise=(0.66,0.82)`,
 `goldWave=(0.45,0.75)`, `lakebedRange=(0.52,0.98)`, `lakebedStrength=0.42`,
@@ -378,18 +378,24 @@ carry all inputs.
   static frame). Grass/ground use runtime world XZ with the shared 22° wind
   frame `W = (0.9271839, 0, 0.3746066)` and
   `perp(W) = (-0.3746066, 0, 0.9271839)`; water instead uses polar coordinates
-  `(r, theta)` around `origin` (the viewport/Hero camera runtime XZ), with
-  ripples radiating outward toward the island and far shore. Noise is a
+  `(r, theta)` around `origin`, expressed in the same render/world XZ space
+  as shaded `worldPosition` (after `worldModel`/layer alignment). In the
+  Hero-aligned progressive scene the viewport/wearer sits at local surface XZ
+  `(0, 0)`, so radii grow outward from there toward the island and far shore
+  as `K * (r - speed * t)`. Noise is a
   deterministic Blender-like 3D value-noise FBM approximation: `detail` is the
   rounded octave count above the base octave (detail 2 → 3 octaves, detail 1
   → 2 octaves), `roughness` is the per-octave amplitude falloff, and output is
   normalized to `0...1` (~0.5 mean). ColorRamp EASE interpolation is smoothstep
   `e(t) = t²(3 - 2t)` within each stop span.
 - **Water (v21 five-layer, view-independent):** pure procedural, opaque with
-  fragment discard. `origin` is the radial ripple centre (viewport/Hero camera
-  runtime XZ). Let `p = world.xz - origin`, `r = length(p)`,
-  `theta = atan2(p.y, p.x)`, `ud = r - speed * t`,
-  `phase = K * ud + curv * sin(3・theta + 0.7)`, and
+  fragment discard. `origin` is the radial ripple centre in the same
+  render/world XZ space as `world.xz` (`worldPosition` after layer alignment;
+  the Hero-aligned progressive viewport is local XZ `(0, 0)`, while the
+  unaligned runtime eye `(0,-41)` belongs only to unaligned previews). Let
+  `p = world.xz - origin`, `r = length(p)`,
+  `theta = atan2(p.y, p.x)`, `ud = r - speed * t` (radii grow outward from
+  `origin` as `t` advances), `phase = K * ud + curv * sin(3・theta + 0.7)`, and
   `shoreT = vertexColor.a` (the water mesh stores `shoreT` in the alpha byte;
   vertex RGB is unused). Distance attenuation is
   `rippleFade = 1 - smoothstep(14, 48, r)` (full near ≤14 m, zero by 48 m).
