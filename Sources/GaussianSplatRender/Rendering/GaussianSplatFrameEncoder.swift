@@ -1301,6 +1301,31 @@ final class GaussianSplatFrameEncoder {
                     length: MemoryLayout<GaussianMeshWaterMaterialUniforms>.stride,
                     index: 0
                 )
+            case .waterSurface:
+                encoder.setVertexBytes(
+                    &stylizedUniforms,
+                    length: MemoryLayout<GaussianMeshStylizedUniformsArray>.stride,
+                    index: 1
+                )
+                let waterSurface = submesh.waterSurface
+                    ?? GaussianSplatMeshWaterSurfaceParameters()
+                var material = makeWaterSurfaceMaterialUniform(
+                    submesh,
+                    waterSurface: waterSurface,
+                    time: time,
+                    pulseAmplitude: pulseAmplitude,
+                    pulseAngle: pulseAngle
+                )
+                encoder.setVertexBytes(
+                    &material,
+                    length: MemoryLayout<GaussianMeshWaterSurfaceMaterialUniforms>.stride,
+                    index: 2
+                )
+                encoder.setFragmentBytes(
+                    &material,
+                    length: MemoryLayout<GaussianMeshWaterSurfaceMaterialUniforms>.stride,
+                    index: 0
+                )
             case .grassGround:
                 encoder.setVertexBytes(
                     &stylizedUniforms,
@@ -1567,6 +1592,218 @@ final class GaussianSplatFrameEncoder {
             crestColor4: indexed(crest, 4),
             goldColor: color(water.goldColor),
             foamColor: color(water.foamColor)
+        )
+    }
+
+    private func makeWaterSurfaceMaterialUniform(
+        _ submesh: GaussianMeshSubmeshDraw,
+        waterSurface: GaussianSplatMeshWaterSurfaceParameters,
+        time: Float,
+        pulseAmplitude: Float,
+        pulseAngle: Float
+    ) -> GaussianMeshWaterSurfaceMaterialUniforms {
+        func color(_ value: SIMD3<Float>) -> SIMD4<Float> {
+            SIMD4<Float>(value, 1)
+        }
+        func indexed(_ colors: [SIMD3<Float>], _ index: Int) -> SIMD4<Float> {
+            colors.indices.contains(index) ? color(colors[index]) : SIMD4<Float>(1, 1, 1, 1)
+        }
+        func wave(
+            _ waves: [GaussianSplatMeshWaterSurfaceWave],
+            _ index: Int
+        ) -> SIMD4<Float> {
+            guard waves.indices.contains(index) else {
+                return SIMD4<Float>(0, 0, 0, 0)
+            }
+            let wave = waves[index]
+            return SIMD4<Float>(wave.k, wave.direction.x, wave.direction.y, wave.omega)
+        }
+        func waveAmp(
+            _ waves: [GaussianSplatMeshWaterSurfaceWave],
+            _ index: Int
+        ) -> SIMD4<Float> {
+            guard waves.indices.contains(index) else {
+                return SIMD4<Float>(0, 0, 0, 0)
+            }
+            let wave = waves[index]
+            return SIMD4<Float>(wave.amplitude, wave.phase0, 0, 0)
+        }
+        func ripple(
+            _ waves: [GaussianSplatMeshWaterSurfaceRippleWave],
+            _ index: Int
+        ) -> SIMD4<Float> {
+            guard waves.indices.contains(index) else {
+                return SIMD4<Float>(0, 0, 0, 0)
+            }
+            let ripple = waves[index]
+            return SIMD4<Float>(ripple.k, ripple.direction.x, ripple.direction.y, ripple.omega)
+        }
+        func rippleAmp(
+            _ waves: [GaussianSplatMeshWaterSurfaceRippleWave],
+            _ index: Int
+        ) -> SIMD4<Float> {
+            guard waves.indices.contains(index) else {
+                return SIMD4<Float>(0, 0, 0, 0)
+            }
+            let ripple = waves[index]
+            return SIMD4<Float>(
+                ripple.amplitude,
+                ripple.phase0,
+                ripple.phaseNoiseWeight,
+                ripple.lineWeight
+            )
+        }
+        return GaussianMeshWaterSurfaceMaterialUniforms(
+            color: submesh.color,
+            uvScroll: SIMD4<Float>(
+                submesh.scrollVelocity.x * time,
+                submesh.scrollVelocity.y * time,
+                submesh.premultiplied ? 1 : 0,
+                0
+            ),
+            emissivePulse: SIMD4<Float>(
+                pulseAmplitude,
+                pulseAngle,
+                submesh.isEmissive ? 1 : 0,
+                0
+            ),
+            geoWave0: wave(waterSurface.geometryWaves, 0),
+            geoWave0Amp: waveAmp(waterSurface.geometryWaves, 0),
+            geoWave1: wave(waterSurface.geometryWaves, 1),
+            geoWave1Amp: waveAmp(waterSurface.geometryWaves, 1),
+            geoWave2: wave(waterSurface.geometryWaves, 2),
+            geoWave2Amp: waveAmp(waterSurface.geometryWaves, 2),
+            geoWave3: wave(waterSurface.geometryWaves, 3),
+            geoWave3Amp: waveAmp(waterSurface.geometryWaves, 3),
+            geoWave4: wave(waterSurface.geometryWaves, 4),
+            geoWave4Amp: waveAmp(waterSurface.geometryWaves, 4),
+            rippleWave0: ripple(waterSurface.rippleWaves, 0),
+            rippleWave0Amp: rippleAmp(waterSurface.rippleWaves, 0),
+            rippleWave1: ripple(waterSurface.rippleWaves, 1),
+            rippleWave1Amp: rippleAmp(waterSurface.rippleWaves, 1),
+            rippleWave2: ripple(waterSurface.rippleWaves, 2),
+            rippleWave2Amp: rippleAmp(waterSurface.rippleWaves, 2),
+            rippleWave3: ripple(waterSurface.rippleWaves, 3),
+            rippleWave3Amp: rippleAmp(waterSurface.rippleWaves, 3),
+            rippleWave4: ripple(waterSurface.rippleWaves, 4),
+            rippleWave4Amp: rippleAmp(waterSurface.rippleWaves, 4),
+            rippleWave5: ripple(waterSurface.rippleWaves, 5),
+            rippleWave5Amp: rippleAmp(waterSurface.rippleWaves, 5),
+            scalars0: SIMD4<Float>(
+                waterSurface.alphaCutoff,
+                waterSurface.shoreFadeStart,
+                waterSurface.shoreFadeEnd,
+                waterSurface.warpStrength
+            ),
+            scalars1: SIMD4<Float>(
+                waterSurface.phaseNoiseGain,
+                waterSurface.noiseWarpScale,
+                waterSurface.noiseBroadScale,
+                waterSurface.noiseCaustic1Scale
+            ),
+            scalars2: SIMD4<Float>(
+                waterSurface.noiseCaustic2Scale,
+                waterSurface.noiseBedScale,
+                waterSurface.noiseGlintScale,
+                waterSurface.noiseCrestScale
+            ),
+            scalars3: SIMD4<Float>(
+                waterSurface.noiseShoreScale,
+                waterSurface.warpDriftRadius,
+                waterSurface.caustic1DriftRadius,
+                waterSurface.caustic2DriftRadius
+            ),
+            scalars4: SIMD4<Float>(
+                waterSurface.shoreDriftRadius,
+                waterSurface.crestDriftRadius,
+                waterSurface.caustic1Width,
+                waterSurface.caustic2Width
+            ),
+            scalars5: SIMD4<Float>(
+                waterSurface.caustic2Weight,
+                waterSurface.causticStrength,
+                waterSurface.causticMax,
+                waterSurface.causticPatchLow
+            ),
+            scalars6: SIMD4<Float>(
+                waterSurface.causticPatchHigh,
+                waterSurface.softLineLow,
+                waterSurface.softLineHigh,
+                waterSurface.softLineFactor
+            ),
+            scalars7: SIMD4<Float>(
+                waterSurface.sharpLineLow,
+                waterSurface.sharpLineHigh,
+                waterSurface.sharpLineFactor,
+                waterSurface.lineBreakBase
+            ),
+            scalars8: SIMD4<Float>(
+                waterSurface.lineBreakGain,
+                waterSurface.lineBreakLow,
+                waterSurface.lineBreakHigh,
+                waterSurface.crestGlowLow
+            ),
+            scalars9: SIMD4<Float>(
+                waterSurface.crestGlowHigh,
+                waterSurface.crestGlowFactor,
+                waterSurface.shadeHnWeight,
+                waterSurface.shadeWaveHWeight
+            ),
+            scalars10: SIMD4<Float>(
+                waterSurface.shadeNoiseWeight,
+                waterSurface.shadeAddFactor,
+                waterSurface.lakebedLow,
+                waterSurface.lakebedHigh
+            ),
+            scalars11: SIMD4<Float>(
+                waterSurface.lakebedStrength,
+                waterSurface.bedWobble,
+                waterSurface.shoreFoamLow,
+                waterSurface.shoreFoamHigh
+            ),
+            scalars12: SIMD4<Float>(
+                waterSurface.shoreFoamNoiseOffset,
+                waterSurface.crestFoamLow,
+                waterSurface.crestFoamHigh,
+                waterSurface.crestFoamBreakLow
+            ),
+            scalars13: SIMD4<Float>(
+                waterSurface.crestFoamBreakHigh,
+                waterSurface.foamMix,
+                waterSurface.glintNoiseLow,
+                waterSurface.glintNoiseHigh
+            ),
+            scalars14: SIMD4<Float>(
+                waterSurface.glintWaveLow,
+                waterSurface.glintWaveHigh,
+                waterSurface.fresnelF0,
+                waterSurface.fresnelMapLow
+            ),
+            scalars15: SIMD4<Float>(
+                waterSurface.fresnelMapHigh,
+                waterSurface.fresnelWeight,
+                waterSurface.lodStart,
+                waterSurface.lodEnd
+            ),
+            l1Color0: indexed(waterSurface.l1Colors, 0),
+            l1Color1: indexed(waterSurface.l1Colors, 1),
+            l1Color2: indexed(waterSurface.l1Colors, 2),
+            l1Color3: indexed(waterSurface.l1Colors, 3),
+            l1Color4: indexed(waterSurface.l1Colors, 4),
+            lakebedColor0: indexed(waterSurface.lakebedColors, 0),
+            lakebedColor1: indexed(waterSurface.lakebedColors, 1),
+            crestColor0: indexed(waterSurface.crestColors, 0),
+            crestColor1: indexed(waterSurface.crestColors, 1),
+            crestColor2: indexed(waterSurface.crestColors, 2),
+            crestColor3: indexed(waterSurface.crestColors, 3),
+            crestColor4: indexed(waterSurface.crestColors, 4),
+            glintColor: color(waterSurface.glintColor),
+            foamColor: color(waterSurface.foamColor),
+            crestGlowColor: color(waterSurface.crestGlowColor),
+            softLineColor: color(waterSurface.softLineColor),
+            sharpLineColor: color(waterSurface.sharpLineColor),
+            causticLineColor: color(waterSurface.causticLineColor),
+            fresnelSkyColor: color(waterSurface.fresnelSkyColor)
         )
     }
 

@@ -92,6 +92,138 @@ private struct MeshV3Fixture {
         var bandColor: (Float, Float, Float, Float) = (0.62, 0.74, 0.82, 1)
     }
 
+    // GMSL v3 kind = 6 water_surface: the documented 880-byte block written
+    // field by field as an independent source of truth for the decoder.
+    struct WaterSurface {
+        struct GeoWave {
+            var k: Float = 0
+            var dirX: Float = 0
+            var dirZ: Float = 0
+            var omega: Float = 0
+            var amplitude: Float = 0
+            var phase0: Float = 0
+        }
+
+        struct Ripple {
+            var k: Float = 0
+            var dirX: Float = 0
+            var dirZ: Float = 0
+            var omega: Float = 0
+            var amplitude: Float = 0
+            var phase0: Float = 0
+            var phaseNoiseWeight: Float = 0
+            var lineWeight: Float = 0
+        }
+
+        var geoWaves: [GeoWave] = [
+            .init(k: 0.85, dirX: 0.9271839, dirZ: 0.3746066, omega: 2.5132742,
+                  amplitude: 0.18, phase0: 0.4),
+            .init(k: 1.30, dirX: -0.3746066, dirZ: 0.9271839, omega: 3.7699112,
+                  amplitude: 0.09, phase0: 2.1),
+            .init(k: 2.10, dirX: 0.9271839, dirZ: 0.3746066, omega: 5.0265482,
+                  amplitude: 0.05, phase0: 4.4),
+            .init(), .init(),
+        ]
+        var rippleWaves: [Ripple] = [
+            .init(k: 3.1, dirX: 1.0, dirZ: 0.15, omega: 6.2831853,
+                  amplitude: 1.0, phase0: 0.7, phaseNoiseWeight: 0.8, lineWeight: 0.9),
+            .init(k: 5.2, dirX: -0.45, dirZ: 0.89, omega: 8.7964594,
+                  amplitude: 0.7, phase0: 2.9, phaseNoiseWeight: 0.5, lineWeight: 0.6),
+            .init(k: 7.7, dirX: 0.62, dirZ: -0.78, omega: 11.3097336,
+                  amplitude: 0.5, phase0: 5.1, phaseNoiseWeight: 0.3, lineWeight: 0.4),
+            .init(k: 11.3, dirX: 0.10, dirZ: 0.99, omega: 13.8230077,
+                  amplitude: 0.35, phase0: 1.3, phaseNoiseWeight: 0.6, lineWeight: 0.3),
+            .init(), .init(),
+        ]
+
+        // 64 named scalars in the exact block order.
+        var alphaCutoff: Float = 0.9925
+        var shoreFadeStart: Float = 0.90
+        var shoreFadeEnd: Float = 0.992
+        var warpStrength: Float = 0.38
+        var phaseNoiseGain: Float = 1.25
+        var noiseWarpScale: Float = 0.045
+        var noiseBroadScale: Float = 0.028
+        var noiseCaustic1Scale: Float = 0.085
+        var noiseCaustic2Scale: Float = 0.155
+        var noiseBedScale: Float = 0.12
+        var noiseGlintScale: Float = 0.26
+        var noiseCrestScale: Float = 0.19
+        var noiseShoreScale: Float = 0.09
+        var warpDriftRadius: Float = 0.16
+        var caustic1DriftRadius: Float = 0.11
+        var caustic2DriftRadius: Float = 0.23
+        var shoreDriftRadius: Float = 0.19
+        var crestDriftRadius: Float = 0.27
+        var caustic1Width: Float = 0.055
+        var caustic2Width: Float = 0.075
+        var caustic2Weight: Float = 0.65
+        var causticStrength: Float = 0.55
+        var causticMax: Float = 0.42
+        var causticPatchLow: Float = 0.32
+        var causticPatchHigh: Float = 0.72
+        var softLineLow: Float = 0.34
+        var softLineHigh: Float = 0.62
+        var softLineFactor: Float = 0.36
+        var sharpLineLow: Float = 0.55
+        var sharpLineHigh: Float = 0.81
+        var sharpLineFactor: Float = 0.52
+        var lineBreakBase: Float = 0.45
+        var lineBreakGain: Float = 0.55
+        var lineBreakLow: Float = 0.35
+        var lineBreakHigh: Float = 0.78
+        var crestGlowLow: Float = 0.36
+        var crestGlowHigh: Float = 0.76
+        var crestGlowFactor: Float = 0.30
+        var shadeHnWeight: Float = 0.34
+        var shadeWaveHWeight: Float = 0.38
+        var shadeNoiseWeight: Float = 0.28
+        var shadeAddFactor: Float = 0.50
+        var lakebedLow: Float = 0.52
+        var lakebedHigh: Float = 0.98
+        var lakebedStrength: Float = 0.42
+        var bedWobble: Float = 0.08
+        var shoreFoamLow: Float = 0.90
+        var shoreFoamHigh: Float = 0.985
+        var shoreFoamNoiseOffset: Float = 0.035
+        var crestFoamLow: Float = 0.72
+        var crestFoamHigh: Float = 0.94
+        var crestFoamBreakLow: Float = 0.33
+        var crestFoamBreakHigh: Float = 0.73
+        var foamMix: Float = 0.50
+        var glintNoiseLow: Float = 0.60
+        var glintNoiseHigh: Float = 0.82
+        var glintWaveLow: Float = 0.42
+        var glintWaveHigh: Float = 0.78
+        var fresnelF0: Float = 0.02
+        var fresnelMapLow: Float = 0.25
+        var fresnelMapHigh: Float = 0.90
+        var fresnelWeight: Float = 0.13
+        var lodStart: Float = 14.0
+        var lodEnd: Float = 48.0
+
+        // 19 RGBA entries (linear RGB; alpha unused, written 1.0).
+        var l1Color0: (Float, Float, Float, Float) = (0.020, 0.075, 0.170, 1)
+        var l1Color1: (Float, Float, Float, Float) = (0.042, 0.210, 0.330, 1)
+        var l1Color2: (Float, Float, Float, Float) = (0.090, 0.395, 0.480, 1)
+        var l1Color3: (Float, Float, Float, Float) = (0.240, 0.700, 0.690, 1)
+        var l1Color4: (Float, Float, Float, Float) = (0.390, 0.860, 0.830, 1)
+        var lakebedColor0: (Float, Float, Float, Float) = (0.09, 0.31, 0.26, 1)
+        var lakebedColor1: (Float, Float, Float, Float) = (0.30, 0.65, 0.52, 1)
+        var crestColor0: (Float, Float, Float, Float) = (0, 0, 0, 1)
+        var crestColor1: (Float, Float, Float, Float) = (0.008, 0.026, 0.028, 1)
+        var crestColor2: (Float, Float, Float, Float) = (0.045, 0.125, 0.115, 1)
+        var crestColor3: (Float, Float, Float, Float) = (0.105, 0.245, 0.215, 1)
+        var crestColor4: (Float, Float, Float, Float) = (0.165, 0.335, 0.290, 1)
+        var glintColor: (Float, Float, Float, Float) = (0.62, 0.90, 1.0, 1)
+        var foamColor: (Float, Float, Float, Float) = (0.88, 0.97, 0.96, 1)
+        var crestGlowColor: (Float, Float, Float, Float) = (0.30, 0.62, 0.66, 1)
+        var softLineColor: (Float, Float, Float, Float) = (0.36, 0.74, 0.78, 1)
+        var sharpLineColor: (Float, Float, Float, Float) = (0.55, 0.95, 0.98, 1)
+        var causticLineColor: (Float, Float, Float, Float) = (0.42, 0.86, 0.90, 1)
+        var fresnelSkyColor: (Float, Float, Float, Float) = (0.10, 0.16, 0.24, 1)
+    }
+
     struct Lawn {
         var shellCount: UInt32 = 4
         var shellHeight: Float = 0.22
@@ -115,6 +247,7 @@ private struct MeshV3Fixture {
         var water: Water? = nil
         var lawn: Lawn? = nil
         var grassGround: GrassGround? = nil
+        var waterSurface: WaterSurface? = nil
     }
 
     struct Texture {
@@ -257,6 +390,78 @@ private struct MeshV3Fixture {
                 v3AppendF32(&data, grass.bandColor.3)
             case 5:
                 break
+            case 6:
+                let water = material.waterSurface ?? WaterSurface()
+                // 0..119: 5 geometry waves x 6 f32.
+                for wave in water.geoWaves {
+                    for value in [wave.k, wave.dirX, wave.dirZ, wave.omega,
+                                  wave.amplitude, wave.phase0] {
+                        v3AppendF32(&data, value)
+                    }
+                }
+                // 120..311: 6 ripple waves x 8 f32.
+                for wave in water.rippleWaves {
+                    for value in [wave.k, wave.dirX, wave.dirZ, wave.omega,
+                                  wave.amplitude, wave.phase0,
+                                  wave.phaseNoiseWeight, wave.lineWeight] {
+                        v3AppendF32(&data, value)
+                    }
+                }
+                // 312..575: 64 named scalars in the documented order.
+                for value in [
+                    water.alphaCutoff, water.shoreFadeStart, water.shoreFadeEnd,
+                    water.warpStrength, water.phaseNoiseGain,
+                    water.noiseWarpScale, water.noiseBroadScale,
+                    water.noiseCaustic1Scale, water.noiseCaustic2Scale,
+                    water.noiseBedScale, water.noiseGlintScale,
+                    water.noiseCrestScale, water.noiseShoreScale,
+                    water.warpDriftRadius, water.caustic1DriftRadius,
+                    water.caustic2DriftRadius, water.shoreDriftRadius,
+                    water.crestDriftRadius,
+                    water.caustic1Width, water.caustic2Width,
+                    water.caustic2Weight, water.causticStrength, water.causticMax,
+                    water.causticPatchLow, water.causticPatchHigh,
+                    water.softLineLow, water.softLineHigh, water.softLineFactor,
+                    water.sharpLineLow, water.sharpLineHigh, water.sharpLineFactor,
+                    water.lineBreakBase, water.lineBreakGain,
+                    water.lineBreakLow, water.lineBreakHigh,
+                    water.crestGlowLow, water.crestGlowHigh, water.crestGlowFactor,
+                    water.shadeHnWeight, water.shadeWaveHWeight,
+                    water.shadeNoiseWeight, water.shadeAddFactor,
+                    water.lakebedLow, water.lakebedHigh, water.lakebedStrength,
+                    water.bedWobble,
+                    water.shoreFoamLow, water.shoreFoamHigh,
+                    water.shoreFoamNoiseOffset,
+                    water.crestFoamLow, water.crestFoamHigh,
+                    water.crestFoamBreakLow, water.crestFoamBreakHigh,
+                    water.foamMix,
+                    water.glintNoiseLow, water.glintNoiseHigh,
+                    water.glintWaveLow, water.glintWaveHigh,
+                    water.fresnelF0, water.fresnelMapLow, water.fresnelMapHigh,
+                    water.fresnelWeight,
+                    water.lodStart, water.lodEnd,
+                ] {
+                    v3AppendF32(&data, value)
+                }
+                // 568/572: two reserved floats, zero bits.
+                v3AppendU32(&data, 0)
+                v3AppendU32(&data, 0)
+                // 576..879: 19 RGBA entries.
+                for color in [
+                    water.l1Color0, water.l1Color1, water.l1Color2,
+                    water.l1Color3, water.l1Color4,
+                    water.lakebedColor0, water.lakebedColor1,
+                    water.crestColor0, water.crestColor1, water.crestColor2,
+                    water.crestColor3, water.crestColor4,
+                    water.glintColor, water.foamColor, water.crestGlowColor,
+                    water.softLineColor, water.sharpLineColor,
+                    water.causticLineColor, water.fresnelSkyColor,
+                ] {
+                    v3AppendF32(&data, color.0)
+                    v3AppendF32(&data, color.1)
+                    v3AppendF32(&data, color.2)
+                    v3AppendF32(&data, color.3)
+                }
             default:
                 break
             }
@@ -307,6 +512,28 @@ private func fullV3Fixture() -> MeshV3Fixture {
               grassGround: MeshV3Fixture.GrassGround()),
         // grass_blades, untextured no scroll
         .init(flags: 0x1, kind: 5, color: (0.9, 0.95, 1.0, 1), textureIndex: -1),
+    ]
+    return fixture
+}
+
+/// Focused GMSL v3 kind = 6 `water_surface` fixture: one opaque material
+/// referencing the required tileable RGBA noise texture.
+private func waterSurfaceV3Fixture() -> MeshV3Fixture {
+    var fixture = MeshV3Fixture()
+    fixture.vertices = [
+        .init(position: (-1, 0, 2), normal: (0, 1, 0), uv: (0, 0),
+              color: (255, 255, 255, 128), style: (0, 0, 0, 0)),
+        .init(position: (3, 0, -4), normal: (0, 1, 0), uv: (1, 0),
+              color: (255, 255, 255, 255), style: (0, 0, 0, 0)),
+        .init(position: (0.5, 0, 0.25), normal: (0, 1, 0), uv: (0.25, 0.75),
+              color: (255, 255, 255, 200), style: (0, 0, 0, 0)),
+    ]
+    fixture.indices = [0, 1, 2]
+    fixture.submeshes = [.init(indexOffset: 0, indexCount: 3, materialIndex: 0)]
+    fixture.textures = [.init(path: "water_surface_noise.png", wrapFlags: 0x5)]
+    fixture.materials = [
+        .init(flags: 0x1, kind: 6, color: (1, 1, 1, 1), textureIndex: 0,
+              waterSurface: MeshV3Fixture.WaterSurface()),
     ]
     return fixture
 }
@@ -508,7 +735,8 @@ final class MeshLayerV3FormatTests: XCTestCase {
     }
 
     func testV3RejectsInvalidKindAndReservedMaterialByte() {
-        for kind: UInt8 in [6, 7, 255] {
+        // Kind 6 is the water_surface kind; everything past it stays unknown.
+        for kind: UInt8 in [7, 255] {
             var fixture = fullV3Fixture()
             fixture.materials = [.init(flags: 0x1, kind: kind, textureIndex: -1)]
             fixture.submeshes = [.init(indexOffset: 0, indexCount: 3, materialIndex: 0)]
@@ -814,6 +1042,451 @@ final class MeshLayerV3FormatTests: XCTestCase {
         XCTAssertNil(material.uvScrollVelocity)
         XCTAssertNil(material.textureIndex)
     }
+
+    // MARK: GMSL v3 kind = 6 water_surface
+
+    func testDecodesV3WaterSurfaceKind() throws {
+        let layer = try GaussianSplatMeshLayer.load(data: waterSurfaceV3Fixture().encoded())
+        XCTAssertEqual(layer.version, 3)
+        XCTAssertEqual(layer.materials.count, 1)
+        let material = try XCTUnwrap(layer.materials.first)
+        XCTAssertEqual(material.kind, .waterSurface)
+        XCTAssertEqual(material.flags, [.unlit])
+        XCTAssertEqual(material.textureIndex, 0)
+        XCTAssertNil(material.style)
+        XCTAssertNil(material.water)
+        XCTAssertNil(material.lawn)
+        XCTAssertNil(material.grassGround)
+        let params = try XCTUnwrap(material.waterSurface)
+
+        // Geometry waves: k, dirX, dirZ, omega, amplitude, phase0 per wave.
+        XCTAssertEqual(params.geometryWaves.count, 5)
+        XCTAssertEqual(params.geometryWaves[0].k, 0.85, accuracy: 1e-6)
+        XCTAssertEqual(params.geometryWaves[0].direction, SIMD2<Float>(0.9271839, 0.3746066))
+        XCTAssertEqual(params.geometryWaves[0].omega, 2.5132742, accuracy: 1e-6)
+        XCTAssertEqual(params.geometryWaves[0].amplitude, 0.18, accuracy: 1e-6)
+        XCTAssertEqual(params.geometryWaves[0].phase0, 0.4, accuracy: 1e-6)
+        XCTAssertEqual(params.geometryWaves[1].k, 1.30, accuracy: 1e-6)
+        XCTAssertEqual(params.geometryWaves[1].direction, SIMD2<Float>(-0.3746066, 0.9271839))
+        XCTAssertEqual(params.geometryWaves[2].k, 2.10, accuracy: 1e-6)
+        XCTAssertEqual(params.geometryWaves[2].amplitude, 0.05, accuracy: 1e-6)
+        XCTAssertEqual(params.geometryWaves[3].amplitude, 0, accuracy: 1e-9)
+        XCTAssertEqual(params.geometryWaves[4].k, 0, accuracy: 1e-9)
+
+        // Ripple waves: k, dirX, dirZ, omega, amplitude, phase0,
+        // phaseNoiseWeight, lineWeight per wave.
+        XCTAssertEqual(params.rippleWaves.count, 6)
+        XCTAssertEqual(params.rippleWaves[0].k, 3.1, accuracy: 1e-6)
+        XCTAssertEqual(params.rippleWaves[0].direction, SIMD2<Float>(1.0, 0.15))
+        XCTAssertEqual(params.rippleWaves[0].omega, 6.2831853, accuracy: 1e-6)
+        XCTAssertEqual(params.rippleWaves[0].amplitude, 1.0, accuracy: 1e-6)
+        XCTAssertEqual(params.rippleWaves[0].phase0, 0.7, accuracy: 1e-6)
+        XCTAssertEqual(params.rippleWaves[0].phaseNoiseWeight, 0.8, accuracy: 1e-6)
+        XCTAssertEqual(params.rippleWaves[0].lineWeight, 0.9, accuracy: 1e-6)
+        XCTAssertEqual(params.rippleWaves[1].k, 5.2, accuracy: 1e-6)
+        XCTAssertEqual(params.rippleWaves[3].k, 11.3, accuracy: 1e-6)
+        XCTAssertEqual(params.rippleWaves[3].phaseNoiseWeight, 0.6, accuracy: 1e-6)
+        XCTAssertEqual(params.rippleWaves[4].amplitude, 0, accuracy: 1e-9)
+        XCTAssertEqual(params.rippleWaves[5].lineWeight, 0, accuracy: 1e-9)
+
+        // Scalars in the exact documented order.
+        XCTAssertEqual(params.alphaCutoff, 0.9925, accuracy: 1e-6)
+        XCTAssertEqual(params.shoreFadeStart, 0.90, accuracy: 1e-6)
+        XCTAssertEqual(params.shoreFadeEnd, 0.992, accuracy: 1e-6)
+        XCTAssertEqual(params.warpStrength, 0.38, accuracy: 1e-6)
+        XCTAssertEqual(params.phaseNoiseGain, 1.25, accuracy: 1e-6)
+        XCTAssertEqual(params.noiseWarpScale, 0.045, accuracy: 1e-7)
+        XCTAssertEqual(params.noiseBroadScale, 0.028, accuracy: 1e-7)
+        XCTAssertEqual(params.noiseCaustic1Scale, 0.085, accuracy: 1e-7)
+        XCTAssertEqual(params.noiseCaustic2Scale, 0.155, accuracy: 1e-6)
+        XCTAssertEqual(params.noiseBedScale, 0.12, accuracy: 1e-6)
+        XCTAssertEqual(params.noiseGlintScale, 0.26, accuracy: 1e-6)
+        XCTAssertEqual(params.noiseCrestScale, 0.19, accuracy: 1e-6)
+        XCTAssertEqual(params.noiseShoreScale, 0.09, accuracy: 1e-7)
+        XCTAssertEqual(params.warpDriftRadius, 0.16, accuracy: 1e-6)
+        XCTAssertEqual(params.caustic1DriftRadius, 0.11, accuracy: 1e-6)
+        XCTAssertEqual(params.caustic2DriftRadius, 0.23, accuracy: 1e-6)
+        XCTAssertEqual(params.shoreDriftRadius, 0.19, accuracy: 1e-6)
+        XCTAssertEqual(params.crestDriftRadius, 0.27, accuracy: 1e-6)
+        XCTAssertEqual(params.caustic1Width, 0.055, accuracy: 1e-6)
+        XCTAssertEqual(params.caustic2Width, 0.075, accuracy: 1e-6)
+        XCTAssertEqual(params.caustic2Weight, 0.65, accuracy: 1e-6)
+        XCTAssertEqual(params.causticStrength, 0.55, accuracy: 1e-6)
+        XCTAssertEqual(params.causticMax, 0.42, accuracy: 1e-6)
+        XCTAssertEqual(params.causticPatchLow, 0.32, accuracy: 1e-6)
+        XCTAssertEqual(params.causticPatchHigh, 0.72, accuracy: 1e-6)
+        XCTAssertEqual(params.softLineLow, 0.34, accuracy: 1e-6)
+        XCTAssertEqual(params.softLineHigh, 0.62, accuracy: 1e-6)
+        XCTAssertEqual(params.softLineFactor, 0.36, accuracy: 1e-6)
+        XCTAssertEqual(params.sharpLineLow, 0.55, accuracy: 1e-6)
+        XCTAssertEqual(params.sharpLineHigh, 0.81, accuracy: 1e-6)
+        XCTAssertEqual(params.sharpLineFactor, 0.52, accuracy: 1e-6)
+        XCTAssertEqual(params.lineBreakBase, 0.45, accuracy: 1e-6)
+        XCTAssertEqual(params.lineBreakGain, 0.55, accuracy: 1e-6)
+        XCTAssertEqual(params.lineBreakLow, 0.35, accuracy: 1e-6)
+        XCTAssertEqual(params.lineBreakHigh, 0.78, accuracy: 1e-6)
+        XCTAssertEqual(params.crestGlowLow, 0.36, accuracy: 1e-6)
+        XCTAssertEqual(params.crestGlowHigh, 0.76, accuracy: 1e-6)
+        XCTAssertEqual(params.crestGlowFactor, 0.30, accuracy: 1e-6)
+        XCTAssertEqual(params.shadeHnWeight, 0.34, accuracy: 1e-6)
+        XCTAssertEqual(params.shadeWaveHWeight, 0.38, accuracy: 1e-6)
+        XCTAssertEqual(params.shadeNoiseWeight, 0.28, accuracy: 1e-6)
+        XCTAssertEqual(params.shadeAddFactor, 0.50, accuracy: 1e-6)
+        XCTAssertEqual(params.lakebedLow, 0.52, accuracy: 1e-6)
+        XCTAssertEqual(params.lakebedHigh, 0.98, accuracy: 1e-6)
+        XCTAssertEqual(params.lakebedStrength, 0.42, accuracy: 1e-6)
+        XCTAssertEqual(params.bedWobble, 0.08, accuracy: 1e-6)
+        XCTAssertEqual(params.shoreFoamLow, 0.90, accuracy: 1e-6)
+        XCTAssertEqual(params.shoreFoamHigh, 0.985, accuracy: 1e-6)
+        XCTAssertEqual(params.shoreFoamNoiseOffset, 0.035, accuracy: 1e-6)
+        XCTAssertEqual(params.crestFoamLow, 0.72, accuracy: 1e-6)
+        XCTAssertEqual(params.crestFoamHigh, 0.94, accuracy: 1e-6)
+        XCTAssertEqual(params.crestFoamBreakLow, 0.33, accuracy: 1e-6)
+        XCTAssertEqual(params.crestFoamBreakHigh, 0.73, accuracy: 1e-6)
+        XCTAssertEqual(params.foamMix, 0.50, accuracy: 1e-6)
+        XCTAssertEqual(params.glintNoiseLow, 0.60, accuracy: 1e-6)
+        XCTAssertEqual(params.glintNoiseHigh, 0.82, accuracy: 1e-6)
+        XCTAssertEqual(params.glintWaveLow, 0.42, accuracy: 1e-6)
+        XCTAssertEqual(params.glintWaveHigh, 0.78, accuracy: 1e-6)
+        XCTAssertEqual(params.fresnelF0, 0.02, accuracy: 1e-6)
+        XCTAssertEqual(params.fresnelMapLow, 0.25, accuracy: 1e-6)
+        XCTAssertEqual(params.fresnelMapHigh, 0.90, accuracy: 1e-6)
+        XCTAssertEqual(params.fresnelWeight, 0.13, accuracy: 1e-6)
+        XCTAssertEqual(params.lodStart, 14.0, accuracy: 1e-6)
+        XCTAssertEqual(params.lodEnd, 48.0, accuracy: 1e-6)
+
+        // 19 colors in the exact documented order.
+        XCTAssertEqual(params.l1Colors, [
+            SIMD3<Float>(0.020, 0.075, 0.170),
+            SIMD3<Float>(0.042, 0.210, 0.330),
+            SIMD3<Float>(0.090, 0.395, 0.480),
+            SIMD3<Float>(0.240, 0.700, 0.690),
+            SIMD3<Float>(0.390, 0.860, 0.830),
+        ])
+        XCTAssertEqual(params.lakebedColors, [
+            SIMD3<Float>(0.09, 0.31, 0.26), SIMD3<Float>(0.30, 0.65, 0.52),
+        ])
+        XCTAssertEqual(params.crestColors, [
+            SIMD3<Float>(0, 0, 0), SIMD3<Float>(0.008, 0.026, 0.028),
+            SIMD3<Float>(0.045, 0.125, 0.115), SIMD3<Float>(0.105, 0.245, 0.215),
+            SIMD3<Float>(0.165, 0.335, 0.290),
+        ])
+        XCTAssertEqual(params.glintColor, SIMD3<Float>(0.62, 0.90, 1.0))
+        XCTAssertEqual(params.foamColor, SIMD3<Float>(0.88, 0.97, 0.96))
+        XCTAssertEqual(params.crestGlowColor, SIMD3<Float>(0.30, 0.62, 0.66))
+        XCTAssertEqual(params.softLineColor, SIMD3<Float>(0.36, 0.74, 0.78))
+        XCTAssertEqual(params.sharpLineColor, SIMD3<Float>(0.55, 0.95, 0.98))
+        XCTAssertEqual(params.causticLineColor, SIMD3<Float>(0.42, 0.86, 0.90))
+        XCTAssertEqual(params.fresnelSkyColor, SIMD3<Float>(0.10, 0.16, 0.24))
+    }
+
+    func testV3WaterSurfacePublicMaterialEqualityRoundTrip() throws {
+        let layer = try GaussianSplatMeshLayer.load(data: waterSurfaceV3Fixture().encoded())
+        let decoded = try XCTUnwrap(layer.materials.first)
+        // The fixture block matches the documented reference defaults, so the
+        // decoded value must equal a freshly constructed parameter set and the
+        // whole material must be constructible from public values.
+        let expected = GaussianSplatMeshWaterSurfaceParameters()
+        XCTAssertEqual(decoded.waterSurface, expected)
+        XCTAssertEqual(
+            decoded,
+            GaussianSplatMeshMaterial(
+                flags: [.unlit],
+                textureIndex: 0,
+                kind: .waterSurface,
+                waterSurface: expected
+            )
+        )
+        var other = expected
+        other.alphaCutoff = 0.5
+        XCTAssertNotEqual(decoded.waterSurface, other)
+        var otherWaves = expected
+        otherWaves.geometryWaves[0].amplitude = 0.9
+        XCTAssertNotEqual(decoded.waterSurface, otherWaves)
+    }
+
+    func testV3WaterSurfaceExactEncodedSizeMatchesDocumentedLayout() {
+        // header 28 + 3*40 vertices + 3*4 indices + 1*12 submesh
+        // + material: 24-byte base record (no UV scroll) + 880-byte block
+        // + texture record: 2 + 23 ("water_surface_noise.png") + 2
+        let expected = 28 + 120 + 12 + 12 + 24 + 880 + 27
+        XCTAssertEqual(waterSurfaceV3Fixture().encoded().count, expected)
+    }
+
+    func testV3WaterSurfaceTruncatedAtEveryPrefixIsRejected() {
+        let full = waterSurfaceV3Fixture().encoded()
+        for length in 0..<full.count {
+            do {
+                _ = try GaussianSplatMeshLayer.load(data: Data(full.prefix(length)))
+                XCTFail("water_surface prefix \(length) should be rejected")
+            } catch let error as GaussianSplatMeshLayerError {
+                guard case .truncated = error else {
+                    XCTFail("water_surface prefix \(length) gave \(error), expected truncated")
+                    continue
+                }
+            } catch {
+                XCTFail("water_surface prefix \(length) unexpected error: \(error)")
+            }
+        }
+        XCTAssertNoThrow(try GaussianSplatMeshLayer.load(data: full))
+    }
+
+    func testV3WaterSurfaceRejectsTrailingBytes() {
+        var fixture = waterSurfaceV3Fixture()
+        fixture.trailing = [0]
+        assertV3Throws(fixture) { error in
+            guard case .invalidData(let message) = error else {
+                return XCTFail("Expected invalidData, got \(error)")
+            }
+            XCTAssertTrue(message.lowercased().contains("trailing"))
+        }
+    }
+
+    func testV3WaterSurfaceRejectsInvalidWaveParameters() {
+        let mutations: [(String, (inout MeshV3Fixture.WaterSurface) -> Void)] = [
+            ("nan geo k", { $0.geoWaves[0].k = .nan }),
+            ("negative geo k", { $0.geoWaves[0].k = -0.5 }),
+            ("nan geo amplitude", { $0.geoWaves[1].amplitude = .nan }),
+            ("negative geo amplitude", { $0.geoWaves[0].amplitude = -0.1 }),
+            ("active wave with zero k", { $0.geoWaves[0].k = 0 }),
+            ("active wave with zero direction", {
+                $0.geoWaves[0].dirX = 0
+                $0.geoWaves[0].dirZ = 0
+            }),
+            ("nan geo direction", { $0.geoWaves[2].dirZ = .nan }),
+            ("nan geo omega", { $0.geoWaves[0].omega = .infinity }),
+            ("nan geo phase0", { $0.geoWaves[0].phase0 = .nan }),
+            ("ripple nan k", { $0.rippleWaves[0].k = .nan }),
+            ("ripple negative amplitude", { $0.rippleWaves[1].amplitude = -1 }),
+            ("ripple active zero k", { $0.rippleWaves[2].k = 0 }),
+            ("ripple zero direction", {
+                $0.rippleWaves[2].dirX = 0
+                $0.rippleWaves[2].dirZ = 0
+            }),
+            ("ripple phase noise weight high", { $0.rippleWaves[0].phaseNoiseWeight = 1.1 }),
+            ("ripple phase noise weight negative", { $0.rippleWaves[0].phaseNoiseWeight = -0.1 }),
+            ("ripple line weight high", { $0.rippleWaves[1].lineWeight = 1.5 }),
+            ("ripple line weight negative", { $0.rippleWaves[1].lineWeight = -0.05 }),
+            ("ripple nan line weight", { $0.rippleWaves[3].lineWeight = .nan }),
+        ]
+        for (name, mutate) in mutations {
+            var fixture = waterSurfaceV3Fixture()
+            var water = fixture.materials[0].waterSurface ?? MeshV3Fixture.WaterSurface()
+            mutate(&water)
+            fixture.materials[0].waterSurface = water
+            assertV3Throws(fixture) { error in
+                guard case .invalidData(let message) = error else {
+                    return XCTFail("\(name): expected invalidData, got \(error)")
+                }
+                XCTAssertTrue(
+                    message.lowercased().contains("water_surface"),
+                    "\(name): unexpected message \(message)"
+                )
+            }
+        }
+    }
+
+    func testV3WaterSurfaceRejectsInvalidScalarRanges() {
+        let mutations: [(String, (inout MeshV3Fixture.WaterSurface) -> Void)] = [
+            ("zero alpha cutoff", { $0.alphaCutoff = 0 }),
+            ("alpha cutoff high", { $0.alphaCutoff = 1.001 }),
+            ("nan alpha cutoff", { $0.alphaCutoff = .nan }),
+            ("inverted shore fade", { $0.shoreFadeEnd = 0.5 }),
+            ("equal shore fade", { $0.shoreFadeEnd = $0.shoreFadeStart }),
+            ("nan shore fade start", { $0.shoreFadeStart = .nan }),
+            ("negative warp strength", { $0.warpStrength = -0.1 }),
+            ("negative phase noise gain", { $0.phaseNoiseGain = -0.5 }),
+            ("zero warp scale", { $0.noiseWarpScale = 0 }),
+            ("negative broad scale", { $0.noiseBroadScale = -1 }),
+            ("nan caustic1 scale", { $0.noiseCaustic1Scale = .nan }),
+            ("zero caustic2 scale", { $0.noiseCaustic2Scale = 0 }),
+            ("negative bed scale", { $0.noiseBedScale = -0.2 }),
+            ("zero glint scale", { $0.noiseGlintScale = 0 }),
+            ("negative crest scale", { $0.noiseCrestScale = -1 }),
+            ("zero shore scale", { $0.noiseShoreScale = 0 }),
+            ("negative warp drift", { $0.warpDriftRadius = -0.1 }),
+            ("negative caustic1 drift", { $0.caustic1DriftRadius = -1 }),
+            ("nan caustic2 drift", { $0.caustic2DriftRadius = .nan }),
+            ("negative shore drift", { $0.shoreDriftRadius = -0.01 }),
+            ("negative crest drift", { $0.crestDriftRadius = -1 }),
+            ("zero caustic1 width", { $0.caustic1Width = 0 }),
+            ("negative caustic2 width", { $0.caustic2Width = -0.1 }),
+            ("negative caustic2 weight", { $0.caustic2Weight = -0.1 }),
+            ("caustic strength high", { $0.causticStrength = 1.1 }),
+            ("caustic strength negative", { $0.causticStrength = -0.1 }),
+            ("zero caustic max", { $0.causticMax = 0 }),
+            ("negative caustic max", { $0.causticMax = -0.4 }),
+            ("inverted caustic patch", { $0.causticPatchHigh = 0.1 }),
+            ("inverted soft line", { $0.softLineHigh = 0.2 }),
+            ("soft line factor high", { $0.softLineFactor = 1.1 }),
+            ("negative soft line factor", { $0.softLineFactor = -0.1 }),
+            ("inverted sharp line", { $0.sharpLineHigh = 0.3 }),
+            ("sharp line factor high", { $0.sharpLineFactor = 1.2 }),
+            ("line break base high", { $0.lineBreakBase = 1.1 }),
+            ("line break base negative", { $0.lineBreakBase = -0.1 }),
+            ("line break gain high", { $0.lineBreakGain = 1.3 }),
+            ("inverted line break", { $0.lineBreakHigh = 0.2 }),
+            ("inverted crest glow", { $0.crestGlowHigh = 0.1 }),
+            ("crest glow factor high", { $0.crestGlowFactor = 1.1 }),
+            ("shade hn weight high", { $0.shadeHnWeight = 1.1 }),
+            ("negative shade wave weight", { $0.shadeWaveHWeight = -0.2 }),
+            ("shade noise weight high", { $0.shadeNoiseWeight = 1.4 }),
+            ("shade add factor high", { $0.shadeAddFactor = 1.1 }),
+            ("inverted lakebed range", { $0.lakebedHigh = 0.4 }),
+            ("lakebed strength high", { $0.lakebedStrength = 1.2 }),
+            ("negative bed wobble", { $0.bedWobble = -0.05 }),
+            ("inverted shore foam", { $0.shoreFoamHigh = 0.5 }),
+            ("nan shore foam noise offset", { $0.shoreFoamNoiseOffset = .nan }),
+            ("inverted crest foam", { $0.crestFoamHigh = 0.4 }),
+            ("inverted crest foam break", { $0.crestFoamBreakHigh = 0.1 }),
+            ("foam mix high", { $0.foamMix = 1.1 }),
+            ("negative foam mix", { $0.foamMix = -0.1 }),
+            ("inverted glint noise", { $0.glintNoiseHigh = 0.4 }),
+            ("inverted glint wave", { $0.glintWaveHigh = 0.2 }),
+            ("fresnel f0 high", { $0.fresnelF0 = 1.1 }),
+            ("negative fresnel f0", { $0.fresnelF0 = -0.01 }),
+            ("inverted fresnel map", { $0.fresnelMapHigh = 0.1 }),
+            ("fresnel weight high", { $0.fresnelWeight = 1.2 }),
+            ("inverted lod", { $0.lodEnd = 10 }),
+            ("equal lod", { $0.lodEnd = $0.lodStart }),
+            ("nan lod end", { $0.lodEnd = .nan }),
+        ]
+        for (name, mutate) in mutations {
+            var fixture = waterSurfaceV3Fixture()
+            var water = fixture.materials[0].waterSurface ?? MeshV3Fixture.WaterSurface()
+            mutate(&water)
+            fixture.materials[0].waterSurface = water
+            assertV3Throws(fixture) { error in
+                guard case .invalidData(let message) = error else {
+                    return XCTFail("\(name): expected invalidData, got \(error)")
+                }
+                XCTAssertTrue(
+                    message.lowercased().contains("water_surface"),
+                    "\(name): unexpected message \(message)"
+                )
+            }
+        }
+    }
+
+    func testV3WaterSurfaceRejectsInvalidColors() {
+        let mutations: [(String, (inout MeshV3Fixture.WaterSurface) -> Void)] = [
+            ("negative l1", { $0.l1Color2.0 = -0.01 }),
+            ("nan l1", { $0.l1Color4.1 = .nan }),
+            ("inf lakebed", { $0.lakebedColor0.2 = .infinity }),
+            ("negative crest", { $0.crestColor3.2 = -1 }),
+            ("nan glint", { $0.glintColor.0 = .nan }),
+            ("negative foam", { $0.foamColor.1 = -0.2 }),
+            ("nan crest glow", { $0.crestGlowColor.2 = .nan }),
+            ("inf soft line color", { $0.softLineColor.0 = .infinity }),
+            ("negative sharp line color", { $0.sharpLineColor.1 = -0.1 }),
+            ("nan caustic line color", { $0.causticLineColor.2 = .nan }),
+            ("inf fresnel sky", { $0.fresnelSkyColor.0 = .infinity }),
+        ]
+        for (name, mutate) in mutations {
+            var fixture = waterSurfaceV3Fixture()
+            var water = fixture.materials[0].waterSurface ?? MeshV3Fixture.WaterSurface()
+            mutate(&water)
+            fixture.materials[0].waterSurface = water
+            assertV3Throws(fixture) { error in
+                guard case .invalidData(let message) = error else {
+                    return XCTFail("\(name): expected invalidData, got \(error)")
+                }
+                XCTAssertTrue(
+                    message.lowercased().contains("water_surface"),
+                    "\(name): unexpected message \(message)"
+                )
+            }
+        }
+    }
+
+    func testV3WaterSurfaceReservedScalarsMustBeZeroBits() {
+        let encoded = [UInt8](waterSurfaceV3Fixture().encoded())
+        // No UV scroll: the base record is 24 bytes and the block follows it.
+        let blockStart = 28 + 3 * 40 + 3 * 4 + 12 + 24
+        // 5 geometry waves (120) + 6 ripple waves (192) + 64 scalars (256)
+        // reach the two reserved zero floats at block offsets 568/572.
+        let reservedOffset = blockStart + 120 + 192 + 256
+        for poke in [reservedOffset, reservedOffset + 4] {
+            var bytes = encoded
+            bytes[poke] = 1
+            do {
+                _ = try GaussianSplatMeshLayer.load(data: Data(bytes))
+                XCTFail("Expected non-zero water_surface reserved scalar to be rejected")
+            } catch let error as GaussianSplatMeshLayerError {
+                guard case .invalidData(let message) = error else {
+                    return XCTFail("Expected invalidData, got \(error)")
+                }
+                XCTAssertTrue(message.lowercased().contains("reserved"))
+            } catch {
+                XCTFail("Unexpected error: \(error)")
+            }
+        }
+    }
+
+    func testV3WaterSurfaceRequiresOpaqueFlagsAndTexture() {
+        // Single blend flags hit the kind-specific opaque rejection; the
+        // additive+alpha combination keeps the generic mutual-exclusion
+        // error shared by every kind.
+        for flag: UInt16 in [0x4, 0x8] {
+            var fixture = waterSurfaceV3Fixture()
+            fixture.materials[0].flags = 0x1 | flag
+            assertV3Throws(fixture) { error in
+                guard case .invalidData(let message) = error else {
+                    return XCTFail(
+                        "Expected invalidData for water_surface blend flag \(flag), got \(error)"
+                    )
+                }
+                XCTAssertTrue(message.lowercased().contains("opaque"))
+            }
+        }
+        var combined = waterSurfaceV3Fixture()
+        combined.materials[0].flags = 0x1 | 0xC
+        assertV3Throws(combined) { error in
+            guard case .invalidData = error else {
+                return XCTFail("Expected invalidData for water_surface blend flag 0xC, got \(error)")
+            }
+        }
+        var untextured = waterSurfaceV3Fixture()
+        untextured.materials[0].textureIndex = -1
+        assertV3Throws(untextured) { error in
+            guard case .invalidReference(let message) = error else {
+                return XCTFail("Expected invalidReference for untextured water_surface, got \(error)")
+            }
+            XCTAssertTrue(message.lowercased().contains("water_surface"))
+        }
+        var badTexture = waterSurfaceV3Fixture()
+        badTexture.materials[0].textureIndex = 5
+        assertV3Throws(badTexture) { error in
+            guard case .invalidReference = error else {
+                return XCTFail("Expected invalidReference for out-of-range texture, got \(error)")
+            }
+        }
+    }
+
+    func testV3WaterSurfaceAcceptsBoundaryValues() throws {
+        var fixture = waterSurfaceV3Fixture()
+        var water = fixture.materials[0].waterSurface ?? MeshV3Fixture.WaterSurface()
+        // All-inactive wave slots, the maximal cutoff, zero weights and an
+        // arbitrary (finite) color alpha are all valid authoring states.
+        water.geoWaves = [.init(), .init(), .init(), .init(), .init()]
+        water.rippleWaves = [.init(), .init(), .init(), .init(), .init(), .init()]
+        water.alphaCutoff = 1.0
+        water.caustic2Weight = 0
+        water.causticMax = 0.05
+        water.fresnelWeight = 0
+        water.foamMix = 0
+        water.shadeAddFactor = 0
+        water.lodEnd = 400
+        water.l1Color0.3 = 0.5
+        fixture.materials[0].waterSurface = water
+        let layer = try GaussianSplatMeshLayer.load(data: fixture.encoded())
+        let params = try XCTUnwrap(layer.materials.first?.waterSurface)
+        XCTAssertEqual(params.alphaCutoff, 1.0, accuracy: 1e-6)
+        XCTAssertEqual(params.geometryWaves.map(\.amplitude), Array(repeating: 0, count: 5))
+        XCTAssertEqual(params.rippleWaves.count, 6)
+        XCTAssertEqual(params.fresnelWeight, 0, accuracy: 1e-6)
+        XCTAssertEqual(params.lodEnd, 400, accuracy: 1e-5)
+    }
 }
 
 // MARK: - GMSL v3 GPU layout, animation gating and shader source constraints
@@ -1066,6 +1739,8 @@ final class MeshLayerV3RenderContractTests: XCTestCase {
             "meshLayerStylizedVertex",
             "meshLayerStylizedFragment",
             "meshLayerWaterFragment",
+            "meshLayerWaterVertex",
+            "meshLayerWaterSurfaceFragment",
             "meshLayerLawnVertex",
             "meshLayerLawnFragment",
             "meshLayerGrassGroundFragment",
@@ -1083,7 +1758,8 @@ final class MeshLayerV3RenderContractTests: XCTestCase {
         XCTAssertEqual(GaussianSplatMeshMaterialKind.lawn.rawValue, 3)
         XCTAssertEqual(GaussianSplatMeshMaterialKind.grassGround.rawValue, 4)
         XCTAssertEqual(GaussianSplatMeshMaterialKind.grassBlades.rawValue, 5)
-        XCTAssertEqual(GaussianSplatMeshMaterialKind.allCases.count, 6)
+        XCTAssertEqual(GaussianSplatMeshMaterialKind.waterSurface.rawValue, 6)
+        XCTAssertEqual(GaussianSplatMeshMaterialKind.allCases.count, 7)
     }
 
     func testV3ShaderDefinesWaterGrassAndLawnBranches() throws {
@@ -1213,6 +1889,7 @@ final class MeshLayerV3RenderContractTests: XCTestCase {
         for entry in [
             "vertex MeshVaryings meshLayerVertex",
             "vertex MeshStylizedVaryings meshLayerStylizedVertex",
+            "vertex MeshWaterVaryings meshLayerWaterVertex",
             "vertex MeshLawnVaryings meshLayerLawnVertex",
             "vertex MeshGrassBladesVaryings meshLayerGrassBladesVertex",
         ] {
@@ -1292,7 +1969,8 @@ final class MeshLayerV3RenderContractTests: XCTestCase {
         for needle in [
             "GMSL v3", "v1/v2/v3", "water", "lawn", "grass_ground",
             "grass_blades", "shell", "320-byte", "16-byte", "76-byte",
-            "0.8 API line",
+            "water_surface", "880-byte", "meshLayerWaterVertex",
+            "meshLayerWaterSurfaceFragment", "0.9 API line",
         ] {
             XCTAssertTrue(readme.contains(needle), "README missing \(needle)")
         }
@@ -1305,6 +1983,8 @@ final class MeshLayerV3RenderContractTests: XCTestCase {
             "grass_ground", "grass_blades", "320-byte", "16-byte",
             "76-byte", "shellCount", "amplification_id",
             "params5", "meshLayerGrassGroundFragment",
+            "water_surface", "880-byte", "meshLayerWaterVertex",
+            "meshLayerWaterSurfaceFragment", "Gerstner", "fresnel",
         ] {
             XCTAssertTrue(formatDoc.contains(needle), "mesh-layer-format missing \(needle)")
         }
@@ -1314,6 +1994,293 @@ final class MeshLayerV3RenderContractTests: XCTestCase {
             ),
             encoding: .utf8
         )
-        XCTAssertTrue(version.contains("0.8.0"))
+        XCTAssertTrue(version.contains("0.9.0"))
+    }
+
+    // MARK: GMSL v3 water_surface render contract
+
+    func testV3WaterSurfaceUniformLayoutStridesAndOffsets() throws {
+        XCTAssertEqual(GaussianMeshGPUFormat.waterSurfaceMaterialUniformsStride, 960)
+        XCTAssertEqual(MemoryLayout<GaussianMeshWaterSurfaceMaterialUniforms>.stride, 960)
+        // 3 base fields + 5 geometry waves x 2 + 6 ripple waves x 2
+        // + 16 scalar groups + 19 colors = 60 float4 fields, all asserted.
+        let fields: [(String, KeyPath<GaussianMeshWaterSurfaceMaterialUniforms, SIMD4<Float>>, Int)] = [
+            ("color", \.color, 0),
+            ("uvScroll", \.uvScroll, 16),
+            ("emissivePulse", \.emissivePulse, 32),
+            ("geoWave0", \.geoWave0, 48),
+            ("geoWave0Amp", \.geoWave0Amp, 64),
+            ("geoWave1", \.geoWave1, 80),
+            ("geoWave1Amp", \.geoWave1Amp, 96),
+            ("geoWave2", \.geoWave2, 112),
+            ("geoWave2Amp", \.geoWave2Amp, 128),
+            ("geoWave3", \.geoWave3, 144),
+            ("geoWave3Amp", \.geoWave3Amp, 160),
+            ("geoWave4", \.geoWave4, 176),
+            ("geoWave4Amp", \.geoWave4Amp, 192),
+            ("rippleWave0", \.rippleWave0, 208),
+            ("rippleWave0Amp", \.rippleWave0Amp, 224),
+            ("rippleWave1", \.rippleWave1, 240),
+            ("rippleWave1Amp", \.rippleWave1Amp, 256),
+            ("rippleWave2", \.rippleWave2, 272),
+            ("rippleWave2Amp", \.rippleWave2Amp, 288),
+            ("rippleWave3", \.rippleWave3, 304),
+            ("rippleWave3Amp", \.rippleWave3Amp, 320),
+            ("rippleWave4", \.rippleWave4, 336),
+            ("rippleWave4Amp", \.rippleWave4Amp, 352),
+            ("rippleWave5", \.rippleWave5, 368),
+            ("rippleWave5Amp", \.rippleWave5Amp, 384),
+            ("scalars0", \.scalars0, 400),
+            ("scalars1", \.scalars1, 416),
+            ("scalars2", \.scalars2, 432),
+            ("scalars3", \.scalars3, 448),
+            ("scalars4", \.scalars4, 464),
+            ("scalars5", \.scalars5, 480),
+            ("scalars6", \.scalars6, 496),
+            ("scalars7", \.scalars7, 512),
+            ("scalars8", \.scalars8, 528),
+            ("scalars9", \.scalars9, 544),
+            ("scalars10", \.scalars10, 560),
+            ("scalars11", \.scalars11, 576),
+            ("scalars12", \.scalars12, 592),
+            ("scalars13", \.scalars13, 608),
+            ("scalars14", \.scalars14, 624),
+            ("scalars15", \.scalars15, 640),
+            ("l1Color0", \.l1Color0, 656),
+            ("l1Color1", \.l1Color1, 672),
+            ("l1Color2", \.l1Color2, 688),
+            ("l1Color3", \.l1Color3, 704),
+            ("l1Color4", \.l1Color4, 720),
+            ("lakebedColor0", \.lakebedColor0, 736),
+            ("lakebedColor1", \.lakebedColor1, 752),
+            ("crestColor0", \.crestColor0, 768),
+            ("crestColor1", \.crestColor1, 784),
+            ("crestColor2", \.crestColor2, 800),
+            ("crestColor3", \.crestColor3, 816),
+            ("crestColor4", \.crestColor4, 832),
+            ("glintColor", \.glintColor, 848),
+            ("foamColor", \.foamColor, 864),
+            ("crestGlowColor", \.crestGlowColor, 880),
+            ("softLineColor", \.softLineColor, 896),
+            ("sharpLineColor", \.sharpLineColor, 912),
+            ("causticLineColor", \.causticLineColor, 928),
+            ("fresnelSkyColor", \.fresnelSkyColor, 944),
+        ]
+        for (name, keyPath, expected) in fields {
+            XCTAssertEqual(
+                MemoryLayout<GaussianMeshWaterSurfaceMaterialUniforms>.offset(of: keyPath),
+                expected,
+                "water_surface uniform field \(name) offset mismatch"
+            )
+        }
+        try GaussianMeshGPUFormat.validateLayout()
+    }
+
+    func testV3WaterSurfaceShaderFamilyDispatch() throws {
+        let layer = try GaussianSplatMeshLayer.load(data: waterSurfaceV3Fixture().encoded())
+        let material = try XCTUnwrap(layer.materials.first)
+        XCTAssertEqual(
+            try GaussianMeshShaderFamily.resolve(
+                layerVersion: layer.version, material: material, materialIndex: 0
+            ),
+            .waterSurface
+        )
+        XCTAssertEqual(
+            try GaussianMeshShaderFamily.resolve(
+                layerVersion: 3,
+                material: GaussianSplatMeshMaterial(
+                    textureIndex: 0,
+                    kind: .waterSurface,
+                    waterSurface: GaussianSplatMeshWaterSurfaceParameters()
+                ),
+                materialIndex: 0
+            ),
+            .waterSurface
+        )
+        // Missing parameters, missing texture or foreign payloads reject.
+        XCTAssertThrowsError(try GaussianMeshShaderFamily.resolve(
+            layerVersion: 3,
+            material: GaussianSplatMeshMaterial(textureIndex: 0, kind: .waterSurface),
+            materialIndex: 0
+        ))
+        XCTAssertThrowsError(try GaussianMeshShaderFamily.resolve(
+            layerVersion: 3,
+            material: GaussianSplatMeshMaterial(
+                textureIndex: 0, kind: .waterSurface,
+                water: GaussianSplatMeshWaterParameters(),
+                waterSurface: GaussianSplatMeshWaterSurfaceParameters()
+            ),
+            materialIndex: 0
+        ))
+        XCTAssertThrowsError(try GaussianMeshShaderFamily.resolve(
+            layerVersion: 3,
+            material: GaussianSplatMeshMaterial(
+                textureIndex: 0, style: GaussianSplatMeshMaterialStyle(),
+                kind: .waterSurface,
+                waterSurface: GaussianSplatMeshWaterSurfaceParameters()
+            ),
+            materialIndex: 0
+        ))
+        XCTAssertThrowsError(try GaussianMeshShaderFamily.resolve(
+            layerVersion: 3,
+            material: GaussianSplatMeshMaterial(
+                kind: .waterSurface,
+                waterSurface: GaussianSplatMeshWaterSurfaceParameters()
+            ),
+            materialIndex: 0
+        ))
+        // Other kinds must not carry water_surface parameters.
+        XCTAssertThrowsError(try GaussianMeshShaderFamily.resolve(
+            layerVersion: 3,
+            material: GaussianSplatMeshMaterial(
+                kind: .unlit,
+                waterSurface: GaussianSplatMeshWaterSurfaceParameters()
+            ),
+            materialIndex: 0
+        ))
+        XCTAssertThrowsError(try GaussianMeshShaderFamily.resolve(
+            layerVersion: 3,
+            material: GaussianSplatMeshMaterial(
+                textureIndex: 0, kind: .grassGround,
+                grassGround: GaussianSplatMeshGrassGroundParameters(),
+                waterSurface: GaussianSplatMeshWaterSurfaceParameters()
+            ),
+            materialIndex: 0
+        ))
+    }
+
+    func testV3WaterSurfaceShaderDefinesVertexAndFragmentBranches() throws {
+        let shader = try shaderSource()
+        XCTAssertTrue(shader.contains("struct MeshWaterSurfaceMaterialUniforms"))
+        XCTAssertTrue(shader.contains("vertex MeshWaterVaryings meshLayerWaterVertex"))
+        XCTAssertTrue(shader.contains("fragment float4 meshLayerWaterSurfaceFragment"))
+
+        let vertexBlock = try sourceBlock(
+            shader,
+            from: "vertex MeshWaterVaryings meshLayerWaterVertex",
+            to: "fragment float4 meshLayerWaterSurfaceFragment"
+        )
+        // Gerstner geometry waves: rest world position, shoreT fade, gated
+        // Mesh time, analytic normal, shore-faded height, rest XZ varying.
+        for needle in [
+            "[[vertex_id]]", "[[amplification_id]]",
+            "u.worldModel", "u.viewProjectionModel", "u.timeParams.x",
+            "v.color.a", "material.geoWave0", "material.geoWave4Amp",
+            "material.scalars0.y", "material.scalars0.z",
+            "sin(phi)", "cos(phi)", "cross(binormal, tangent)",
+            "out.waveH", "out.geoNormal", "out.restWorldXZ",
+            "out.shoreT", "out.cameraWorld", "out.time",
+        ] {
+            XCTAssertTrue(vertexBlock.contains(needle), "water_surface vertex missing \(needle)")
+        }
+        XCTAssertFalse(vertexBlock.contains("render_target_array_index"))
+        XCTAssertFalse(vertexBlock.contains("viewport_array_index"))
+
+        let fragmentBlock = try sourceBlock(
+            shader,
+            from: "fragment float4 meshLayerWaterSurfaceFragment",
+            to: "// MARK: - Stereo post processing"
+        )
+        for needle in [
+            "material.scalars0.x",                       // alphaCutoff discard
+            "discard_fragment()",
+            "in.restWorldXZ",                            // patterns sample rest coords
+            "noiseTexture.sample",
+            "6.2831853 * in.time / 5.0",                 // circular noise drift
+            "material.rippleWave0", "material.rippleWave5Amp",
+            "material.scalars15",
+            "meshEaseRamp5", "meshEaseRampScalar", "smoothstep",
+            "in.waveH", "in.geoNormal", "in.cameraWorld", "in.time",
+            "material.l1Color0", "material.lakebedColor0", "material.crestColor0",
+            "material.crestGlowColor.rgb", "material.softLineColor.rgb",
+            "material.sharpLineColor.rgb", "material.causticLineColor.rgb",
+            "material.fresnelSkyColor.rgb", "material.foamColor.rgb",
+            "material.glintColor.rgb",
+            "material.color.rgb", "meshLayerApplyEmissivePulse",
+            "float4(rgb, 1.0)",
+            "in.worldPosition - in.cameraWorld",        // LOD/Fresnel use the
+                                                        // displaced position
+        ] {
+            XCTAssertTrue(fragmentBlock.contains(needle), "water_surface fragment missing \(needle)")
+        }
+        // Procedural noise fields never sample the displaced world position.
+        XCTAssertFalse(fragmentBlock.contains("in.worldPosition.xz *"))
+        XCTAssertFalse(fragmentBlock.contains("render_target_array_index"))
+        XCTAssertFalse(fragmentBlock.contains("viewport_array_index"))
+    }
+
+    func testV3WaterSurfaceUsesGatedMeshTime() throws {
+        let shader = try shaderSource()
+        let vertexBlock = try sourceBlock(
+            shader,
+            from: "vertex MeshWaterVaryings meshLayerWaterVertex",
+            to: "fragment float4 meshLayerWaterSurfaceFragment"
+        )
+        // The Gerstner phase advances only with gated Mesh time, so disabling
+        // animation (or Reduce Motion) freezes the authored t = 0 wave shape.
+        XCTAssertTrue(vertexBlock.contains("float phi = k * dot(restXZ, D) - omega * u.timeParams.x + phase0"))
+        XCTAssertTrue(vertexBlock.contains("out.time = u.timeParams.x"))
+        let fragmentBlock = try sourceBlock(
+            shader,
+            from: "fragment float4 meshLayerWaterSurfaceFragment",
+            to: "// MARK: - Stereo post processing"
+        )
+        XCTAssertTrue(fragmentBlock.contains("in.time"))
+        // Frozen time 0 keeps the vertex and fragment poses authored and static.
+        let disabled = GaussianSplatRenderConfiguration(
+            meshAnimation: GaussianSplatMeshAnimationConfiguration(isEnabled: false)
+        )
+        XCTAssertEqual(
+            GaussianMeshAnimationResolver.meshTime(frameTime: 12.25, configuration: disabled),
+            0.0
+        )
+    }
+
+    func testV3WaterSurfaceResourcesBuildDedicatedPipeline() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("Metal device unavailable in this test environment")
+        }
+        // A one-pixel opaque PNG stands in for the tileable RGBA noise texture.
+        let png = try XCTUnwrap(Data(
+            base64Encoded:
+                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+        ))
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("gsr-water-surface-test-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try png.write(to: directory.appendingPathComponent("water_surface_noise.png"))
+
+        let layer = try GaussianSplatMeshLayer.load(data: waterSurfaceV3Fixture().encoded())
+        try layer.validateTexturesExist(relativeTo: directory)
+        let registration = GaussianSplatMeshLayerRegistration(
+            name: "water_surface_v3",
+            stage: .background,
+            layer: layer,
+            textureBaseURL: directory
+        )
+        let composition = try GaussianSplatSceneComposition(layers: [registration])
+        let environment = GaussianSplatResourceEnvironment(
+            device: device,
+            colorFormat: .rgba8Unorm,
+            depthFormat: .depth32Float,
+            stencilFormat: .invalid,
+            sampleCount: 1,
+            maxVertexAmplificationCount: 1
+        )
+        var failures: [String] = []
+        let resources = GaussianSplatMeshResources.make(
+            composition: composition,
+            environment: environment,
+            logger: .disabled,
+            onFailure: { failures.append($0) }
+        )
+        XCTAssertEqual(failures, [])
+        let gpuLayer = try XCTUnwrap(resources?.layers.first)
+        XCTAssertEqual(gpuLayer.submeshes.count, 1)
+        let submesh = try XCTUnwrap(gpuLayer.submeshes.first)
+        XCTAssertEqual(submesh.family, .waterSurface)
+        XCTAssertEqual(submesh.instanceCount, 1)
+        XCTAssertNotNil(submesh.waterSurface)
     }
 }

@@ -44,7 +44,8 @@ must be 0. v2 follows every material record with a fixed 112-byte style record;
 v3 adds an explicit `kind` byte and a kind-dependent fixed parameter block
 (see "GMSL v3 explicit material kinds"): `unlit` 0 bytes, `stylized` 112,
 `water` 320 (v21 five-layer procedural lake), `lawn` 76 (legacy shell lawn),
-`grass_ground` 16 and `grass_blades` 0.
+`grass_ground` 16, `grass_blades` 0 and `water_surface` 880 (v22 animated
+lake with a required noise texture).
 
 ## Header (28 bytes)
 
@@ -245,7 +246,7 @@ every material record just like v2):
 | Offset | Size | Type | Field | Notes |
 |---:|---:|---|---|---|
 | 0 | 2 | `u16` | `flags` | same bits as v1/v2 (`0x000F`); additive + alpha rejected |
-| 2 | 1 | `u8` | `kind` | `0` unlit, `1` stylized, `2` water, `3` lawn, `4` grass_ground, `5` grass_blades; other values rejected |
+| 2 | 1 | `u8` | `kind` | `0` unlit, `1` stylized, `2` water, `3` lawn, `4` grass_ground, `5` grass_blades, `6` water_surface; other values rejected |
 | 3 | 1 | `u8` | `reserved` | must be 0 |
 | 4 | 16 | 4 × `f32` | `color` | linear RGBA; RGB finite ≥ 0, A finite in `0...1` |
 | 20 | 4 | `i32` | `textureIndex` | `-1` or `0 <= index < textureCount` |
@@ -263,6 +264,7 @@ IEEE-754 binary32 and there is no padding between records or fields.
 | 3 | `lawn` | 76 | required (legacy shell lawn) |
 | 4 | `grass_ground` | 16 | required |
 | 5 | `grass_blades` | 0 | must be `-1` (untextured) |
+| 6 | `water_surface` | 880 | required (tileable RGBA noise texture) |
 
 - **`kind = 0` unlit** — 0-byte block. Any valid blend flags. Renders through
   the base unlit pipeline (`meshLayerVertex`/`meshLayerFragment`: multiply +
@@ -286,6 +288,13 @@ IEEE-754 binary32 and there is no padding between records or fields.
 - **`kind = 5` grass_blades** — 0-byte block. `alpha`/`additive` clear;
   `textureIndex` MUST be `-1`. Standard material `color` (linear RGBA) is the
   only color multiplier.
+- **`kind = 6` water_surface** — 880-byte block (v22 animated lake). The
+  `alpha` and `additive` blend flags must be clear (opaque output with a
+  `shoreT > alphaCutoff` discard); the material is expected non-emissive and
+  the shader applies (but normally skips) the shared emissive-pulse path.
+  `textureIndex >= 0` is REQUIRED and must reference the tileable RGBA noise
+  texture (repeat wrap on both axes, 512×512 recommended); the shader ignores
+  UV scrolling. See the block layout below.
 
 #### `kind = 2` water block (320 bytes)
 
@@ -358,6 +367,77 @@ palette, e.g. the night teal palette lives in the asset generator):
 No parameter block. Material `color`, vertex colors and vertex style bytes
 carry all inputs.
 
+#### `kind = 6` water_surface block (880 bytes)
+
+Offsets are relative to the start of the water_surface block. All floats are
+little-endian IEEE-754 binary32.
+
+| Offset | Bytes | Field(s) | Validation |
+|---:|---:|---|---|
+| 0 | 120 | 5 geometry waves × 6 `f32`: `k, dirX, dirZ, omega, amplitude, phase0` | all finite; `k >= 0`; `amplitude >= 0`; if `amplitude > 0` then `k > 0` and `(dirX, dirZ)` non-zero (inactive slots are zero; unit directions are the authoring convention) |
+| 120 | 192 | 6 ripple waves × 8 `f32`: `k, dirX, dirZ, omega, amplitude, phase0, phaseNoiseWeight, lineWeight` | as above plus `phaseNoiseWeight` and `lineWeight` each in `0...1` |
+| 312 | 256 | 64 named scalars (see the order below) | see the scalar rules below |
+| 568 | 8 | 2 reserved `f32` slots | raw bits MUST be zero |
+| 576 | 304 | 19 RGBA entries (4 × `f32` each) | linear RGB finite `>= 0`; alpha channel finite and unused (the deterministic encoder writes `1.0`) |
+
+The 64 scalars appear in this exact order:
+
+`alphaCutoff`, `shoreFadeStart`, `shoreFadeEnd`, `warpStrength`,
+`phaseNoiseGain`, `noiseWarpScale`, `noiseBroadScale`,
+`noiseCaustic1Scale`, `noiseCaustic2Scale`, `noiseBedScale`,
+`noiseGlintScale`, `noiseCrestScale`, `noiseShoreScale`, `warpDriftRadius`,
+`caustic1DriftRadius`, `caustic2DriftRadius`, `shoreDriftRadius`,
+`crestDriftRadius`, `caustic1Width`, `caustic2Width`, `caustic2Weight`,
+`causticStrength`, `causticMax`, `causticPatchLow`, `causticPatchHigh`,
+`softLineLow`, `softLineHigh`, `softLineFactor`, `sharpLineLow`,
+`sharpLineHigh`, `sharpLineFactor`, `lineBreakBase`, `lineBreakGain`,
+`lineBreakLow`, `lineBreakHigh`, `crestGlowLow`, `crestGlowHigh`,
+`crestGlowFactor`, `shadeHnWeight`, `shadeWaveHWeight`, `shadeNoiseWeight`,
+`shadeAddFactor`, `lakebedLow`, `lakebedHigh`, `lakebedStrength`,
+`bedWobble`, `shoreFoamLow`, `shoreFoamHigh`, `shoreFoamNoiseOffset`,
+`crestFoamLow`, `crestFoamHigh`, `crestFoamBreakLow`, `crestFoamBreakHigh`,
+`foamMix`, `glintNoiseLow`, `glintNoiseHigh`, `glintWaveLow`, `glintWaveHigh`,
+`fresnelF0`, `fresnelMapLow`, `fresnelMapHigh`, `fresnelWeight`, `lodStart`,
+`lodEnd`.
+
+Scalar rules (each value finite):
+
+- `alphaCutoff` in `(0, 1]`.
+- Range pairs must satisfy `low < high`: `shoreFadeStart/End`,
+  `causticPatchLow/High`, `softLineLow/High`, `sharpLineLow/High`,
+  `lineBreakLow/High`, `crestGlowLow/High`, `lakebedLow/High`,
+  `shoreFoamLow/High`, `crestFoamLow/High`, `crestFoamBreakLow/High`,
+  `glintNoiseLow/High`, `glintWaveLow/High`, `fresnelMapLow/High`,
+  `lodStart/lodEnd`.
+- Factors/weights in `0...1`: `softLineFactor`, `sharpLineFactor`,
+  `lineBreakBase`, `lineBreakGain`, `crestGlowFactor`, `shadeHnWeight`,
+  `shadeWaveHWeight`, `shadeNoiseWeight`, `shadeAddFactor`,
+  `lakebedStrength`, `foamMix`, `causticStrength`, `fresnelWeight`,
+  `fresnelF0` (a reflectance).
+- Positive: the eight noise scales (`noiseWarpScale`, `noiseBroadScale`,
+  `noiseCaustic1Scale`, `noiseCaustic2Scale`, `noiseBedScale`,
+  `noiseGlintScale`, `noiseCrestScale`, `noiseShoreScale`) and
+  `causticMax` (the caustic ridge smoothstep also needs `caustic1Width` and
+  `caustic2Width > 0`).
+- Non-negative: the five drift radii (`warpDriftRadius`,
+  `caustic1DriftRadius`, `caustic2DriftRadius`, `shoreDriftRadius`,
+  `crestDriftRadius`), `warpStrength`, `phaseNoiseGain`, `caustic2Weight` and
+  `bedWobble`.
+- Finite only: `shoreFoamNoiseOffset`.
+
+The 19 RGBA entries in order: `l1Color0..4` (depth stops at `shoreT`
+0.0/0.30/0.62/0.85/1.0), `lakebedColor0..1`, `crestColor0..4` (shade stops at
+`shadeT` 0.0/0.55/0.78/0.92/1.0), `glintColor`, `foamColor`, `crestGlowColor`,
+`softLineColor`, `sharpLineColor`, `causticLineColor`, `fresnelSkyColor`.
+
+Authoring notes (checked by the asset pipeline, not the decoder): angular
+frequencies use `omega = 2π·n/5` (integer `n`) and noise drifts use the
+circular `θ = 2π·t/5` so the loop closes seamlessly over 5 seconds; the
+`shoreFade` band should be wider than about `0.02` because the 8-bit vertex
+alpha quantizes `shoreT` in steps of ~0.0039; geometry wave lengths should
+stay at least four times the lake mesh edge length; `alphaCutoff` keeps the
+v21-compatible `0.9925` default.
+
 ### v3 shader behavior and GPU layouts
 
 - **Per-material dispatch:** every GMSL v3 material selects its pipeline
@@ -365,6 +445,8 @@ carry all inputs.
   (`meshLayerVertex`/`meshLayerFragment`, legacy GPU vertex/uniform layout),
   `stylized` through `meshLayerStylizedVertex`/`meshLayerStylizedFragment`,
   `water` through `meshLayerStylizedVertex` + `meshLayerWaterFragment`,
+  `water_surface` through `meshLayerWaterVertex` +
+  `meshLayerWaterSurfaceFragment`,
   `lawn` through `meshLayerLawnVertex`/`meshLayerLawnFragment`,
   `grass_ground` through `meshLayerStylizedVertex` +
   `meshLayerGrassGroundFragment`, and `grass_blades` through
@@ -379,7 +461,11 @@ carry all inputs.
   frame `W = (0.9271839, 0, 0.3746066)` and
   `perp(W) = (-0.3746066, 0, 0.9271839)`; water instead uses polar coordinates
   `(r, theta)` around `origin`, expressed in the same render/world XZ space
-  as shaded `worldPosition` (after `worldModel`/layer alignment). In the
+  as shaded `worldPosition` (after `worldModel`/layer alignment);
+  water_surface wave directions and all its procedural fields are authored
+  in that same aligned render-space XZ (geometry waves typically share the
+  22° wind frame `W`/`perp(W)` so the lake reads as wind-driven with the
+  grass). In the
   Hero-aligned progressive scene the viewport/wearer sits at local surface XZ
   `(0, 0)`, so radii grow outward from there toward the island and far shore
   as `K * (r - speed * t)`. Noise is a
@@ -436,6 +522,71 @@ carry all inputs.
   `float4` at offsets 48..128), `l1Color0..4` (144..208), `lakebedColor0..1`
   (224..240), `crestColor0..4` (256..320), `goldColor` (336), `foamColor`
   (352). Color alphas in the uniform are written `1.0`.
+- **Water surface (`kind = 6`, v22 animated lake):** opaque, one draw call per
+  submesh, dedicated `meshLayerWaterVertex` + `meshLayerWaterSurfaceFragment`
+  pipeline, no new render stage/attachment/depth/cull behavior. The vertex
+  stage transforms the rest position by `worldModel` into aligned render
+  space, takes `shoreT` from the vertex color alpha and computes
+  `shoreFade = 1 - smoothstep(shoreFadeStart, shoreFadeEnd, shoreT)`. Five
+  Gerstner geometry waves with `phase = k*dot(restWorld.xz, D) - omega*t +
+  phase0` (gated Mesh time) sum to a vertical displacement
+  `shoreFade * Σ A sin(phase)` centred on `y = 0` (no ground bias) and a
+  horizontal orbital displacement `shoreFade * Σ A*D cos(phase)`; the
+  normalized height is `waveH = clamp(shoreFade * Σ A sin / max(Σ A, 1e-4),
+  -1, 1)` and the analytic world Y-up normal comes from the tangent/binormal
+  partial-derivative cross product of the same shore-faded sum. The world
+  displacement is mapped back through the inverse of the layer transform's
+  linear part so local, clip and displaced world positions stay exact.
+  Varyings: displaced `worldPosition`, undisplaced `restWorldXZ`, `waveH`,
+  analytic `geoNormal`, `shoreT`, per-eye `cameraWorld` and flat gated
+  `time`. The fragment discards `shoreT > alphaCutoff` and evaluates every
+  procedural field on `restWorldXZ` (never the displaced `worldPosition`,
+  which is used only for the distance LOD and the Fresnel view vector): one
+  RGBA sample at `noiseWarpScale` with the circular `θ = 2π·t/5` drift at
+  `warpDriftRadius` supplies the domain-warp vector (RG; offset
+  `(warp - 0.5) * 2 * warpStrength`) and phase noise (B; `(B - 0.5) * 2 *
+  phaseNoiseGain`), the A channel at `noiseBroadScale` is the static
+  broad/break noise, and further samples reuse the channels at their own
+  scales/drifts (caustic fields rotate the sample coordinates to
+  decorrelate). Six ripple waves with `phase = k*dot(warpedXZ, D) -
+  omega*t + phase0 + phaseNoiseWeight * phaseNoise` produce the normalized
+  height `hN`, the analytic gradient `(gx, gy) = Σ A*k*D*cos(phase)` and the
+  crest-line field `lineH = Σ lineWeight*A*sin / max(Σ lineWeight*A, 1e-4)`.
+  Layers: L1 five-stop EASE ramp on `shoreT` (stops 0.30/0.62/0.85); L1b
+  lakebed mottle (B channel at `noiseBedScale`, sampled at
+  `restXZ - bedWobble*(gx, gy)`) gated to `lakebedLow..High` by
+  `lakebedStrength`; L2 shade bands `clamp(0.5 + shadeHnWeight*hN +
+  shadeWaveHWeight*waveH + shadeNoiseWeight*(broad - 0.5), 0, 1)` through
+  the five-stop crest ramp added with `shadeAddFactor`; crest glow
+  `smoothstep(crestGlowLow, crestGlowHigh, waveH) * crestGlowFactor`; soft
+  line, sharp line (with the `lineBreakBase + lineBreakGain*smoothstep(...)`
+  break mix) and two caustic contour fields `1 - smoothstep(0, width,
+  |N - 0.5|)` combined as `min((C1 + caustic2Weight*C2) * causticStrength,
+  causticMax)` and gated by `smoothstep(causticPatchLow, causticPatchHigh,
+  broad)`; then the moving normal `normalize(float3(geoNormal.x/max(geoNormal.y,
+  0.05) - gx, 1, ... - gy))` drives Schlick Fresnel
+  `fresnelF0 + (1 - fresnelF0)*(1 - N·V)^5` mapped by
+  `smoothstep(fresnelMapLow, fresnelMapHigh, F) * fresnelWeight` toward
+  `fresnelSkyColor` (before foam/glint; weight 0 disables); foam = MAX of the
+  shore band (`shoreT + shoreFoamNoiseOffset*(shoreNoise - 0.5)` ramp, kept
+  unfaded for a clean waterline) and the crest foam
+  (`smoothstep(crestFoamLow, crestFoamHigh, waveH) * smoothstep(crestFoamBreakLow,
+  crestFoamBreakHigh, crestNoise)`, distance faded) mixed with `foamMix`;
+  finally a single glint mix after foam:
+  `clamp((glintNoise - glintNoiseLow)/(glintNoiseHigh - glintNoiseLow), 0, 1)
+  * smoothstep(glintWaveLow, glintWaveHigh, waveH) * lodFade` toward
+  `glintColor`. Crest glow, soft/sharp lines, caustic, crest foam and glint
+  all multiply the distance envelope `lodFade = 1 - smoothstep(lodStart,
+  lodEnd, length((worldPosition - cameraWorld).xz))`. Output multiplies the
+  linear material color, applies the shared emissive-pulse helper and writes
+  opaque alpha 1. GPU material uniform
+  (`MeshWaterSurfaceMaterialUniforms`) is 960 bytes: 3 base `float4`, each of
+  the 5 geometry waves as `float4 (k, dirX, dirZ, omega)` +
+  `float4 (amplitude, phase0, 0, 0)` at offsets 48..192, each of the 6 ripple
+  waves as `float4 (k, dirX, dirZ, omega)` + `float4 (amplitude, phase0,
+  phaseNoiseWeight, lineWeight)` at 208..384, the 64 block scalars packed in
+  order into `scalars0..15` at 400..656, and the 19 palette colors at
+  656..960 (alphas written `1.0`).
 - **Grass ground (`kind = 4`):** opaquely samples the material texture at
   `uv + uvScroll`. Let `p = world.xz`, `u = dot(p, W)`,
   `phase = 1.3 * u - 1.2566371 * t` (5 s loop),
@@ -482,7 +633,8 @@ carry all inputs.
   vertex) and the 176-byte per-eye stylized uniforms (`viewProjectionModel`,
   `worldModel`, `cameraWorld`, `lightDirection`, `timeParams`); unlit keeps
   the 48-byte GPU vertex, 96-byte legacy uniforms and 48-byte material
-  uniform. Material uniform strides: stylized 176, water 368, lawn 128,
+  uniform. Material uniform strides: stylized 176, water 368, water_surface
+  960, lawn 128,
   grass_ground 64, grass_blades 48. All Mesh shaders use
   `[[amplification_id]]` only and never emit render-target/viewport indices.
 
@@ -526,7 +678,8 @@ The legacy Mesh material GPU uniform is 48 bytes (`color`, `uvScroll`, and
 `emissivePulse` with amplitude, phase angle and emissive flag). GMSL v2/v3
 layers use the 80-byte stylized vertex, 176-byte per-eye uniform (view/model
 matrices, camera position, world light direction, gated time) and per-kind
-material uniforms: stylized 176 bytes, water 368 bytes, legacy shell-lawn 128
+material uniforms: stylized 176 bytes, water 368 bytes, water_surface 960
+bytes, legacy shell-lawn 128
 bytes, grass_ground 64 bytes, grass_blades 48 bytes.
 `GaussianMeshGPUFormat.validateLayout()` checks all strides and every field
 offset at setup.
@@ -614,6 +767,8 @@ remain readable and render through the legacy unlit mesh shader; v2 assets
 render through the built-in stylized mesh shader (`cel`/`rim`/`alpha-test`/
 `wind`) selected by material style flags; v3 assets dispatch on each
 material's explicit kind (`unlit`/`stylized`/`water`/`lawn`/`grass_ground`/
-`grass_blades`) to the matching built-in shader branch. The v3 `water`
-parameter block is the v21 five-layer procedural layout (320 bytes) defined
-above; legacy shell-lawn stays readable at 76 bytes.
+`grass_blades`/`water_surface`) to the matching built-in shader branch. The
+v3 `water` parameter block is the v21 five-layer procedural layout (320
+bytes) and the v3 `water_surface` block is the v22 animated-lake layout
+(880 bytes, one required tileable RGBA noise texture), both defined above;
+legacy shell-lawn stays readable at 76 bytes.

@@ -112,6 +112,159 @@ nonisolated package struct MeshLayerBinaryData: Sendable, Equatable {
         package var bandColor: SIMD4<Float>
     }
 
+    /// One GMSL v3 `water_surface` geometry (Gerstner) wave record: k, unit
+    /// XZ direction components, angular frequency, amplitude and initial
+    /// phase. Inactive slots are all zero.
+    package struct WaterSurfaceWave: Sendable, Equatable {
+        package var k: Float
+        package var dirX: Float
+        package var dirZ: Float
+        package var omega: Float
+        package var amplitude: Float
+        package var phase0: Float
+
+        package init(
+            k: Float,
+            dirX: Float,
+            dirZ: Float,
+            omega: Float,
+            amplitude: Float,
+            phase0: Float
+        ) {
+            self.k = k
+            self.dirX = dirX
+            self.dirZ = dirZ
+            self.omega = omega
+            self.amplitude = amplitude
+            self.phase0 = phase0
+        }
+    }
+
+    /// One GMSL v3 `water_surface` ripple wave record: adds the phase-noise
+    /// weight and crest-line weight on top of the geometry wave fields.
+    package struct WaterSurfaceRippleWave: Sendable, Equatable {
+        package var k: Float
+        package var dirX: Float
+        package var dirZ: Float
+        package var omega: Float
+        package var amplitude: Float
+        package var phase0: Float
+        package var phaseNoiseWeight: Float
+        package var lineWeight: Float
+
+        package init(
+            k: Float,
+            dirX: Float,
+            dirZ: Float,
+            omega: Float,
+            amplitude: Float,
+            phase0: Float,
+            phaseNoiseWeight: Float,
+            lineWeight: Float
+        ) {
+            self.k = k
+            self.dirX = dirX
+            self.dirZ = dirZ
+            self.omega = omega
+            self.amplitude = amplitude
+            self.phase0 = phase0
+            self.phaseNoiseWeight = phaseNoiseWeight
+            self.lineWeight = lineWeight
+        }
+    }
+
+    /// Decoded GMSL v3 kind = 6 `water_surface` block (880 bytes): 5 geometry
+    /// Gerstner waves, 6 ripple waves, 64 named scalars and 19 linear RGB
+    /// colors, validated against the shared layout in
+    /// docs/mesh-layer-format.md.
+    package struct WaterSurfaceParameters: Sendable, Equatable {
+        package var geometryWaves: [WaterSurfaceWave]
+        package var rippleWaves: [WaterSurfaceRippleWave]
+        package var alphaCutoff: Float
+        package var shoreFadeStart: Float
+        package var shoreFadeEnd: Float
+        package var warpStrength: Float
+        package var phaseNoiseGain: Float
+        package var noiseWarpScale: Float
+        package var noiseBroadScale: Float
+        package var noiseCaustic1Scale: Float
+        package var noiseCaustic2Scale: Float
+        package var noiseBedScale: Float
+        package var noiseGlintScale: Float
+        package var noiseCrestScale: Float
+        package var noiseShoreScale: Float
+        package var warpDriftRadius: Float
+        package var caustic1DriftRadius: Float
+        package var caustic2DriftRadius: Float
+        package var shoreDriftRadius: Float
+        package var crestDriftRadius: Float
+        package var caustic1Width: Float
+        package var caustic2Width: Float
+        package var caustic2Weight: Float
+        package var causticStrength: Float
+        package var causticMax: Float
+        package var causticPatchLow: Float
+        package var causticPatchHigh: Float
+        package var softLineLow: Float
+        package var softLineHigh: Float
+        package var softLineFactor: Float
+        package var sharpLineLow: Float
+        package var sharpLineHigh: Float
+        package var sharpLineFactor: Float
+        package var lineBreakBase: Float
+        package var lineBreakGain: Float
+        package var lineBreakLow: Float
+        package var lineBreakHigh: Float
+        package var crestGlowLow: Float
+        package var crestGlowHigh: Float
+        package var crestGlowFactor: Float
+        package var shadeHnWeight: Float
+        package var shadeWaveHWeight: Float
+        package var shadeNoiseWeight: Float
+        package var shadeAddFactor: Float
+        package var lakebedLow: Float
+        package var lakebedHigh: Float
+        package var lakebedStrength: Float
+        package var bedWobble: Float
+        package var shoreFoamLow: Float
+        package var shoreFoamHigh: Float
+        package var shoreFoamNoiseOffset: Float
+        package var crestFoamLow: Float
+        package var crestFoamHigh: Float
+        package var crestFoamBreakLow: Float
+        package var crestFoamBreakHigh: Float
+        package var foamMix: Float
+        package var glintNoiseLow: Float
+        package var glintNoiseHigh: Float
+        package var glintWaveLow: Float
+        package var glintWaveHigh: Float
+        package var fresnelF0: Float
+        package var fresnelMapLow: Float
+        package var fresnelMapHigh: Float
+        package var fresnelWeight: Float
+        package var lodStart: Float
+        package var lodEnd: Float
+        package var l1Color0: SIMD3<Float>
+        package var l1Color1: SIMD3<Float>
+        package var l1Color2: SIMD3<Float>
+        package var l1Color3: SIMD3<Float>
+        package var l1Color4: SIMD3<Float>
+        package var lakebedColor0: SIMD3<Float>
+        package var lakebedColor1: SIMD3<Float>
+        package var crestColor0: SIMD3<Float>
+        package var crestColor1: SIMD3<Float>
+        package var crestColor2: SIMD3<Float>
+        package var crestColor3: SIMD3<Float>
+        package var crestColor4: SIMD3<Float>
+        package var glintColor: SIMD3<Float>
+        package var foamColor: SIMD3<Float>
+        package var crestGlowColor: SIMD3<Float>
+        package var softLineColor: SIMD3<Float>
+        package var sharpLineColor: SIMD3<Float>
+        package var causticLineColor: SIMD3<Float>
+        package var fresnelSkyColor: SIMD3<Float>
+    }
+
     package struct LawnParameters: Sendable, Equatable {
         package var shellCount: Int
         package var shellHeight: Float
@@ -134,11 +287,13 @@ nonisolated package struct MeshLayerBinaryData: Sendable, Equatable {
         package var scrollVelocity: SIMD2<Float>?
         package var style: MaterialStyle?
         /// GMSL v3 explicit material kind: 0 unlit, 1 stylized, 2 water,
-        /// 3 lawn, 4 grass_ground, 5 grass_blades. Nil for v1/v2 materials.
+        /// 3 lawn, 4 grass_ground, 5 grass_blades, 6 water_surface. Nil for
+        /// v1/v2 materials.
         package var kind: UInt8?
         package var water: WaterParameters?
         package var lawn: LawnParameters?
         package var grassGround: GrassGroundParameters?
+        package var waterSurface: WaterSurfaceParameters?
     }
 
     package struct Texture: Sendable, Equatable {
@@ -183,6 +338,9 @@ nonisolated package enum MeshLayerBinary {
     package static let v3KindLawn: UInt8 = 3
     package static let v3KindGrassGround: UInt8 = 4
     package static let v3KindGrassBlades: UInt8 = 5
+    package static let v3KindWaterSurface: UInt8 = 6
+
+    package static let v3WaterSurfaceBlockByteCount = 880
 
     package static func v3ParameterBlockByteCount(forKind kind: UInt8) -> Int? {
         switch kind {
@@ -192,6 +350,7 @@ nonisolated package enum MeshLayerBinary {
         case v3KindLawn: return v3LawnBlockByteCount
         case v3KindGrassGround: return v3GrassGroundBlockByteCount
         case v3KindGrassBlades: return v3GrassBladesBlockByteCount
+        case v3KindWaterSurface: return v3WaterSurfaceBlockByteCount
         default: return nil
         }
     }
@@ -456,6 +615,7 @@ nonisolated package enum MeshLayerBinary {
             }
             if let materialKind,
                materialKind == Self.v3KindWater
+                   || materialKind == Self.v3KindWaterSurface
                    || materialKind == Self.v3KindLawn
                    || materialKind == Self.v3KindGrassGround
                    || materialKind == Self.v3KindGrassBlades,
@@ -463,6 +623,7 @@ nonisolated package enum MeshLayerBinary {
                 let kindName: String
                 switch materialKind {
                 case Self.v3KindWater: kindName = "water"
+                case Self.v3KindWaterSurface: kindName = "water_surface"
                 case Self.v3KindLawn: kindName = "lawn"
                 case Self.v3KindGrassGround: kindName = "grass_ground"
                 default: kindName = "grass_blades"
@@ -509,6 +670,10 @@ nonisolated package enum MeshLayerBinary {
                 throw MeshLayerBinaryError.invalidReference(
                     "material \(materialIndex) kind grass_ground requires a texture"
                 )
+            } else if materialKind == Self.v3KindWaterSurface {
+                throw MeshLayerBinaryError.invalidReference(
+                    "material \(materialIndex) kind water_surface requires the noise texture"
+                )
             }
             if materialKind == Self.v3KindGrassBlades, textureIndex != -1 {
                 throw MeshLayerBinaryError.invalidData(
@@ -533,6 +698,7 @@ nonisolated package enum MeshLayerBinary {
             var water: MeshLayerBinaryData.WaterParameters?
             var lawn: MeshLayerBinaryData.LawnParameters?
             var grassGround: MeshLayerBinaryData.GrassGroundParameters?
+            var waterSurface: MeshLayerBinaryData.WaterSurfaceParameters?
             if isV2 {
                 style = try readStylizedMaterialStyle(
                     reader: &reader,
@@ -551,6 +717,11 @@ nonisolated package enum MeshLayerBinary {
                     )
                 case Self.v3KindWater:
                     water = try readWaterParameters(
+                        reader: &reader,
+                        materialIndex: materialIndex
+                    )
+                case Self.v3KindWaterSurface:
+                    waterSurface = try readWaterSurfaceParameters(
                         reader: &reader,
                         materialIndex: materialIndex
                     )
@@ -581,7 +752,8 @@ nonisolated package enum MeshLayerBinary {
                 kind: materialKind,
                 water: water,
                 lawn: lawn,
-                grassGround: grassGround
+                grassGround: grassGround,
+                waterSurface: waterSurface
             ))
         }
 
@@ -844,6 +1016,326 @@ nonisolated package enum MeshLayerBinary {
             crestColor4: crestColor4,
             goldColor: goldColor,
             foamColor: foamColor
+        )
+    }
+
+    private static func readWaterSurfaceParameters(
+        reader: inout MeshLayerByteReader,
+        materialIndex: Int
+    ) throws -> MeshLayerBinaryData.WaterSurfaceParameters {
+        let label = "material \(materialIndex) water_surface"
+
+        func finite(_ name: String) throws -> Float {
+            try readFiniteF32(&reader, label: "\(label) \(name)")
+        }
+        func unit(_ name: String) throws -> Float {
+            let value = try finite(name)
+            guard value >= 0, value <= 1 else {
+                throw MeshLayerBinaryError.invalidData(
+                    "\(label) \(name) must be in 0...1"
+                )
+            }
+            return value
+        }
+        func positive(_ name: String) throws -> Float {
+            let value = try finite(name)
+            guard value > 0 else {
+                throw MeshLayerBinaryError.invalidData(
+                    "\(label) \(name) must be positive"
+                )
+            }
+            return value
+        }
+        func nonNegative(_ name: String) throws -> Float {
+            let value = try finite(name)
+            guard value >= 0 else {
+                throw MeshLayerBinaryError.invalidData(
+                    "\(label) \(name) must be non-negative"
+                )
+            }
+            return value
+        }
+        func orderedPair(_ low: String, _ high: String) throws -> (Float, Float) {
+            let lowValue = try finite(low)
+            let highValue = try finite(high)
+            guard lowValue < highValue else {
+                throw MeshLayerBinaryError.invalidData(
+                    "\(label) \(low) must be < \(high)"
+                )
+            }
+            return (lowValue, highValue)
+        }
+
+        // 0..119: 5 geometry Gerstner waves (k, dirX, dirZ, omega, amplitude,
+        // phase0). Inactive slots are zero; an active slot (amplitude > 0)
+        // needs a positive k and a non-zero finite direction.
+        var geometryWaves: [MeshLayerBinaryData.WaterSurfaceWave] = []
+        geometryWaves.reserveCapacity(5)
+        for slot in 0..<5 {
+            let k = try nonNegative("geometry wave \(slot) k")
+            let dirX = try finite("geometry wave \(slot) dirX")
+            let dirZ = try finite("geometry wave \(slot) dirZ")
+            let omega = try finite("geometry wave \(slot) omega")
+            let amplitude = try nonNegative("geometry wave \(slot) amplitude")
+            let phase0 = try finite("geometry wave \(slot) phase0")
+            if amplitude > 0 {
+                guard k > 0 else {
+                    throw MeshLayerBinaryError.invalidData(
+                        "\(label) geometry wave \(slot) with amplitude > 0 requires k > 0"
+                    )
+                }
+                guard dirX != 0 || dirZ != 0 else {
+                    throw MeshLayerBinaryError.invalidData(
+                        "\(label) geometry wave \(slot) with amplitude > 0 requires a non-zero direction"
+                    )
+                }
+            }
+            geometryWaves.append(.init(
+                k: k,
+                dirX: dirX,
+                dirZ: dirZ,
+                omega: omega,
+                amplitude: amplitude,
+                phase0: phase0
+            ))
+        }
+
+        // 120..311: 6 ripple waves (+ phaseNoiseWeight, lineWeight in 0...1).
+        var rippleWaves: [MeshLayerBinaryData.WaterSurfaceRippleWave] = []
+        rippleWaves.reserveCapacity(6)
+        for slot in 0..<6 {
+            let k = try nonNegative("ripple wave \(slot) k")
+            let dirX = try finite("ripple wave \(slot) dirX")
+            let dirZ = try finite("ripple wave \(slot) dirZ")
+            let omega = try finite("ripple wave \(slot) omega")
+            let amplitude = try nonNegative("ripple wave \(slot) amplitude")
+            let phase0 = try finite("ripple wave \(slot) phase0")
+            let phaseNoiseWeight = try unit("ripple wave \(slot) phaseNoiseWeight")
+            let lineWeight = try unit("ripple wave \(slot) lineWeight")
+            if amplitude > 0 {
+                guard k > 0 else {
+                    throw MeshLayerBinaryError.invalidData(
+                        "\(label) ripple wave \(slot) with amplitude > 0 requires k > 0"
+                    )
+                }
+                guard dirX != 0 || dirZ != 0 else {
+                    throw MeshLayerBinaryError.invalidData(
+                        "\(label) ripple wave \(slot) with amplitude > 0 requires a non-zero direction"
+                    )
+                }
+            }
+            rippleWaves.append(.init(
+                k: k,
+                dirX: dirX,
+                dirZ: dirZ,
+                omega: omega,
+                amplitude: amplitude,
+                phase0: phase0,
+                phaseNoiseWeight: phaseNoiseWeight,
+                lineWeight: lineWeight
+            ))
+        }
+
+        // 312..575: 64 named scalars in the documented order, then two
+        // reserved zero-bit float slots.
+        let alphaCutoff = try finite("alphaCutoff")
+        guard alphaCutoff > 0, alphaCutoff <= 1 else {
+            throw MeshLayerBinaryError.invalidData(
+                "\(label) alphaCutoff must be in (0, 1]"
+            )
+        }
+        let (shoreFadeStart, shoreFadeEnd) = try orderedPair("shoreFadeStart", "shoreFadeEnd")
+        let warpStrength = try nonNegative("warpStrength")
+        let phaseNoiseGain = try nonNegative("phaseNoiseGain")
+        let noiseWarpScale = try positive("noiseWarpScale")
+        let noiseBroadScale = try positive("noiseBroadScale")
+        let noiseCaustic1Scale = try positive("noiseCaustic1Scale")
+        let noiseCaustic2Scale = try positive("noiseCaustic2Scale")
+        let noiseBedScale = try positive("noiseBedScale")
+        let noiseGlintScale = try positive("noiseGlintScale")
+        let noiseCrestScale = try positive("noiseCrestScale")
+        let noiseShoreScale = try positive("noiseShoreScale")
+        let warpDriftRadius = try nonNegative("warpDriftRadius")
+        let caustic1DriftRadius = try nonNegative("caustic1DriftRadius")
+        let caustic2DriftRadius = try nonNegative("caustic2DriftRadius")
+        let shoreDriftRadius = try nonNegative("shoreDriftRadius")
+        let crestDriftRadius = try nonNegative("crestDriftRadius")
+        let caustic1Width = try positive("caustic1Width")
+        let caustic2Width = try positive("caustic2Width")
+        let caustic2Weight = try nonNegative("caustic2Weight")
+        let causticStrength = try unit("causticStrength")
+        let causticMax = try positive("causticMax")
+        let (causticPatchLow, causticPatchHigh) = try orderedPair("causticPatchLow", "causticPatchHigh")
+        let (softLineLow, softLineHigh) = try orderedPair("softLineLow", "softLineHigh")
+        let softLineFactor = try unit("softLineFactor")
+        let (sharpLineLow, sharpLineHigh) = try orderedPair("sharpLineLow", "sharpLineHigh")
+        let sharpLineFactor = try unit("sharpLineFactor")
+        let lineBreakBase = try unit("lineBreakBase")
+        let lineBreakGain = try unit("lineBreakGain")
+        let (lineBreakLow, lineBreakHigh) = try orderedPair("lineBreakLow", "lineBreakHigh")
+        let (crestGlowLow, crestGlowHigh) = try orderedPair("crestGlowLow", "crestGlowHigh")
+        let crestGlowFactor = try unit("crestGlowFactor")
+        let shadeHnWeight = try unit("shadeHnWeight")
+        let shadeWaveHWeight = try unit("shadeWaveHWeight")
+        let shadeNoiseWeight = try unit("shadeNoiseWeight")
+        let shadeAddFactor = try unit("shadeAddFactor")
+        let (lakebedLow, lakebedHigh) = try orderedPair("lakebedLow", "lakebedHigh")
+        let lakebedStrength = try unit("lakebedStrength")
+        let bedWobble = try nonNegative("bedWobble")
+        let (shoreFoamLow, shoreFoamHigh) = try orderedPair("shoreFoamLow", "shoreFoamHigh")
+        let shoreFoamNoiseOffset = try finite("shoreFoamNoiseOffset")
+        let (crestFoamLow, crestFoamHigh) = try orderedPair("crestFoamLow", "crestFoamHigh")
+        let (crestFoamBreakLow, crestFoamBreakHigh) =
+            try orderedPair("crestFoamBreakLow", "crestFoamBreakHigh")
+        let foamMix = try unit("foamMix")
+        let (glintNoiseLow, glintNoiseHigh) = try orderedPair("glintNoiseLow", "glintNoiseHigh")
+        let (glintWaveLow, glintWaveHigh) = try orderedPair("glintWaveLow", "glintWaveHigh")
+        let fresnelF0 = try unit("fresnelF0")
+        let (fresnelMapLow, fresnelMapHigh) = try orderedPair("fresnelMapLow", "fresnelMapHigh")
+        let fresnelWeight = try unit("fresnelWeight")
+        let (lodStart, lodEnd) = try orderedPair("lodStart", "lodEnd")
+
+        for slot in 0..<2 {
+            let reservedBits = try reader.readU32()
+            guard reservedBits == 0 else {
+                throw MeshLayerBinaryError.invalidData(
+                    "\(label) reserved scalar \(slot) must be zero"
+                )
+            }
+        }
+
+        // 576..879: 19 RGBA entries (linear RGB finite >= 0; alpha finite and
+        // unused — the deterministic encoder writes 1.0).
+        let l1Color0 = try readFiniteNonNegativeRGB(&reader, label: "\(label) l1Color0")
+        let l1Color1 = try readFiniteNonNegativeRGB(&reader, label: "\(label) l1Color1")
+        let l1Color2 = try readFiniteNonNegativeRGB(&reader, label: "\(label) l1Color2")
+        let l1Color3 = try readFiniteNonNegativeRGB(&reader, label: "\(label) l1Color3")
+        let l1Color4 = try readFiniteNonNegativeRGB(&reader, label: "\(label) l1Color4")
+        let lakebedColor0 = try readFiniteNonNegativeRGB(
+            &reader, label: "\(label) lakebedColor0"
+        )
+        let lakebedColor1 = try readFiniteNonNegativeRGB(
+            &reader, label: "\(label) lakebedColor1"
+        )
+        let crestColor0 = try readFiniteNonNegativeRGB(
+            &reader, label: "\(label) crestColor0"
+        )
+        let crestColor1 = try readFiniteNonNegativeRGB(
+            &reader, label: "\(label) crestColor1"
+        )
+        let crestColor2 = try readFiniteNonNegativeRGB(
+            &reader, label: "\(label) crestColor2"
+        )
+        let crestColor3 = try readFiniteNonNegativeRGB(
+            &reader, label: "\(label) crestColor3"
+        )
+        let crestColor4 = try readFiniteNonNegativeRGB(
+            &reader, label: "\(label) crestColor4"
+        )
+        let glintColor = try readFiniteNonNegativeRGB(&reader, label: "\(label) glintColor")
+        let foamColor = try readFiniteNonNegativeRGB(&reader, label: "\(label) foamColor")
+        let crestGlowColor = try readFiniteNonNegativeRGB(
+            &reader, label: "\(label) crestGlowColor"
+        )
+        let softLineColor = try readFiniteNonNegativeRGB(
+            &reader, label: "\(label) softLineColor"
+        )
+        let sharpLineColor = try readFiniteNonNegativeRGB(
+            &reader, label: "\(label) sharpLineColor"
+        )
+        let causticLineColor = try readFiniteNonNegativeRGB(
+            &reader, label: "\(label) causticLineColor"
+        )
+        let fresnelSkyColor = try readFiniteNonNegativeRGB(
+            &reader, label: "\(label) fresnelSkyColor"
+        )
+
+        return MeshLayerBinaryData.WaterSurfaceParameters(
+            geometryWaves: geometryWaves,
+            rippleWaves: rippleWaves,
+            alphaCutoff: alphaCutoff,
+            shoreFadeStart: shoreFadeStart,
+            shoreFadeEnd: shoreFadeEnd,
+            warpStrength: warpStrength,
+            phaseNoiseGain: phaseNoiseGain,
+            noiseWarpScale: noiseWarpScale,
+            noiseBroadScale: noiseBroadScale,
+            noiseCaustic1Scale: noiseCaustic1Scale,
+            noiseCaustic2Scale: noiseCaustic2Scale,
+            noiseBedScale: noiseBedScale,
+            noiseGlintScale: noiseGlintScale,
+            noiseCrestScale: noiseCrestScale,
+            noiseShoreScale: noiseShoreScale,
+            warpDriftRadius: warpDriftRadius,
+            caustic1DriftRadius: caustic1DriftRadius,
+            caustic2DriftRadius: caustic2DriftRadius,
+            shoreDriftRadius: shoreDriftRadius,
+            crestDriftRadius: crestDriftRadius,
+            caustic1Width: caustic1Width,
+            caustic2Width: caustic2Width,
+            caustic2Weight: caustic2Weight,
+            causticStrength: causticStrength,
+            causticMax: causticMax,
+            causticPatchLow: causticPatchLow,
+            causticPatchHigh: causticPatchHigh,
+            softLineLow: softLineLow,
+            softLineHigh: softLineHigh,
+            softLineFactor: softLineFactor,
+            sharpLineLow: sharpLineLow,
+            sharpLineHigh: sharpLineHigh,
+            sharpLineFactor: sharpLineFactor,
+            lineBreakBase: lineBreakBase,
+            lineBreakGain: lineBreakGain,
+            lineBreakLow: lineBreakLow,
+            lineBreakHigh: lineBreakHigh,
+            crestGlowLow: crestGlowLow,
+            crestGlowHigh: crestGlowHigh,
+            crestGlowFactor: crestGlowFactor,
+            shadeHnWeight: shadeHnWeight,
+            shadeWaveHWeight: shadeWaveHWeight,
+            shadeNoiseWeight: shadeNoiseWeight,
+            shadeAddFactor: shadeAddFactor,
+            lakebedLow: lakebedLow,
+            lakebedHigh: lakebedHigh,
+            lakebedStrength: lakebedStrength,
+            bedWobble: bedWobble,
+            shoreFoamLow: shoreFoamLow,
+            shoreFoamHigh: shoreFoamHigh,
+            shoreFoamNoiseOffset: shoreFoamNoiseOffset,
+            crestFoamLow: crestFoamLow,
+            crestFoamHigh: crestFoamHigh,
+            crestFoamBreakLow: crestFoamBreakLow,
+            crestFoamBreakHigh: crestFoamBreakHigh,
+            foamMix: foamMix,
+            glintNoiseLow: glintNoiseLow,
+            glintNoiseHigh: glintNoiseHigh,
+            glintWaveLow: glintWaveLow,
+            glintWaveHigh: glintWaveHigh,
+            fresnelF0: fresnelF0,
+            fresnelMapLow: fresnelMapLow,
+            fresnelMapHigh: fresnelMapHigh,
+            fresnelWeight: fresnelWeight,
+            lodStart: lodStart,
+            lodEnd: lodEnd,
+            l1Color0: l1Color0,
+            l1Color1: l1Color1,
+            l1Color2: l1Color2,
+            l1Color3: l1Color3,
+            l1Color4: l1Color4,
+            lakebedColor0: lakebedColor0,
+            lakebedColor1: lakebedColor1,
+            crestColor0: crestColor0,
+            crestColor1: crestColor1,
+            crestColor2: crestColor2,
+            crestColor3: crestColor3,
+            crestColor4: crestColor4,
+            glintColor: glintColor,
+            foamColor: foamColor,
+            crestGlowColor: crestGlowColor,
+            softLineColor: softLineColor,
+            sharpLineColor: sharpLineColor,
+            causticLineColor: causticLineColor,
+            fresnelSkyColor: fresnelSkyColor
         )
     }
 

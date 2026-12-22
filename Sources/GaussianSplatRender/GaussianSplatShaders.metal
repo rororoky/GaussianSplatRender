@@ -1182,6 +1182,419 @@ fragment float4 meshLayerGrassBladesFragment(
     return meshLayerBlendOutput(rgb, 1.0, material.uvScroll.z);
 }
 
+// MARK: - GMSL v3 water_surface Mesh material (kind = 6)
+//
+// Keep in sync with GaussianMeshWaterSurfaceMaterialUniforms in
+// GaussianSplatMeshResources.swift. Dedicated vertex/fragment pair for the
+// v22-style animated lake: the vertex stage displaces the surface with five
+// shore-faded Gerstner geometry waves defined on aligned render-space XZ
+// (world Y-up, centred on y = 0, no ground bias) and emits the normalized
+// wave height, the analytic world normal and the undisplaced rest XZ; the
+// fragment stage evaluates every procedural field on that rest XZ through
+// the single required tileable RGBA noise texture (R/G warp vector, B phase
+// noise, A broad/break noise, reused at different scales/rotations/offsets)
+// with circular 2*pi*t/5 drifts so the 5-second loop stays seamless. Opaque
+// output with a shoreT > alphaCutoff discard; gated Mesh time freezes both
+// stages at the authored t = 0 pose. Per-eye uniforms come from
+// amplification_id only; no explicit render-target/viewport indices.
+
+struct MeshWaterSurfaceMaterialUniforms {
+    float4 color;         // linear RGBA multiplier
+    float4 uvScroll;      // xy: scroll offset, z: premultiplied flag
+    float4 emissivePulse; // x: amplitude, y: phase angle, z: emissive flag
+    float4 geoWave0;      // x k, y dirX, z dirZ, w omega
+    float4 geoWave0Amp;   // x amplitude, y phase0, z/w unused 0
+    float4 geoWave1;
+    float4 geoWave1Amp;
+    float4 geoWave2;
+    float4 geoWave2Amp;
+    float4 geoWave3;
+    float4 geoWave3Amp;
+    float4 geoWave4;
+    float4 geoWave4Amp;
+    float4 rippleWave0;    // x k, y dirX, z dirZ, w omega
+    float4 rippleWave0Amp; // x amplitude, y phase0, z phaseNoiseWeight, w lineWeight
+    float4 rippleWave1;
+    float4 rippleWave1Amp;
+    float4 rippleWave2;
+    float4 rippleWave2Amp;
+    float4 rippleWave3;
+    float4 rippleWave3Amp;
+    float4 rippleWave4;
+    float4 rippleWave4Amp;
+    float4 rippleWave5;
+    float4 rippleWave5Amp;
+    float4 scalars0;  // x alphaCutoff, y shoreFadeStart, z shoreFadeEnd, w warpStrength
+    float4 scalars1;  // x phaseNoiseGain, y noiseWarpScale, z noiseBroadScale, w noiseCaustic1Scale
+    float4 scalars2;  // x noiseCaustic2Scale, y noiseBedScale, z noiseGlintScale, w noiseCrestScale
+    float4 scalars3;  // x noiseShoreScale, y warpDriftRadius, z caustic1DriftRadius, w caustic2DriftRadius
+    float4 scalars4;  // x shoreDriftRadius, y crestDriftRadius, z caustic1Width, w caustic2Width
+    float4 scalars5;  // x caustic2Weight, y causticStrength, z causticMax, w causticPatchLow
+    float4 scalars6;  // x causticPatchHigh, y softLineLow, z softLineHigh, w softLineFactor
+    float4 scalars7;  // x sharpLineLow, y sharpLineHigh, z sharpLineFactor, w lineBreakBase
+    float4 scalars8;  // x lineBreakGain, y lineBreakLow, z lineBreakHigh, w crestGlowLow
+    float4 scalars9;  // x crestGlowHigh, y crestGlowFactor, z shadeHnWeight, w shadeWaveHWeight
+    float4 scalars10; // x shadeNoiseWeight, y shadeAddFactor, z lakebedLow, w lakebedHigh
+    float4 scalars11; // x lakebedStrength, y bedWobble, z shoreFoamLow, w shoreFoamHigh
+    float4 scalars12; // x shoreFoamNoiseOffset, y crestFoamLow, z crestFoamHigh, w crestFoamBreakLow
+    float4 scalars13; // x crestFoamBreakHigh, y foamMix, z glintNoiseLow, w glintNoiseHigh
+    float4 scalars14; // x glintWaveLow, y glintWaveHigh, z fresnelF0, w fresnelMapLow
+    float4 scalars15; // x fresnelMapHigh, y fresnelWeight, z lodStart, w lodEnd
+    float4 l1Color0;
+    float4 l1Color1;
+    float4 l1Color2;
+    float4 l1Color3;
+    float4 l1Color4;
+    float4 lakebedColor0;
+    float4 lakebedColor1;
+    float4 crestColor0;
+    float4 crestColor1;
+    float4 crestColor2;
+    float4 crestColor3;
+    float4 crestColor4;
+    float4 glintColor;
+    float4 foamColor;
+    float4 crestGlowColor;
+    float4 softLineColor;
+    float4 sharpLineColor;
+    float4 causticLineColor;
+    float4 fresnelSkyColor;
+};
+
+struct MeshWaterVaryings {
+    float4 position [[position]];
+    float3 worldPosition; // displaced aligned render-space position
+    float2 restWorldXZ;    // undisplaced aligned render-space XZ
+    float waveH;           // normalized shore-faded Gerstner height in -1..1
+    float3 geoNormal;      // analytic world Y-up Gerstner normal
+    float shoreT;          // vertex color alpha (0 lake centre, 1 waterline)
+    float3 cameraWorld;
+    float time [[flat]];   // gated Mesh time in seconds
+};
+
+// Inverse of the worldModel linear part, used to map an aligned-world
+// displacement back into asset-local space so the local position, the clip
+// position and the displaced world position stay exactly consistent for any
+// invertible layer transform. Degenerate transforms yield zero (no waves).
+static float3 meshInverseLinearTransform(float4x4 m, float3 v) {
+    float3 c0 = m.columns[0].xyz;
+    float3 c1 = m.columns[1].xyz;
+    float3 c2 = m.columns[2].xyz;
+    // Rows of the inverse are the cross products of the other two columns.
+    float3 r0 = cross(c1, c2);
+    float3 r1 = cross(c2, c0);
+    float3 r2 = cross(c0, c1);
+    float det = dot(c0, r0);
+    if (abs(det) < 1e-9) {
+        return float3(0.0);
+    }
+    float invDet = 1.0 / det;
+    return float3(dot(r0, v), dot(r1, v), dot(r2, v)) * invDet;
+}
+
+vertex MeshWaterVaryings meshLayerWaterVertex(
+    uint vertexID [[vertex_id]],
+    ushort amplificationID [[amplification_id]],
+    device const MeshStylizedGPUVertex *vertices [[buffer(0)]],
+    constant MeshStylizedUniformsArray &uniformsArray [[buffer(1)]],
+    constant MeshWaterSurfaceMaterialUniforms &material [[buffer(2)]]
+) {
+    MeshStylizedUniforms u = uniformsArray.values[min(int(amplificationID), 1)];
+    MeshStylizedGPUVertex v = vertices[vertexID];
+    float3 restWorld = (u.worldModel * float4(v.position, 1.0)).xyz;
+    float2 restXZ = restWorld.xz;
+    float shoreT = clamp(v.color.a, 0.0, 1.0);
+
+    // Waves decay to zero between shoreFadeStart and shoreFadeEnd so the
+    // waterline and the alpha-cut boundary stay undisplaced.
+    float shoreFade = 1.0 - smoothstep(material.scalars0.y, material.scalars0.z, shoreT);
+
+    float4 geoWaves[5] = {
+        material.geoWave0, material.geoWave1, material.geoWave2,
+        material.geoWave3, material.geoWave4
+    };
+    float4 geoAmps[5] = {
+        material.geoWave0Amp, material.geoWave1Amp, material.geoWave2Amp,
+        material.geoWave3Amp, material.geoWave4Amp
+    };
+    float vertical = 0.0;
+    float2 horizontal = float2(0.0);
+    float ampSum = 0.0;
+    // Analytic partials of the shore-faded wave sum (shoreFade treated as
+    // locally constant): the tangent/binormal cross product gives the
+    // world Y-up Gerstner normal.
+    float dxx = 0.0; // tangent.x = 1 - sum A k Dx^2 sin
+    float dxz = 0.0;
+    float dzz = 0.0; // binormal.z = 1 - sum A k Dz^2 sin
+    float cx = 0.0;  // tangent.y = sum A k Dx cos
+    float cz = 0.0;  // binormal.y = sum A k Dz cos
+    for (int i = 0; i < 5; ++i) {
+        float k = geoWaves[i].x;
+        float2 D = geoWaves[i].yz;
+        float omega = geoWaves[i].w;
+        float amplitude = geoAmps[i].x;
+        float phase0 = geoAmps[i].y;
+        float phi = k * dot(restXZ, D) - omega * u.timeParams.x + phase0;
+        float s = sin(phi);
+        float c = cos(phi);
+        float faded = shoreFade * amplitude;
+        vertical += faded * s;
+        horizontal += faded * D * c;
+        ampSum += amplitude;
+        dxx += faded * k * D.x * D.x * s;
+        dxz += faded * k * D.x * D.y * s;
+        dzz += faded * k * D.y * D.y * s;
+        cx += faded * k * D.x * c;
+        cz += faded * k * D.y * c;
+    }
+    float3 tangent = float3(1.0 - dxx, cx, -dxz);
+    float3 binormal = float3(-dxz, cz, 1.0 - dzz);
+    float waveH = clamp(vertical / max(ampSum, 1e-4), -1.0, 1.0);
+    float3 geoNormal = normalize(cross(binormal, tangent));
+
+    // Gerstner displacement authored in aligned render space; mapped back
+    // through the inverse world linear part before the view transform.
+    float3 worldDisp = float3(horizontal.x, vertical, horizontal.y);
+    float3 localDisp = meshInverseLinearTransform(u.worldModel, worldDisp);
+    float3 localPosition = v.position + localDisp;
+    float3 worldPosition = restWorld + worldDisp;
+
+    MeshWaterVaryings out;
+    out.position = u.viewProjectionModel * float4(localPosition, 1.0);
+    out.worldPosition = worldPosition;
+    out.restWorldXZ = restXZ;
+    out.waveH = waveH;
+    out.geoNormal = geoNormal;
+    out.shoreT = shoreT;
+    out.cameraWorld = u.cameraWorld.xyz;
+    out.time = u.timeParams.x;
+    return out;
+}
+
+fragment float4 meshLayerWaterSurfaceFragment(
+    MeshWaterVaryings in [[stage_in]],
+    constant MeshWaterSurfaceMaterialUniforms &material [[buffer(0)]],
+    texture2d<float> noiseTexture [[texture(0)]],
+    sampler noiseSampler [[sampler(0)]]
+) {
+    float shoreT = clamp(in.shoreT, 0.0, 1.0);
+    if (shoreT > material.scalars0.x) {
+        discard_fragment();
+    }
+
+    // Every procedural field is evaluated on the undisplaced rest XZ; only
+    // the distance LOD and the Fresnel view vector below use the displaced
+    // world position.
+    float2 restXZ = in.restWorldXZ;
+    float theta = 6.2831853 * in.time / 5.0;
+    float2 drift = float2(cos(theta), sin(theta));
+
+    // One RGBA sample supplies the domain-warp vector (RG) and the phase
+    // noise (B) at the warp scale with its circular drift.
+    float4 warpSample = noiseTexture.sample(
+        noiseSampler,
+        restXZ * material.scalars1.y + material.scalars3.y * drift
+    );
+    float2 warpOffset = (warpSample.rg - 0.5) * 2.0 * material.scalars0.w;
+    float2 warpedXZ = restXZ + warpOffset;
+    float phaseNoise = (warpSample.b - 0.5) * 2.0 * material.scalars1.x;
+    // Broad/break noise (A channel) at its own scale; static in time.
+    float broad = noiseTexture.sample(
+        noiseSampler, restXZ * material.scalars1.z
+    ).a;
+
+    // Six multi-directional ripple waves on the warped rest coordinates.
+    float4 rippleWaves[6] = {
+        material.rippleWave0, material.rippleWave1, material.rippleWave2,
+        material.rippleWave3, material.rippleWave4, material.rippleWave5
+    };
+    float4 rippleAmps[6] = {
+        material.rippleWave0Amp, material.rippleWave1Amp,
+        material.rippleWave2Amp, material.rippleWave3Amp,
+        material.rippleWave4Amp, material.rippleWave5Amp
+    };
+    float hSum = 0.0;
+    float lineSum = 0.0;
+    float ampSum = 0.0;
+    float lineAmpSum = 0.0;
+    float2 gradient = float2(0.0);
+    for (int i = 0; i < 6; ++i) {
+        float amplitude = rippleAmps[i].x;
+        if (amplitude <= 0.0) { continue; }
+        float k = rippleWaves[i].x;
+        float2 D = rippleWaves[i].yz;
+        float phi = k * dot(warpedXZ, D)
+            - rippleWaves[i].w * in.time + rippleAmps[i].y
+            + rippleAmps[i].z * phaseNoise;
+        float s = sin(phi);
+        float c = cos(phi);
+        hSum += amplitude * s;
+        ampSum += amplitude;
+        gradient += (amplitude * k) * D * c;
+        lineSum += rippleAmps[i].w * amplitude * s;
+        lineAmpSum += rippleAmps[i].w * amplitude;
+    }
+    float hN = hSum / max(ampSum, 1e-4);
+    float lineH = lineSum / max(lineAmpSum, 1e-4);
+
+    // L1: five-stop shoreT depth gradient (stops 0, 0.30, 0.62, 0.85, 1.0).
+    float3 l1 = meshEaseRamp5(
+        shoreT,
+        float4(0.0, 0.30, 0.62, 0.85),
+        material.l1Color0.rgb,
+        material.l1Color1.rgb,
+        material.l1Color2.rgb,
+        material.l1Color3.rgb,
+        material.l1Color4.rgb
+    );
+
+    // L1b: lakebed mottle sampled through the ripple gradient (refraction
+    // wobble), gated to shallow water.
+    float2 bedXZ = restXZ - material.scalars11.y * gradient;
+    float bedNoise = noiseTexture.sample(
+        noiseSampler, bedXZ * material.scalars2.y
+    ).b;
+    float3 lakebed = mix(
+        material.lakebedColor0.rgb,
+        material.lakebedColor1.rgb,
+        meshEase01(bedNoise)
+    );
+    float lakebedMask = clamp(
+        (shoreT - material.scalars10.z)
+            / max(material.scalars10.w - material.scalars10.z, 1e-5),
+        0.0,
+        1.0
+    ) * material.scalars11.x;
+    float3 rgb = mix(l1, lakebed, lakebedMask);
+
+    // L2: shade bands from the ripple height, the geometry waveH and the
+    // broad noise, added through the five-stop crest ramp.
+    float shadeT = clamp(
+        0.5 + material.scalars9.z * hN
+            + material.scalars9.w * in.waveH
+            + material.scalars10.x * (broad - 0.5),
+        0.0,
+        1.0
+    );
+    float3 crest = meshEaseRamp5(
+        shadeT,
+        float4(0.0, 0.55, 0.78, 0.92),
+        material.crestColor0.rgb,
+        material.crestColor1.rgb,
+        material.crestColor2.rgb,
+        material.crestColor3.rgb,
+        material.crestColor4.rgb
+    );
+    rgb += material.scalars10.y * crest;
+
+    // Distance LOD: crest glow, soft/sharp lines, caustic, crest foam and
+    // glints fade to the calm baseline between lodStart and lodEnd.
+    float lodFade = 1.0 - smoothstep(
+        material.scalars15.z,
+        material.scalars15.w,
+        length((in.worldPosition - in.cameraWorld).xz)
+    );
+
+    // Crest glow on the geometry wave crests.
+    float glow = smoothstep(material.scalars8.w, material.scalars9.x, in.waveH)
+        * material.scalars9.y * lodFade;
+    rgb = mix(rgb, material.crestGlowColor.rgb, glow);
+
+    // Soft and sharp crest lines from the ripple line field; the sharp line
+    // breaks apart with the broad noise.
+    float soft = smoothstep(material.scalars6.y, material.scalars6.z, lineH)
+        * material.scalars6.w * lodFade;
+    rgb = mix(rgb, material.softLineColor.rgb, soft);
+    float breakMix = material.scalars7.w
+        + material.scalars8.x
+            * smoothstep(material.scalars8.y, material.scalars8.z, broad);
+    float sharp = smoothstep(material.scalars7.x, material.scalars7.y, lineH)
+        * breakMix * material.scalars7.z * lodFade;
+    rgb = mix(rgb, material.sharpLineColor.rgb, sharp);
+
+    // Caustic contour network: two drifted noise fields as |N - 0.5| ridges,
+    // weighted, clamped and gated into patches by the broad noise. The
+    // second field rotates the sample coordinates to decorrelate the same
+    // texture channels.
+    float n1 = noiseTexture.sample(
+        noiseSampler,
+        restXZ * material.scalars1.w + material.scalars3.z * drift
+    ).r;
+    float2 caustic2XZ = float2(
+        restXZ.x * 0.8 - restXZ.y * 0.6,
+        restXZ.x * 0.6 + restXZ.y * 0.8
+    );
+    float n2 = noiseTexture.sample(
+        noiseSampler,
+        caustic2XZ * material.scalars2.x + material.scalars3.w * drift
+    ).g;
+    float c1 = 1.0 - smoothstep(0.0, material.scalars4.z, abs(n1 - 0.5));
+    float c2 = 1.0 - smoothstep(0.0, material.scalars4.w, abs(n2 - 0.5));
+    float caustic = min(
+        (c1 + material.scalars5.x * c2) * material.scalars5.y,
+        material.scalars5.z
+    ) * smoothstep(material.scalars5.w, material.scalars6.x, broad) * lodFade;
+    rgb = mix(rgb, material.causticLineColor.rgb, caustic);
+
+    // Moving normal from the analytic geometry normal plus the ripple
+    // gradient; Schlick Fresnel toward the sky color, mixed before foam and
+    // glint so the cyan/white sparkle stays crisp. The weight can be set to
+    // 0 to disable the view-dependent gloss entirely.
+    float3 gn = normalize(in.geoNormal);
+    float2 n0 = gn.xz / max(gn.y, 0.05);
+    float3 N = normalize(float3(n0.x - gradient.x, 1.0, n0.y - gradient.y));
+    float3 V = normalize(in.cameraWorld - in.worldPosition);
+    float ndv = clamp(dot(N, V), 0.0, 1.0);
+    float fresnel = material.scalars14.z
+        + (1.0 - material.scalars14.z) * pow(1.0 - ndv, 5.0);
+    float fresFactor = smoothstep(
+        material.scalars14.w, material.scalars15.x, fresnel
+    ) * material.scalars15.y;
+    rgb = mix(rgb, material.fresnelSkyColor.rgb, fresFactor);
+
+    // Foam: the shore band keeps its clean waterline edge (not distance
+    // faded); crest foam rides the highest geometry waves, breaks apart
+    // with the crest noise and fades with distance.
+    float shoreNoise = noiseTexture.sample(
+        noiseSampler,
+        restXZ * material.scalars3.x + material.scalars4.x * drift
+    ).r;
+    float shoreFoam = meshEaseRampScalar(
+        shoreT + material.scalars12.x * (shoreNoise - 0.5),
+        material.scalars11.z,
+        material.scalars11.w
+    );
+    float crestNoise = noiseTexture.sample(
+        noiseSampler,
+        restXZ * material.scalars2.w + material.scalars4.y * drift
+    ).g;
+    float crestFoam = smoothstep(material.scalars12.y, material.scalars12.z, in.waveH)
+        * smoothstep(material.scalars12.w, material.scalars13.x, crestNoise)
+        * lodFade;
+    float foamMask = max(shoreFoam, crestFoam);
+    rgb = mix(rgb, material.foamColor.rgb, material.scalars13.y * foamMask);
+
+    // Glint: a single mix after foam, noise-mapped and gated by waveH.
+    float glintNoise = noiseTexture.sample(
+        noiseSampler, warpedXZ * material.scalars2.z
+    ).a;
+    float glintNoiseMask = clamp(
+        (glintNoise - material.scalars13.z)
+            / max(material.scalars13.w - material.scalars13.z, 1e-5),
+        0.0,
+        1.0
+    );
+    float glintWaveMask = smoothstep(
+        material.scalars14.x, material.scalars14.y, in.waveH
+    );
+    float glintMask = glintNoiseMask * glintWaveMask * lodFade;
+    rgb = mix(rgb, material.glintColor.rgb, glintMask);
+
+    rgb *= material.color.rgb;
+    rgb = meshLayerApplyEmissivePulse(rgb, material.emissivePulse);
+    return float4(rgb, 1.0);
+}
+
 // MARK: - Stereo post processing
 //
 // Offscreen scene colour/depth are per-eye texture-array slices. Every
