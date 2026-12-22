@@ -432,165 +432,11 @@ enum GaussianMeshGPUFormat {
     }
 }
 
-/// Per-material shader pipeline family for a Mesh layer submesh.
-///
-/// GMSL v1 materials render through the legacy unlit pipeline, GMSL v2
-/// materials through the stylized pipeline, and GMSL v3 materials dispatch
-/// explicitly on their per-material kind. Mixed v3 layers therefore select a
-/// pipeline, vertex buffer layout and uniform layout per submesh material.
-enum GaussianMeshShaderFamily: Equatable {
-    case unlit
-    case stylized
-    case water
-    case waterSurface
-    case lawn
-    case grassGround
-    case grassBlades
-
-    static func resolve(
-        layerVersion: UInt16,
-        material: GaussianSplatMeshMaterial,
-        materialIndex: Int
-    ) throws -> GaussianMeshShaderFamily {
-        switch layerVersion {
-        case 1:
-            return .unlit
-        case 2:
-            guard material.style != nil,
-                  material.water == nil,
-                  material.lawn == nil,
-                  material.grassGround == nil,
-                  material.waterSurface == nil else {
-                throw GaussianSplatRenderError.metalInitializationFailed(
-                    "material \(materialIndex) in GMSL v2 layer is missing its stylized style record"
-                )
-            }
-            return .stylized
-        case 3:
-            guard let kind = material.kind else {
-                throw GaussianSplatRenderError.metalInitializationFailed(
-                    "material \(materialIndex) in GMSL v3 layer has no explicit kind"
-                )
-            }
-            switch kind {
-            case .unlit:
-                guard material.style == nil,
-                      material.water == nil,
-                      material.lawn == nil,
-                      material.grassGround == nil,
-                      material.waterSurface == nil else {
-                    throw GaussianSplatRenderError.metalInitializationFailed(
-                        "material \(materialIndex) kind unlit must not carry style/water/lawn/grass parameters"
-                    )
-                }
-                return .unlit
-            case .stylized:
-                guard material.style != nil,
-                      material.water == nil,
-                      material.lawn == nil,
-                      material.grassGround == nil,
-                      material.waterSurface == nil else {
-                    throw GaussianSplatRenderError.metalInitializationFailed(
-                        "material \(materialIndex) kind stylized requires only style parameters"
-                    )
-                }
-                return .stylized
-            case .water:
-                guard material.water != nil,
-                      material.style == nil,
-                      material.lawn == nil,
-                      material.grassGround == nil,
-                      material.waterSurface == nil else {
-                    throw GaussianSplatRenderError.metalInitializationFailed(
-                        "material \(materialIndex) kind water requires only water parameters"
-                    )
-                }
-                return .water
-            case .waterSurface:
-                guard material.waterSurface != nil,
-                      material.style == nil,
-                      material.water == nil,
-                      material.lawn == nil,
-                      material.grassGround == nil else {
-                    throw GaussianSplatRenderError.metalInitializationFailed(
-                        "material \(materialIndex) kind water_surface requires only water_surface parameters"
-                    )
-                }
-                guard material.textureIndex != nil else {
-                    throw GaussianSplatRenderError.metalInitializationFailed(
-                        "material \(materialIndex) kind water_surface requires the noise texture"
-                    )
-                }
-                return .waterSurface
-            case .lawn:
-                guard material.lawn != nil,
-                      material.style == nil,
-                      material.water == nil,
-                      material.grassGround == nil,
-                      material.waterSurface == nil else {
-                    throw GaussianSplatRenderError.metalInitializationFailed(
-                        "material \(materialIndex) kind lawn requires only lawn parameters"
-                    )
-                }
-                guard material.textureIndex != nil else {
-                    throw GaussianSplatRenderError.metalInitializationFailed(
-                        "material \(materialIndex) kind lawn requires a texture"
-                    )
-                }
-                return .lawn
-            case .grassGround:
-                guard material.grassGround != nil,
-                      material.style == nil,
-                      material.water == nil,
-                      material.lawn == nil,
-                      material.waterSurface == nil else {
-                    throw GaussianSplatRenderError.metalInitializationFailed(
-                        "material \(materialIndex) kind grass_ground requires only grass_ground parameters"
-                    )
-                }
-                guard material.textureIndex != nil else {
-                    throw GaussianSplatRenderError.metalInitializationFailed(
-                        "material \(materialIndex) kind grass_ground requires a texture"
-                    )
-                }
-                return .grassGround
-            case .grassBlades:
-                guard material.style == nil,
-                      material.water == nil,
-                      material.lawn == nil,
-                      material.grassGround == nil,
-                      material.waterSurface == nil else {
-                    throw GaussianSplatRenderError.metalInitializationFailed(
-                        "material \(materialIndex) kind grass_blades requires no parameters"
-                    )
-                }
-                guard material.textureIndex == nil else {
-                    throw GaussianSplatRenderError.metalInitializationFailed(
-                        "material \(materialIndex) kind grass_blades must be untextured"
-                    )
-                }
-                return .grassBlades
-            }
-        default:
-            throw GaussianSplatRenderError.metalInitializationFailed(
-                "unsupported GMSL layer version \(layerVersion)"
-            )
-        }
-    }
-}
-
-// MARK: - GPU resources
-
-private enum GaussianMeshBlendMode: Int, CaseIterable {
-    case opaque = 0
-    case alpha = 1
-    case additive = 2
-}
-
 final class GaussianMeshSubmeshDraw {
     let indexOffset: Int
     let indexCount: Int
-    let family: GaussianMeshShaderFamily
+    let program: any GaussianMeshMaterialProgram
+    let material: GaussianSplatMeshMaterial
     let vertexBuffer: MTLBuffer
     let pipeline: MTLRenderPipelineState
     let texture: MTLTexture
@@ -599,16 +445,20 @@ final class GaussianMeshSubmeshDraw {
     let scrollVelocity: SIMD2<Float>
     let premultiplied: Bool
     let isEmissive: Bool
+    let instanceCount: Int
     let style: GaussianSplatMeshMaterialStyle?
     let water: GaussianSplatMeshWaterParameters?
     let waterSurface: GaussianSplatMeshWaterSurfaceParameters?
     let lawn: GaussianSplatMeshLawnParameters?
     let grassGround: GaussianSplatMeshGrassGroundParameters?
 
+    var family: GaussianMeshShaderFamily { program.family }
+
     init(
         indexOffset: Int,
         indexCount: Int,
-        family: GaussianMeshShaderFamily,
+        program: any GaussianMeshMaterialProgram,
+        material: GaussianSplatMeshMaterial,
         vertexBuffer: MTLBuffer,
         pipeline: MTLRenderPipelineState,
         texture: MTLTexture,
@@ -617,6 +467,7 @@ final class GaussianMeshSubmeshDraw {
         scrollVelocity: SIMD2<Float>,
         premultiplied: Bool,
         isEmissive: Bool,
+        instanceCount: Int,
         style: GaussianSplatMeshMaterialStyle? = nil,
         water: GaussianSplatMeshWaterParameters? = nil,
         waterSurface: GaussianSplatMeshWaterSurfaceParameters? = nil,
@@ -625,7 +476,8 @@ final class GaussianMeshSubmeshDraw {
     ) {
         self.indexOffset = indexOffset
         self.indexCount = indexCount
-        self.family = family
+        self.program = program
+        self.material = material
         self.vertexBuffer = vertexBuffer
         self.pipeline = pipeline
         self.texture = texture
@@ -634,18 +486,12 @@ final class GaussianMeshSubmeshDraw {
         self.scrollVelocity = scrollVelocity
         self.premultiplied = premultiplied
         self.isEmissive = isEmissive
+        self.instanceCount = instanceCount
         self.style = style
         self.water = water
         self.waterSurface = waterSurface
         self.lawn = lawn
         self.grassGround = grassGround
-    }
-
-    /// Shell-lawn submeshes draw `shellCount` instances; every other shader
-    /// family draws a single instance.
-    var instanceCount: Int {
-        guard family == .lawn else { return 1 }
-        return max(lawn?.shellCount ?? 1, 1)
     }
 }
 
@@ -682,6 +528,36 @@ final class GaussianMeshLayerGPU {
     }
 }
 
+/// Builds each material program's pipelines once, and only when a loaded
+/// layer actually uses that program.
+private final class GaussianMeshProgramPipelineCache {
+    private let environment: GaussianMeshProgramEnvironment
+    private var states: [
+        GaussianMeshShaderFamily: [GaussianMeshBlendMode: MTLRenderPipelineState]
+    ] = [:]
+
+    init(environment: GaussianMeshProgramEnvironment) {
+        self.environment = environment
+    }
+
+    func pipelines(
+        for program: any GaussianMeshMaterialProgram
+    ) throws -> [GaussianMeshBlendMode: MTLRenderPipelineState] {
+        if let existing = states[program.family] {
+            return existing
+        }
+        let built = try program.makePipelines(environment: environment)
+        states[program.family] = built
+        return built
+    }
+
+    var allocations: [any MTLAllocation] {
+        states.values
+            .flatMap { $0.values }
+            .map { $0 as any MTLAllocation }
+    }
+}
+
 /// Session-scoped GPU state for all registered Mesh layers.
 final class GaussianSplatMeshResources {
     /// Layers in fixed stage order (backgroundMesh then foregroundMesh).
@@ -691,15 +567,26 @@ final class GaussianSplatMeshResources {
     /// Buffers, textures and pipeline states that must stay resident for
     /// layered/device rendering.
     let residencyAllocations: [any MTLAllocation]
+    private let appMaterialPrograms: [GaussianMeshAppMaterialProgramAdapter]
 
     private init(
         layers: [GaussianMeshLayerGPU],
-        residencyAllocations: [any MTLAllocation]
+        residencyAllocations: [any MTLAllocation],
+        appMaterialPrograms: [GaussianMeshAppMaterialProgramAdapter]
     ) {
         self.layers = layers
         self.backgroundLayers = layers.filter { $0.stage == .background }
         self.foregroundLayers = layers.filter { $0.stage == .foreground }
         self.residencyAllocations = residencyAllocations
+        self.appMaterialPrograms = appMaterialPrograms
+    }
+
+    /// Calls `teardown()` on every app-supplied material program prepared for
+    /// this render session. Safe to call more than once.
+    func teardown() {
+        for program in appMaterialPrograms {
+            program.teardown()
+        }
     }
 
     /// Builds GPU resources for a validated composition. Returns nil when the
@@ -709,15 +596,12 @@ final class GaussianSplatMeshResources {
         composition: GaussianSplatSceneComposition,
         environment: GaussianSplatResourceEnvironment,
         logger: SplatLogger,
+        registry: GaussianMeshMaterialProgramRegistry = .builtIn,
+        appPrograms: [GaussianSplatMeshMaterialProgramRegistration] = [],
         onFailure: (String) -> Void = { _ in }
     ) -> GaussianSplatMeshResources? {
         guard !composition.meshLayers.isEmpty else { return nil }
         let device = environment.device
-        let colorFormat = environment.colorFormat
-        let depthFormat = environment.depthFormat
-        let stencilFormat = environment.stencilFormat
-        let sampleCount = environment.sampleCount
-        let maxVertexAmplificationCount = environment.maxVertexAmplificationCount
         var failures: [String] = []
         func report(_ message: String) {
             logger.error(message)
@@ -743,121 +627,50 @@ final class GaussianSplatMeshResources {
             report("mesh shader library unavailable: \(error.localizedDescription)")
             return nil
         }
-        guard let vertexFunction = library.makeFunction(name: "meshLayerVertex"),
-              let fragmentFunction = library.makeFunction(name: "meshLayerFragment"),
-              let stylizedVertexFunction = library.makeFunction(name: "meshLayerStylizedVertex"),
-              let stylizedFragmentFunction = library.makeFunction(name: "meshLayerStylizedFragment"),
-              let waterFragmentFunction = library.makeFunction(name: "meshLayerWaterFragment"),
-              let waterVertexFunction = library.makeFunction(name: "meshLayerWaterVertex"),
-              let waterSurfaceFragmentFunction = library.makeFunction(name: "meshLayerWaterSurfaceFragment"),
-              let lawnVertexFunction = library.makeFunction(name: "meshLayerLawnVertex"),
-              let lawnFragmentFunction = library.makeFunction(name: "meshLayerLawnFragment"),
-              let grassGroundFragmentFunction = library.makeFunction(name: "meshLayerGrassGroundFragment"),
-              let grassBladesVertexFunction = library.makeFunction(name: "meshLayerGrassBladesVertex"),
-              let grassBladesFragmentFunction = library.makeFunction(name: "meshLayerGrassBladesFragment") else {
-            report("mesh shader functions not found")
-            return nil
-        }
+        let programEnvironment = GaussianMeshProgramEnvironment(
+            device: device,
+            library: library,
+            colorFormat: environment.colorFormat,
+            depthFormat: environment.depthFormat,
+            stencilFormat: environment.stencilFormat,
+            sampleCount: environment.sampleCount,
+            maxVertexAmplificationCount: environment.maxVertexAmplificationCount
+        )
+        let pipelineCache = GaussianMeshProgramPipelineCache(
+            environment: programEnvironment
+        )
 
-        let pipelines: [GaussianMeshBlendMode: MTLRenderPipelineState]
-        let stylizedPipelines: [GaussianMeshBlendMode: MTLRenderPipelineState]
-        let waterPipelines: [GaussianMeshBlendMode: MTLRenderPipelineState]
-        let waterSurfacePipelines: [GaussianMeshBlendMode: MTLRenderPipelineState]
-        let lawnPipelines: [GaussianMeshBlendMode: MTLRenderPipelineState]
-        let grassGroundPipelines: [GaussianMeshBlendMode: MTLRenderPipelineState]
-        let grassBladesPipelines: [GaussianMeshBlendMode: MTLRenderPipelineState]
-        do {
-            pipelines = try makePipelines(
-                device: device,
-                vertexFunction: vertexFunction,
-                fragmentFunction: fragmentFunction,
-                colorFormat: colorFormat,
-                depthFormat: depthFormat,
-                stencilFormat: stencilFormat,
-                sampleCount: sampleCount,
-                maxVertexAmplificationCount: maxVertexAmplificationCount
+        var customPrograms: [String: any GaussianMeshMaterialProgram] = [:]
+        var appMaterialPrograms: [GaussianMeshAppMaterialProgramAdapter] = []
+        for registration in appPrograms {
+            let adapter = GaussianMeshAppMaterialProgramAdapter(
+                registration: registration
             )
-            stylizedPipelines = try makePipelines(
-                device: device,
-                vertexFunction: stylizedVertexFunction,
-                fragmentFunction: stylizedFragmentFunction,
-                colorFormat: colorFormat,
-                depthFormat: depthFormat,
-                stencilFormat: stencilFormat,
-                sampleCount: sampleCount,
-                maxVertexAmplificationCount: maxVertexAmplificationCount
-            )
-            waterPipelines = try makePipelines(
-                device: device,
-                vertexFunction: stylizedVertexFunction,
-                fragmentFunction: waterFragmentFunction,
-                colorFormat: colorFormat,
-                depthFormat: depthFormat,
-                stencilFormat: stencilFormat,
-                sampleCount: sampleCount,
-                maxVertexAmplificationCount: maxVertexAmplificationCount
-            )
-            waterSurfacePipelines = try makePipelines(
-                device: device,
-                vertexFunction: waterVertexFunction,
-                fragmentFunction: waterSurfaceFragmentFunction,
-                colorFormat: colorFormat,
-                depthFormat: depthFormat,
-                stencilFormat: stencilFormat,
-                sampleCount: sampleCount,
-                maxVertexAmplificationCount: maxVertexAmplificationCount
-            )
-            lawnPipelines = try makePipelines(
-                device: device,
-                vertexFunction: lawnVertexFunction,
-                fragmentFunction: lawnFragmentFunction,
-                colorFormat: colorFormat,
-                depthFormat: depthFormat,
-                stencilFormat: stencilFormat,
-                sampleCount: sampleCount,
-                maxVertexAmplificationCount: maxVertexAmplificationCount
-            )
-            grassGroundPipelines = try makePipelines(
-                device: device,
-                vertexFunction: stylizedVertexFunction,
-                fragmentFunction: grassGroundFragmentFunction,
-                colorFormat: colorFormat,
-                depthFormat: depthFormat,
-                stencilFormat: stencilFormat,
-                sampleCount: sampleCount,
-                maxVertexAmplificationCount: maxVertexAmplificationCount
-            )
-            grassBladesPipelines = try makePipelines(
-                device: device,
-                vertexFunction: grassBladesVertexFunction,
-                fragmentFunction: grassBladesFragmentFunction,
-                colorFormat: colorFormat,
-                depthFormat: depthFormat,
-                stencilFormat: stencilFormat,
-                sampleCount: sampleCount,
-                maxVertexAmplificationCount: maxVertexAmplificationCount
-            )
-        } catch {
-            report("mesh pipeline setup failed: \(error.localizedDescription)")
-            return nil
+            do {
+                try adapter.prepare(environment: programEnvironment)
+                customPrograms[registration.program.identifier] = adapter
+                appMaterialPrograms.append(adapter)
+            } catch {
+                report(
+                    "mesh material program setup failed id=\(registration.program.identifier) error=\(error.localizedDescription)"
+                )
+            }
+        }
+        let activeRegistry = registry.registering(customPrograms: customPrograms)
+        func teardownAppPrograms() {
+            for program in appMaterialPrograms {
+                program.teardown()
+            }
         }
 
         guard let whiteTexture = makeWhiteTexture(device: device),
               let whiteSampler = makeSamplerState(device: device, wrapU: .clampToEdge, wrapV: .clampToEdge) else {
             report("mesh shared fallback texture/sampler setup failed")
+            teardownAppPrograms()
             return nil
         }
 
-        var allocations: [any MTLAllocation] = []
-        allocations.append(contentsOf: pipelines.values.map { $0 as any MTLAllocation })
-        allocations.append(contentsOf: stylizedPipelines.values.map { $0 as any MTLAllocation })
-        allocations.append(contentsOf: waterPipelines.values.map { $0 as any MTLAllocation })
-        allocations.append(contentsOf: waterSurfacePipelines.values.map { $0 as any MTLAllocation })
-        allocations.append(contentsOf: lawnPipelines.values.map { $0 as any MTLAllocation })
-        allocations.append(contentsOf: grassGroundPipelines.values.map { $0 as any MTLAllocation })
-        allocations.append(contentsOf: grassBladesPipelines.values.map { $0 as any MTLAllocation })
-        allocations.append(whiteTexture)
-
+        var allocations: [any MTLAllocation] = [whiteTexture]
         let loader = MTKTextureLoader(device: device)
         var gpuLayers: [GaussianMeshLayerGPU] = []
         gpuLayers.reserveCapacity(composition.meshLayers.count)
@@ -868,13 +681,8 @@ final class GaussianSplatMeshResources {
                     registration: registration,
                     device: device,
                     loader: loader,
-                    pipelines: pipelines,
-                    stylizedPipelines: stylizedPipelines,
-                    waterPipelines: waterPipelines,
-                    waterSurfacePipelines: waterSurfacePipelines,
-                    lawnPipelines: lawnPipelines,
-                    grassGroundPipelines: grassGroundPipelines,
-                    grassBladesPipelines: grassBladesPipelines,
+                    pipelineCache: pipelineCache,
+                    registry: activeRegistry,
                     whiteTexture: whiteTexture,
                     whiteSampler: whiteSampler
                 )
@@ -897,12 +705,15 @@ final class GaussianSplatMeshResources {
 
         if gpuLayers.isEmpty {
             report("mesh setup produced no drawable layers (\(composition.meshLayers.count) registered)")
+            teardownAppPrograms()
             return nil
         }
+        allocations.append(contentsOf: pipelineCache.allocations)
 
         let resources = GaussianSplatMeshResources(
             layers: gpuLayers,
-            residencyAllocations: allocations
+            residencyAllocations: allocations,
+            appMaterialPrograms: appMaterialPrograms
         )
         logger.info(
             "mesh setup complete layers=\(resources.layers.count)/\(composition.meshLayers.count) background=\(resources.backgroundLayers.count) foreground=\(resources.foregroundLayers.count)"
@@ -910,77 +721,28 @@ final class GaussianSplatMeshResources {
         return resources
     }
 
-    private static func makePipelines(
-        device: MTLDevice,
-        vertexFunction: MTLFunction,
-        fragmentFunction: MTLFunction,
-        colorFormat: MTLPixelFormat,
-        depthFormat: MTLPixelFormat,
-        stencilFormat: MTLPixelFormat,
-        sampleCount: Int,
-        maxVertexAmplificationCount: Int
-    ) throws -> [GaussianMeshBlendMode: MTLRenderPipelineState] {
-        var result: [GaussianMeshBlendMode: MTLRenderPipelineState] = [:]
-        for mode in GaussianMeshBlendMode.allCases {
-            let descriptor = MTLRenderPipelineDescriptor()
-            descriptor.vertexFunction = vertexFunction
-            descriptor.fragmentFunction = fragmentFunction
-            descriptor.inputPrimitiveTopology = .triangle
-            descriptor.colorAttachments[0].pixelFormat = colorFormat
-            descriptor.depthAttachmentPixelFormat = depthFormat
-            descriptor.stencilAttachmentPixelFormat = stencilFormat
-            descriptor.rasterSampleCount = sampleCount
-            descriptor.maxVertexAmplificationCount = max(1, maxVertexAmplificationCount)
-
-            let attachment = descriptor.colorAttachments[0]!
-            switch mode {
-            case .opaque:
-                attachment.isBlendingEnabled = false
-            case .alpha:
-                attachment.isBlendingEnabled = true
-                attachment.rgbBlendOperation = .add
-                attachment.alphaBlendOperation = .add
-                attachment.sourceRGBBlendFactor = .one
-                attachment.destinationRGBBlendFactor = .oneMinusSourceAlpha
-                attachment.sourceAlphaBlendFactor = .one
-                attachment.destinationAlphaBlendFactor = .oneMinusSourceAlpha
-            case .additive:
-                attachment.isBlendingEnabled = true
-                attachment.rgbBlendOperation = .add
-                attachment.alphaBlendOperation = .add
-                attachment.sourceRGBBlendFactor = .one
-                attachment.destinationRGBBlendFactor = .one
-                // Additive light must not brighten the destination alpha.
-                attachment.sourceAlphaBlendFactor = .zero
-                attachment.destinationAlphaBlendFactor = .one
-            }
-
-            do {
-                result[mode] = try device.makeRenderPipelineState(descriptor: descriptor)
-            } catch {
-                throw GaussianSplatRenderError.metalInitializationFailed(
-                    "mesh pipeline mode=\(mode) failed: \(error.localizedDescription)"
-                )
-            }
-        }
-        return result
-    }
-
     private static func makeVertexBuffer<Vertex>(
         _ vertices: [Vertex],
         device: MTLDevice
     ) throws -> MTLBuffer {
-        guard !vertices.isEmpty,
-              let buffer = device.makeBuffer(
-                  bytes: vertices,
-                  length: vertices.count * MemoryLayout<Vertex>.stride,
-                  options: .storageModeShared
-              ) else {
+        guard !vertices.isEmpty else {
             throw GaussianSplatRenderError.metalInitializationFailed(
                 "vertex buffer allocation failed"
             )
         }
-        return buffer
+        return try vertices.withUnsafeBufferPointer { buffer in
+            guard let baseAddress = buffer.baseAddress,
+                  let mtlBuffer = device.makeBuffer(
+                      bytes: baseAddress,
+                      length: buffer.count * MemoryLayout<Vertex>.stride,
+                      options: .storageModeShared
+                  ) else {
+                throw GaussianSplatRenderError.metalInitializationFailed(
+                    "vertex buffer allocation failed"
+                )
+            }
+            return mtlBuffer
+        }
     }
 
     private struct BuiltLayer {
@@ -992,33 +754,36 @@ final class GaussianSplatMeshResources {
         registration: GaussianSplatMeshLayerRegistration,
         device: MTLDevice,
         loader: MTKTextureLoader,
-        pipelines: [GaussianMeshBlendMode: MTLRenderPipelineState],
-        stylizedPipelines: [GaussianMeshBlendMode: MTLRenderPipelineState],
-        waterPipelines: [GaussianMeshBlendMode: MTLRenderPipelineState],
-        waterSurfacePipelines: [GaussianMeshBlendMode: MTLRenderPipelineState],
-        lawnPipelines: [GaussianMeshBlendMode: MTLRenderPipelineState],
-        grassGroundPipelines: [GaussianMeshBlendMode: MTLRenderPipelineState],
-        grassBladesPipelines: [GaussianMeshBlendMode: MTLRenderPipelineState],
+        pipelineCache: GaussianMeshProgramPipelineCache,
+        registry: GaussianMeshMaterialProgramRegistry,
         whiteTexture: MTLTexture,
         whiteSampler: MTLSamplerState
     ) throws -> BuiltLayer {
         let layer = registration.layer
-        let resolvedSubmeshes: [(submesh: GaussianSplatMeshSubmesh, material: GaussianSplatMeshMaterial, family: GaussianMeshShaderFamily)] = try layer.submeshes.enumerated().map { submeshIndex, submesh in
+        let resolvedSubmeshes: [(
+            submesh: GaussianSplatMeshSubmesh,
+            material: GaussianSplatMeshMaterial,
+            program: any GaussianMeshMaterialProgram
+        )] = try layer.submeshes.enumerated().map { submeshIndex, submesh in
             guard layer.materials.indices.contains(submesh.materialIndex) else {
                 throw GaussianSplatRenderError.metalInitializationFailed(
                     "submesh \(submeshIndex) references missing material \(submesh.materialIndex)"
                 )
             }
             let material = layer.materials[submesh.materialIndex]
-            let family = try GaussianMeshShaderFamily.resolve(
+            let program = try registry.resolveProgram(
                 layerVersion: layer.version,
                 material: material,
                 materialIndex: submesh.materialIndex
             )
-            return (submesh, material, family)
+            return (submesh, material, program)
         }
-        let needsLegacyVertices = resolvedSubmeshes.contains { $0.family == .unlit }
-        let needsStyledVertices = resolvedSubmeshes.contains { $0.family != .unlit }
+        let needsLegacyVertices = resolvedSubmeshes.contains {
+            $0.program.vertexLayout == .legacyUnlit
+        }
+        let needsStyledVertices = resolvedSubmeshes.contains {
+            $0.program.vertexLayout == .styled
+        }
         var vertexBuffers: [MTLBuffer] = []
         let legacyVertexBuffer: MTLBuffer?
         if needsLegacyVertices {
@@ -1120,7 +885,8 @@ final class GaussianSplatMeshResources {
         for resolved in resolvedSubmeshes {
             let submesh = resolved.submesh
             let material = resolved.material
-            let family = resolved.family
+            let program = resolved.program
+            let family = program.family
             let mode: GaussianMeshBlendMode
             if material.flags.contains(.additive) {
                 mode = .additive
@@ -1129,38 +895,22 @@ final class GaussianSplatMeshResources {
             } else {
                 mode = .opaque
             }
-            let pipelineTable: [GaussianMeshBlendMode: MTLRenderPipelineState]
-            switch family {
-            case .unlit:
-                pipelineTable = pipelines
-            case .stylized:
-                pipelineTable = stylizedPipelines
-            case .water:
-                pipelineTable = waterPipelines
-            case .waterSurface:
-                pipelineTable = waterSurfacePipelines
-            case .lawn:
-                pipelineTable = lawnPipelines
-            case .grassGround:
-                pipelineTable = grassGroundPipelines
-            case .grassBlades:
-                pipelineTable = grassBladesPipelines
-            }
+            let pipelineTable = try pipelineCache.pipelines(for: program)
             guard let pipeline = pipelineTable[mode] else {
                 throw GaussianSplatRenderError.metalInitializationFailed(
                     "pipeline missing for family \(family) blend mode \(mode)"
                 )
             }
             let vertexBuffer: MTLBuffer
-            switch family {
-            case .unlit:
+            switch program.vertexLayout {
+            case .legacyUnlit:
                 guard let legacyVertexBuffer else {
                     throw GaussianSplatRenderError.metalInitializationFailed(
                         "legacy vertex buffer missing for unlit submesh"
                     )
                 }
                 vertexBuffer = legacyVertexBuffer
-            case .stylized, .water, .waterSurface, .lawn, .grassGround, .grassBlades:
+            case .styled:
                 guard let styledVertexBuffer else {
                     throw GaussianSplatRenderError.metalInitializationFailed(
                         "styled vertex buffer missing for \(family) submesh"
@@ -1183,7 +933,8 @@ final class GaussianSplatMeshResources {
             submeshes.append(GaussianMeshSubmeshDraw(
                 indexOffset: submesh.indexOffset,
                 indexCount: submesh.indexCount,
-                family: family,
+                program: program,
+                material: material,
                 vertexBuffer: vertexBuffer,
                 pipeline: pipeline,
                 texture: texture,
@@ -1192,6 +943,7 @@ final class GaussianSplatMeshResources {
                 scrollVelocity: material.uvScrollVelocity ?? .zero,
                 premultiplied: mode != .opaque,
                 isEmissive: material.flags.contains(.emissive),
+                instanceCount: program.instanceCount(for: material),
                 style: material.style,
                 water: material.water,
                 waterSurface: material.waterSurface,

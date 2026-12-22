@@ -22,7 +22,7 @@ the renderer loop.
 
 ## Mesh layer assets
 
-Generic environment mesh layers load from the versioned `GMSL` v1/v2/v3 binary
+Generic environment mesh layers load from the versioned `GMSL` v1/v2/v3/v4 binary
 (`.gmsl`, documented in [`docs/mesh-layer-format.md`](docs/mesh-layer-format.md)):
 
 ```swift
@@ -50,13 +50,76 @@ tint, grass_blades has a zero-byte block (untextured vertex-color blade
 carpet with baked blade height/style bytes), and water_surface carries the
 880-byte v22 animated-lake block (5 Gerstner geometry waves, 6 ripple waves,
 64 named scalars, 19 linear RGB colors) with a required single base texture —
-the tileable RGBA noise texture. Malformed, truncated,
+the tileable RGBA noise texture. GMSL v4 keeps the v3 layout and adds the
+`custom` material kind (`0xFF`) carrying an app-supplied `programID` and a
+bounded opaque payload (up to 64 KiB) for app-registered material programs.
+Malformed, truncated,
 unsupported-version or
 bad-reference inputs throw typed `GaussianSplatMeshLayerError` values. Texture
 paths are resolved relative to `textureBaseURL` with symlink resolution and
 root-containment validation; `.gmsl` files larger than
 `GaussianSplatMeshLayer.maximumFileSizeBytes` (512 MiB) are rejected before
 reading.
+
+### Mesh material programs
+
+The built-in mesh shader families live behind a material-program seam
+(`GaussianMeshMaterialProgram` + `GaussianMeshMaterialProgramRegistry`). One
+program owns the linked vertex/fragment entry points, GPU vertex layout,
+material-payload validation, pipeline construction and per-frame uniform
+binding for its family (`unlit`, `stylized`, `water`, `water_surface`, `lawn`,
+`grass_ground`, `grass_blades`). The frame encoder and mesh resource builder
+iterate layers and submeshes without switching on the family, and build
+pipelines only for programs used by the loaded composition.
+
+Apps can register their own programs before opening the immersive space:
+
+```swift
+final class OpticalArtProgram: GaussianSplatMeshMaterialProgram {
+    let identifier = "app.optical_art"          // matches GMSL v4 custom programID
+    let vertexLayout: GaussianSplatMeshMaterialVertexLayout = .styled
+    let vertexFunctionName = "opticalArtVertex"
+    let fragmentFunctionName = "opticalArtFragment"
+    let materialUniformStride = 16              // 0...4096 bytes
+
+    func validate(payload: Data, material: GaussianSplatMeshMaterial) throws {
+        guard payload.count == 4 else { throw MyError.badPayload }
+    }
+
+    func encodeMaterialUniform(
+        payload: Data,
+        material: GaussianSplatMeshMaterial,
+        frame: GaussianSplatMeshMaterialProgramFrame,
+        into buffer: UnsafeMutableRawBufferPointer
+    ) {
+        buffer.bindMemory(to: SIMD4<Float>.self)[0] = SIMD4<Float>(
+            Float(payload.count), material.color.x, frame.time, frame.pulseAmplitude
+        )
+    }
+}
+
+let library = try device.makeDefaultLibrary(bundle: appBundle)
+try session.setMeshMaterialPrograms([
+    GaussianSplatMeshMaterialProgramRegistration(
+        program: OpticalArtProgram(),
+        library: library
+    )
+])
+```
+
+A GMSL v4 material with `kind = 0xFF` selects the program by `programID` and
+passes its opaque `payload` to the app. The package binds the standard eye
+uniform buffer at vertex buffer 1 for the declared `vertexLayout` (`.styled`:
+80-byte vertex at buffer 0 plus the 176-byte `MeshStylizedUniformsArray` per
+eye; `.legacyUnlit`: 48-byte vertex at buffer 0 plus the 96-byte
+`MeshUniformsArray`), the base texture/sampler at fragment 0/0, and the
+program's zeroed, 16-byte-aligned material bytes at vertex buffer 2 and
+fragment buffer 0. `encodeAdditionalBindings` can bind extra app resources.
+Programs receive `prepare` once per render session, `validate` during layer
+setup, per-draw encode callbacks, and `teardown` when the session ends.
+Shaders must select per-eye uniforms with `[[amplification_id]]` and must not
+emit render-target/viewport indices. Registration changes take effect on the
+next immersive space open.
 
 ### Staged mesh rendering
 
@@ -340,7 +403,7 @@ standard deviation `1.5...2.8284271`, render quality `0.3...1.0`, fixed
 interior eye height `0...5`. `meshAnimation` defaults to enabled; disable it
 to freeze Mesh-layer animation at time `0`. `meshStyle`
 (`GaussianSplatMeshStyleConfiguration`) holds the validated scene-local key
-light direction for GMSL v2/v3 stylized materials; non-finite/zero vectors fall
+light direction for GMSL v2/v3/v4 stylized materials; non-finite/zero vectors fall
 back to the default cool key direction.
 
 The package does **not** read `CommandLine.arguments`. App launch/debug flags
@@ -362,6 +425,7 @@ session.load(scene, scopedURL: nil)
 session.apply(configuration)
 session.setEffects(effects)
 try session.setMeshLayers(meshLayers) // fixed backgroundMesh -> foregroundMesh order
+try session.setMeshMaterialPrograms(materialPrograms) // app-supplied GMSL v4 custom programs
 ```
 
 Useful members:
@@ -620,7 +684,7 @@ xcodebuild -project ../VisionSplatAR/VisionSplatAR.xcodeproj \
 ```
 
 Tests cover radix sorting (serial and parallel), placement bounds/solver,
-RAD codec primitives and path-escape rejection, GMSL v1/v2/v3 mesh-layer
+RAD codec primitives and path-escape rejection, GMSL v1/v2/v3/v4 mesh-layer
 decoding and validation, mesh stage composition/validation and GPU layout
 strides (including v3 water/lawn uniforms and shader source constraints),
 quality governor behavior and public configuration/post validation.

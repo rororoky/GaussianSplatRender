@@ -24,6 +24,7 @@ nonisolated final class GaussianSplatRenderer: @unchecked Sendable {
     private let navigation: GaussianSplatNavigationController
     private let effects: [any GaussianSplatEffect]
     private let meshComposition: GaussianSplatSceneComposition
+    private let meshMaterialPrograms: [GaussianSplatMeshMaterialProgramRegistration]
     private let stats: GaussianSplatStats
     private let hud: GaussianSplatHUDOverlay
     private let logger: SplatLogger
@@ -49,6 +50,7 @@ nonisolated final class GaussianSplatRenderer: @unchecked Sendable {
         navigation: GaussianSplatNavigationController,
         effects: [any GaussianSplatEffect] = [],
         meshComposition: GaussianSplatSceneComposition = .empty,
+        meshMaterialPrograms: [GaussianSplatMeshMaterialProgramRegistration] = [],
         stats: GaussianSplatStats,
         hud: GaussianSplatHUDOverlay,
         logger: SplatLogger,
@@ -62,6 +64,7 @@ nonisolated final class GaussianSplatRenderer: @unchecked Sendable {
         self.navigation = navigation
         self.effects = effects
         self.meshComposition = meshComposition
+        self.meshMaterialPrograms = meshMaterialPrograms
         self.stats = stats
         self.hud = hud
         self.logger = logger
@@ -200,10 +203,12 @@ nonisolated final class GaussianSplatRenderer: @unchecked Sendable {
             composition: meshComposition,
             environment: resources.resourceEnvironment,
             logger: logger,
+            appPrograms: meshMaterialPrograms,
             onFailure: { [weak self] message in
                 self?.forwardError(message)
             }
         )
+        defer { meshResources?.teardown() }
         if !meshComposition.meshLayers.isEmpty && meshResources == nil {
             logger.error(
                 "mesh draw disabled: GPU setup failed for \(meshComposition.meshLayers.count) registered layers"

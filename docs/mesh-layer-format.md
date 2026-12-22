@@ -1,4 +1,4 @@
-# GMSL v1/v2/v3 — Mesh Layer Binary Format
+# GMSL v1/v2/v3/v4 — Mesh Layer Binary Format
 
 `GMSL` ("Gaussian Mesh Layer") is the package's versioned, deterministic,
 lightweight runtime format for generic environment mesh layers. It is designed
@@ -11,9 +11,11 @@ let layer = try GaussianSplatMeshLayer.load(from: assetURL, textureBaseURL: reso
 
 - File extension: `.gmsl`
 - Magic: ASCII `GMSL` (`47 4D 53 4C`)
-- Version: `1` (unlit layers), `2` (stylized v2 layers) or `3` (explicit
-  material kinds); all are little-endian `UInt16`. See "GMSL v2 stylized
-  extension" and "GMSL v3 explicit material kinds" below.
+- Version: `1` (unlit layers), `2` (stylized v2 layers), `3` (explicit
+  built-in material kinds) or `4` (v3 kinds plus app-supplied custom material
+  programs); all are little-endian `UInt16`. See "GMSL v2 stylized extension",
+  "GMSL v3 explicit material kinds" and "GMSL v4 custom material programs"
+  below.
 - Encoding: every integer is unsigned little-endian; every float is an
   IEEE-754 binary32 little-endian value. There is no padding or alignment
   between records.
@@ -38,22 +40,24 @@ Sections appear in this fixed order:
 6. Texture table (`textureCount` variable records)
 7. Optional vertex sway block (16 bytes, v1 only when header flag bit 2 is set)
 
-In v2 and v3, vertex records are fixed 40 bytes (position + normal + UV + color
-+ style weights), the legacy sway block is not present, and header flag bit 2
-must be 0. v2 follows every material record with a fixed 112-byte style record;
-v3 adds an explicit `kind` byte and a kind-dependent fixed parameter block
-(see "GMSL v3 explicit material kinds"): `unlit` 0 bytes, `stylized` 112,
-`water` 320 (v21 five-layer procedural lake), `lawn` 76 (legacy shell lawn),
+In v2, v3 and v4, vertex records are fixed 40 bytes (position + normal + UV +
+color + style weights), the legacy sway block is not present, and header flag
+bit 2 must be 0. v2 follows every material record with a fixed 112-byte style
+record; v3 and v4 add an explicit `kind` byte and a kind-dependent block (see
+"GMSL v3 explicit material kinds"): `unlit` 0 bytes, `stylized` 112, `water`
+320 (v21 five-layer procedural lake), `lawn` 76 (legacy shell lawn),
 `grass_ground` 16, `grass_blades` 0 and `water_surface` 880 (v22 animated
-lake with a required noise texture).
+lake with a required noise texture). v4 additionally allows `kind = 0xFF`
+custom with a program identifier and an opaque payload (see "GMSL v4 custom
+material programs").
 
 ## Header (28 bytes)
 
 | Offset | Size | Type | Field | Notes |
 |---:|---:|---|---|---|
 | 0 | 4 | bytes | `magic` | `"GMSL"` |
-| 4 | 2 | `u16` | `version` | `1`, `2` or `3`; other values return `.unsupportedVersion` |
-| 6 | 2 | `u16` | `flags` | bit 0 `hasVertexColors`, bit 1 `hasUVScroll`, bit 2 `hasVertexSway` (v1 only); in v2/v3 bit 0 must be set, bit 2 and bits 3–15 must be 0 |
+| 4 | 2 | `u16` | `version` | `1`, `2`, `3` or `4`; other values return `.unsupportedVersion` |
+| 6 | 2 | `u16` | `flags` | bit 0 `hasVertexColors`, bit 1 `hasUVScroll`, bit 2 `hasVertexSway` (v1 only); in v2/v3/v4 bit 0 must be set, bit 2 and bits 3–15 must be 0 |
 | 8 | 4 | `u32` | `vertexCount` | ≥ 1 |
 | 12 | 4 | `u32` | `indexCount` | ≥ 3, multiple of 3 |
 | 16 | 4 | `u32` | `materialCount` | ≥ 1 |
@@ -454,7 +458,10 @@ v21-compatible `0.9925` default.
   (for example `grass_ground` + `grass_blades` + `stylized` submeshes, or
   `unlit` + `stylized`) choose the pipeline, vertex buffer layout and uniform
   layout per submesh material; v1 layers stay on the unlit path and v2 layers
-  on the stylized path.
+  on the stylized path. At runtime each version/kind resolves to a registered
+  `GaussianMeshMaterialProgram`, which owns the entry-point names, vertex
+  layout, payload validation, pipeline construction and material-uniform
+  binding for that family.
 - **Shared time and frames:** all procedural motion uses the gated Mesh time
   `t` (`meshAnimation.isEnabled == false` freezes it at `0`, the authored
   static frame). Grass/ground use runtime world XZ with the shared 22° wind
@@ -638,6 +645,56 @@ v21-compatible `0.9925` default.
   grass_ground 64, grass_blades 48. All Mesh shaders use
   `[[amplification_id]]` only and never emit render-target/viewport indices.
 
+## GMSL v4 custom material programs
+
+`version == 4` keeps the v3 header, 40-byte vertex record, index/submesh/
+texture tables and all built-in kind blocks byte-for-byte. It adds one
+material kind:
+
+| `kind` | Name | Block bytes | Texture |
+|---:|---|---:|---|
+| `0xFF` | `custom` | variable (see below) | optional |
+
+### v4 custom material record
+
+The v3 base material record is unchanged: `flags` u16, `kind` u8 (`0xFF`),
+`reserved` u8 (must be 0), linear RGBA `color` 4×f32, `textureIndex` i32, and
+the optional 2×f32 `uvScrollVelocity` when header flag bit 1 is set. The
+custom block follows immediately:
+
+| Size | Type | Field | Notes |
+|---:|---|---|---|
+| 2 | `u16` | `programIDLength` | 1...256 UTF-8 bytes |
+| N | bytes | `programID` | UTF-8, matching `[A-Za-z0-9._:-]+` |
+| 4 | `u32` | `payloadLength` | 0...65536 bytes |
+| M | bytes | `payload` | opaque; interpreted by the registered app program |
+
+Semantics:
+
+- `kind = 0xFF` is valid only in v4; v3 decoders reject it.
+- Only `custom` materials may carry `programID`/`payload`; built-in kinds
+  carry neither.
+- Material `flags` keep the same bit meanings and additive+alpha rejection.
+  Custom materials may be opaque, alpha-blended or additive; the app program
+  decides whether that matches its shader output. `emissive` still drives the
+  optional pulse flag available to the program.
+- `textureIndex` is optional (`-1` or a valid texture-table reference). The
+  referenced texture is loaded and bound at fragment texture/sampler 0 when
+  present; otherwise the package's white fallback is bound.
+- The package validates framing, bounds, identifier syntax and references; it
+  treats `payload` as opaque and delegates semantic validation to the
+  registered `GaussianSplatMeshMaterialProgram` with the same `programID`.
+  An unregistered or rejecting program causes that layer's GPU setup to fail
+  and be omitted without stopping other layers or the renderer.
+- Runtime programs declare a vertex layout (`.legacyUnlit` 48-byte or `.styled`
+  80-byte), vertex/fragment function names in an app-supplied `MTLLibrary`,
+  and a `0...4096`-byte material uniform block. Standard eye uniforms are
+  bound at vertex buffer 1; material bytes are bound at vertex buffer 2 and
+  fragment buffer 0; shaders read per-eye values through
+  `[[amplification_id]]`.
+
+GMSL v1–v3 decoding and rendering are unchanged.
+
 ## Optional vertex sway block (v1 only)
 
 Present only when header flag bit 2 (`hasVertexSway`) is set in a v1 file, at
@@ -675,7 +732,7 @@ not GMSL v1 binary fields:
   frozen at `t = 0`.
 
 The legacy Mesh material GPU uniform is 48 bytes (`color`, `uvScroll`, and
-`emissivePulse` with amplitude, phase angle and emissive flag). GMSL v2/v3
+`emissivePulse` with amplitude, phase angle and emissive flag). GMSL v2/v3/v4
 layers use the 80-byte stylized vertex, 176-byte per-eye uniform (view/model
 matrices, camera position, world light direction, gated time) and per-kind
 material uniforms: stylized 176 bytes, water 368 bytes, water_surface 960
@@ -690,7 +747,7 @@ offset at setup.
 
 - `.fileReadFailed(detail)` — file missing/unreadable at the URL seam.
 - `.invalidMagic(found)` — first four bytes are not `GMSL`.
-- `.unsupportedVersion(version)` — version is not `1`, `2` or `3`.
+- `.unsupportedVersion(version)` — version is not `1`, `2`, `3` or `4`.
 - `.truncated(offset, needed, available)` — header or any section shorter than
   declared; checked before allocating arrays.
 - `.invalidData(detail)` — reserved bits set, non-finite floats, out-of-range
@@ -759,8 +816,8 @@ partition order every run so asset checksums are reproducible.
 ## Versioning
 
 Any change to the byte layout, flag meanings or record sizes requires a new
-`version` value and a corresponding decoder update. Version 1, 2 and 3 decoders
-reject unknown versions rather than guessing. Header/material/texture/style
+`version` value and a corresponding decoder update. Version 1, 2, 3 and 4
+decoders reject unknown versions rather than guessing. Header/material/texture/style
 reserved bits are reserved for forward-compatible flag additions only within a
 version when explicitly documented; currently they must be zero. v1 assets
 remain readable and render through the legacy unlit mesh shader; v2 assets
@@ -771,4 +828,7 @@ material's explicit kind (`unlit`/`stylized`/`water`/`lawn`/`grass_ground`/
 v3 `water` parameter block is the v21 five-layer procedural layout (320
 bytes) and the v3 `water_surface` block is the v22 animated-lake layout
 (880 bytes, one required tileable RGBA noise texture), both defined above;
-legacy shell-lawn stays readable at 76 bytes.
+legacy shell-lawn stays readable at 76 bytes. v4 keeps all v3 built-in kinds
+byte-for-byte and adds `kind = 0xFF` custom materials (`programID` +
+opaque `payload`) resolved by an app-registered material program; see "GMSL
+v4 custom material programs".
