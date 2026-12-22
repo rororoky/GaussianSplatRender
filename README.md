@@ -317,19 +317,25 @@ session.updateConfiguration {
   late-latching.
 - **Portal protocol:** the final composite owns the drawable render context
   (`addRenderContext`), draws the portal mask with `drawMaskOnStencilAttachment`
-  (value/reference 200), resets viewports/amplification/depth state afterwards,
-  then writes the depth proxy and HUD before `endEncoding(commandEncoder:)`;
-  presentation is encoded by the renderer before `commit`. Fullscreen post
-  shaders select per-eye slices with `[[amplification_id]]` and never emit
-  render-target/viewport indices.
+  (value/reference 200) with the drawable's rate map and logical viewports,
+  resets viewports/amplification/depth state afterwards, then writes the depth
+  proxy and HUD before `endEncoding(commandEncoder:)`; presentation is encoded
+  by the renderer before `commit`. Fullscreen post shaders select per-eye slices
+  with `[[amplification_id]]` and never emit render-target/viewport indices.
 - **Foveation and fullscreen passes:** the offscreen scene pass attaches the
   drawable's rasterization rate map and renders in logical screen space, but
-  its outputs are physical-layout textures. Bloom and composite are fullscreen
-  passes that copy physical pixels one-to-one: they must not attach the rate
-  map, must use physical-size viewports, and sample the physical textures with
-  their linear screen UVs. Leaving a rate map attached (or applying a second
-  screen-to-physical mapping) double-warps the image and breaks binocular
-  fusion.
+  its outputs are physical-layout textures. Bloom passes stay physical (no
+  rate map, physical-size viewports) and read/write physical pixels one-to-one.
+  The final composite/portal pass must attach the drawable's rate map and
+  logical viewports: `drawMaskOnStencilAttachment` requires the encoder's rate
+  map to match the drawable, and without it the portal stencil mask is
+  rasterized in physical coordinates while the foveated content lives in
+  logical screen coordinates, distorting and misaligning the portal edge
+  between eyes (device-only; the simulator has no foveation). Under an
+  attached rate map, fragment `[[position]]` is in physical target pixels while
+  interpolated screen UV is in logical viewport coordinates: the composite
+  shader samples the physical offscreen scene/depth/bloom textures at
+  `position / physicalSize` and uses the logical UV for fog NDC.
 - **HUD:** drawn directly into the drawable after the post composite, so bloom,
   tonemapping and fog do not soften or tint interface text.
 - **Residency and diagnostics:** offscreen scene, depth/stencil, bloom textures

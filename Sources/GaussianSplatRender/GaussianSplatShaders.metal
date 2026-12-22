@@ -1708,12 +1708,21 @@ fragment float4 postCompositeFragment(
         address::clamp_to_edge
     );
     uint eye = min(in.eye, 1u);
-    // Both the offscreen scene and the drawable share the compositor's
-    // physical pixel layout; this pass renders at physical viewport size with
-    // no rate map and copies physical pixels one-to-one.
-    float2 sourceUV = in.uv;
-    float3 rgb = sceneColor.sample(linearSampler, sourceUV, eye).rgb;
-    float depth = sceneDepth.sample(depthSampler, sourceUV, eye);
+    // This pass applies the drawable's rasterization rate map so the portal
+    // stencil mask and compositor depth layout are correct under foveation.
+    // With a rate map attached, [[position]] is in physical target pixels
+    // while interpolated in.uv is in logical viewport coordinates. Both the
+    // offscreen scene and the drawable share the physical pixel layout, so
+    // physical textures are sampled at the matching physical coordinate while
+    // fog reconstruction still uses the logical NDC from in.uv.
+    float2 physicalSize = float2(
+        float(sceneColor.get_width()),
+        float(sceneColor.get_height())
+    );
+    float2 physicalUV = in.position.xy / max(physicalSize, float2(1.0));
+    float3 rgb = sceneColor.sample(linearSampler, physicalUV, eye).rgb;
+    float depth = sceneDepth.sample(depthSampler, physicalUV, eye);
+    float2 sourceUV = physicalUV;
 
     float2 ndc = float2(in.uv.x * 2.0 - 1.0, 1.0 - in.uv.y * 2.0);
     PostEyeUniforms eyeData = eyeUniforms.eyes[eye];

@@ -341,11 +341,14 @@ final class GaussianSplatFrameEncoder {
                 ? .dontCare
                 : .store
         }
-        // The compositor's rate map is baked into the physical layout of the
-        // offscreen scene and the drawable. Like bloom, this full-screen pass
-        // reads and writes physical pixels one-to-one and must not attach the
-        // rate map or logical viewports, or the result is double-warped and
-        // the two eyes can no longer fuse.
+        // Attach the drawable's rate map and logical viewports here.
+        // drawMaskOnStencilAttachment requires the encoder's rate map to
+        // match the drawable; omitting it rasterizes the portal mask in
+        // physical coordinates while the foveated content lives in logical
+        // screen coordinates, distorting and misaligning the portal edge
+        // between the eyes. The composite shader maps [[position]] (physical
+        // pixels under a rate map) onto the physical offscreen textures.
+        pass.rasterizationRateMap = request.drawable.rasterizationRateMaps.first
         pass.renderTargetArrayLength = views.count
 
         guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: pass) else {
@@ -359,17 +362,7 @@ final class GaussianSplatFrameEncoder {
             )
             encoder.setStencilReferenceValue(UInt32(Self.portalStencilValue))
         }
-        let physicalViewport = MTLViewport(
-            originX: 0,
-            originY: 0,
-            width: Double(post.width),
-            height: Double(post.height),
-            znear: 0,
-            zfar: 1
-        )
-        encoder.setViewports(
-            Array(repeating: physicalViewport, count: max(1, views.count))
-        )
+        encoder.setViewports(views.map(\.textureMap.viewport))
         setLayeredAmplification(encoder: encoder, eyeCount: views.count)
 
         var eyeUniforms = makePostCompositeEyeUniforms(request.eyeContexts)
