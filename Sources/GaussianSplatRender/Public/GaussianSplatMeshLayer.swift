@@ -2,7 +2,7 @@
  Public generic mesh-layer asset API.
 
  `GaussianSplatMeshLayer` is the decoded form of a versioned `.gmsl` binary asset
- (GMSL v1/v2/v3, documented in docs/mesh-layer-format.md). It is intentionally
+ (GMSL v1/v2/v3/v4, documented in docs/mesh-layer-format.md). It is intentionally
  theme-agnostic: environment layers, props or overlays can be authored as mesh
  layers without app-specific naming or paths in this package.
 
@@ -195,6 +195,8 @@ public enum GaussianSplatMeshMaterialKind: UInt8, CaseIterable, Sendable, Equata
     case grassGround = 4
     case grassBlades = 5
     case waterSurface = 6
+    /// GMSL v4 app-supplied material program; carries `programID` + `payload`.
+    case custom = 255
 }
 
 /// GMSL v3 opaque water material parameters (v21 five-layer procedural lake).
@@ -861,7 +863,7 @@ public struct GaussianSplatMeshMaterial: Sendable, Equatable {
     /// UV scroll velocity in UV units per second. Present when the asset sets
     /// the UV-scroll header flag; zero disables motion for this material.
     public var uvScrollVelocity: SIMD2<Float>?
-    /// GMSL v2/v3 stylized material parameters; nil for other kinds.
+    /// GMSL v2/v3/v4 stylized material parameters; nil for other kinds.
     public var style: GaussianSplatMeshMaterialStyle?
     /// Explicit GMSL v3 material kind; nil for v1/v2 assets.
     public var kind: GaussianSplatMeshMaterialKind?
@@ -874,6 +876,12 @@ public struct GaussianSplatMeshMaterial: Sendable, Equatable {
     /// GMSL v3 water_surface parameters; present only for `.waterSurface`
     /// materials.
     public var waterSurface: GaussianSplatMeshWaterSurfaceParameters?
+    /// GMSL v4 app-supplied material program identifier; present only for
+    /// `.custom` materials.
+    public var programID: String?
+    /// GMSL v4 opaque material payload interpreted by the app-supplied
+    /// material program registered for `programID`.
+    public var payload: Data?
 
     public init(
         flags: GaussianSplatMeshMaterialFlags = [],
@@ -885,7 +893,9 @@ public struct GaussianSplatMeshMaterial: Sendable, Equatable {
         water: GaussianSplatMeshWaterParameters? = nil,
         lawn: GaussianSplatMeshLawnParameters? = nil,
         grassGround: GaussianSplatMeshGrassGroundParameters? = nil,
-        waterSurface: GaussianSplatMeshWaterSurfaceParameters? = nil
+        waterSurface: GaussianSplatMeshWaterSurfaceParameters? = nil,
+        programID: String? = nil,
+        payload: Data? = nil
     ) {
         self.flags = flags
         self.color = color
@@ -897,6 +907,8 @@ public struct GaussianSplatMeshMaterial: Sendable, Equatable {
         self.lawn = lawn
         self.grassGround = grassGround
         self.waterSurface = waterSurface
+        self.programID = programID
+        self.payload = payload
     }
 }
 
@@ -985,12 +997,12 @@ public struct GaussianSplatMeshBounds: Sendable, Equatable {
 
 // MARK: - Asset
 
-/// Decoded GMSL v1/v2/v3 mesh-layer asset.
+/// Decoded GMSL v1/v2/v3/v4 mesh-layer asset.
 public struct GaussianSplatMeshLayer: Sendable, Equatable {
     public static let magic = "GMSL"
     /// Highest supported GMSL version (v1/v2 assets stay readable).
-    public static let formatVersion: UInt16 = 3
-    public static let supportedVersions: [UInt16] = [1, 2, 3]
+    public static let formatVersion: UInt16 = 4
+    public static let supportedVersions: [UInt16] = [1, 2, 3, 4]
     public static let fileExtension = "gmsl"
     /// Upper bound checked before reading a `.gmsl` file into memory.
     public static let maximumFileSizeBytes = 512 * 1024 * 1024
@@ -1345,7 +1357,9 @@ public struct GaussianSplatMeshLayer: Sendable, Equatable {
                 water: water,
                 lawn: lawn,
                 grassGround: grassGround,
-                waterSurface: waterSurface
+                waterSurface: waterSurface,
+                programID: material.programID,
+                payload: material.payload
             )
         }
         self.textures = decoded.textures.map { texture in

@@ -30,6 +30,10 @@ public final class GaussianSplatSession {
     public var meshLayers: [GaussianSplatMeshLayerRegistration] {
         meshComposition.meshLayers
     }
+    /// App-supplied material programs for GMSL v4 `custom` materials.
+    /// Snapshotted when the renderer session starts; call before opening the
+    /// immersive space.
+    public private(set) var meshMaterialPrograms: [GaussianSplatMeshMaterialProgramRegistration] = []
     public private(set) var status: String = "Choose a scene to open the Gaussian Splat viewer."
     public private(set) var errorMessage: String?
 
@@ -117,6 +121,22 @@ public final class GaussianSplatSession {
     public func setMeshLayers(_ layers: [GaussianSplatMeshLayerRegistration]) throws {
         let composition = try GaussianSplatSceneComposition(layers: layers)
         setMeshComposition(composition)
+    }
+
+    /// Validates and registers app-supplied Mesh material programs for the
+    /// next render session. Identifiers must match `[A-Za-z0-9._:-]+`, be
+    /// unique within the session, and expose non-empty shader function names
+    /// and a `0...4096` material uniform stride. Throws without changing the
+    /// current registrations on validation failure.
+    public func setMeshMaterialPrograms(
+        _ programs: [GaussianSplatMeshMaterialProgramRegistration]
+    ) throws {
+        try GaussianSplatMeshMaterialProgramRegistration.validate(programs)
+        meshMaterialPrograms = programs
+        coreLogger.info(
+            "mesh material programs registered count=\(programs.count) ids=\(programs.map { $0.program.identifier }.joined(separator: ","))"
+        )
+        notifyUpdate()
     }
 
     /// Applies an already validated Mesh-layer composition and logs a concise

@@ -1,5 +1,5 @@
 /*
- GMSL v1/v2/v3 — Gaussian Mesh Layer runtime binary decoder.
+ GMSL v1/v2/v3/v4 — Gaussian Mesh Layer runtime binary decoder.
 
  A lightweight, deterministic, little-endian container for one environment
  mesh layer (see docs/mesh-layer-format.md for the authoritative byte layout).
@@ -24,7 +24,7 @@ nonisolated package enum MeshLayerBinaryError: Error, LocalizedError, Equatable,
         case .invalidMagic(let found):
             "Invalid mesh layer magic '\(found)' (expected 'GMSL')"
         case .unsupportedVersion(let version):
-            "Unsupported mesh layer format version \(version) (supported: 1, 2, 3)"
+            "Unsupported mesh layer format version \(version) (supported: 1, 2, 3, 4)"
         case .truncated(let offset, let needed, let available):
             "Truncated mesh layer data at offset \(offset): needed \(needed) bytes, \(available) available"
         case .invalidData(let detail):
@@ -286,14 +286,17 @@ nonisolated package struct MeshLayerBinaryData: Sendable, Equatable {
         package var textureIndex: Int32
         package var scrollVelocity: SIMD2<Float>?
         package var style: MaterialStyle?
-        /// GMSL v3 explicit material kind: 0 unlit, 1 stylized, 2 water,
-        /// 3 lawn, 4 grass_ground, 5 grass_blades, 6 water_surface. Nil for
-        /// v1/v2 materials.
+        /// GMSL v3/v4 explicit material kind: 0 unlit, 1 stylized, 2 water,
+        /// 3 lawn, 4 grass_ground, 5 grass_blades, 6 water_surface; v4 also
+        /// allows 0xFF custom. Nil for v1/v2 materials.
         package var kind: UInt8?
         package var water: WaterParameters?
         package var lawn: LawnParameters?
         package var grassGround: GrassGroundParameters?
         package var waterSurface: WaterSurfaceParameters?
+        /// GMSL v4 custom material program identifier and opaque payload.
+        package var programID: String?
+        package var payload: Data?
     }
 
     package struct Texture: Sendable, Equatable {
@@ -325,6 +328,7 @@ nonisolated package enum MeshLayerBinary {
     package static let version: UInt16 = 1
     package static let versionV2: UInt16 = 2
     package static let versionV3: UInt16 = 3
+    package static let versionV4: UInt16 = 4
     package static let headerByteCount = 28
     package static let v2StyleRecordByteCount = 112
     package static let v3WaterBlockByteCount = 320
@@ -341,6 +345,9 @@ nonisolated package enum MeshLayerBinary {
     package static let v3KindWaterSurface: UInt8 = 6
 
     package static let v3WaterSurfaceBlockByteCount = 880
+    package static let v4KindCustom: UInt8 = 0xFF
+    package static let maximumCustomProgramIdentifierBytes = 256
+    package static let maximumCustomProgramPayloadBytes = 65_536
 
     package static func v3ParameterBlockByteCount(forKind kind: UInt8) -> Int? {
         switch kind {
@@ -369,12 +376,15 @@ nonisolated package enum MeshLayerBinary {
         let version = try reader.readU16()
         guard version == Self.version
             || version == Self.versionV2
-            || version == Self.versionV3 else {
+            || version == Self.versionV3
+            || version == Self.versionV4 else {
             throw MeshLayerBinaryError.unsupportedVersion(version)
         }
         let isV2 = version == Self.versionV2
         let isV3 = version == Self.versionV3
-        let isStyled = isV2 || isV3
+        let isV4 = version == Self.versionV4
+        let usesExplicitKind = isV3 || isV4
+        let isStyled = isV2 || usesExplicitKind
 
         let flags = try reader.readU16()
         let allowedHeaderFlags: UInt16 = isStyled ? 0x3 : 0x7
@@ -579,7 +589,7 @@ nonisolated package enum MeshLayerBinary {
         for materialIndex in 0..<materialCount {
             let materialFlags = try reader.readU16()
             var materialKind: UInt8?
-            if isV3 {
+            if usesExplicitKind {
                 let decodedKind = try reader.readU8()
                 let reservedByte = try reader.readU8()
                 guard reservedByte == 0 else {
@@ -587,7 +597,13 @@ nonisolated package enum MeshLayerBinary {
                         "material \(materialIndex) has non-zero reserved bits"
                     )
                 }
-                guard Self.v3ParameterBlockByteCount(forKind: decodedKind) != nil else {
+                if decodedKind == Self.v4KindCustom {
+                    guard isV4 else {
+                        throw MeshLayerBinaryError.invalidData(
+                            "material \(materialIndex) custom kind requires GMSL v4"
+                        )
+                    }
+                } else if Self.v3ParameterBlockByteCount(forKind: decodedKind) == nil {
                     throw MeshLayerBinaryError.invalidData(
                         "material \(materialIndex) has unknown kind \(decodedKind)"
                     )
@@ -699,13 +715,15 @@ nonisolated package enum MeshLayerBinary {
             var lawn: MeshLayerBinaryData.LawnParameters?
             var grassGround: MeshLayerBinaryData.GrassGroundParameters?
             var waterSurface: MeshLayerBinaryData.WaterSurfaceParameters?
+            var programID: String?
+            var payload: Data?
             if isV2 {
                 style = try readStylizedMaterialStyle(
                     reader: &reader,
                     materialIndex: materialIndex,
                     materialFlags: materialFlags
                 )
-            } else if isV3, let materialKind {
+            } else if usesExplicitKind, let materialKind {
                 switch materialKind {
                 case Self.v3KindUnlit:
                     break
@@ -737,6 +755,13 @@ nonisolated package enum MeshLayerBinary {
                     )
                 case Self.v3KindGrassBlades:
                     break
+                case Self.v4KindCustom:
+                    let decoded = try readCustomMaterialPayload(
+                        reader: &reader,
+                        materialIndex: materialIndex
+                    )
+                    programID = decoded.programID
+                    payload = decoded.payload
                 default:
                     throw MeshLayerBinaryError.invalidData(
                         "material \(materialIndex) has unknown kind \(materialKind)"
@@ -753,7 +778,9 @@ nonisolated package enum MeshLayerBinary {
                 water: water,
                 lawn: lawn,
                 grassGround: grassGround,
-                waterSurface: waterSurface
+                waterSurface: waterSurface,
+                programID: programID,
+                payload: payload
             ))
         }
 
@@ -837,6 +864,60 @@ nonisolated package enum MeshLayerBinary {
             boundsMin: boundsMin,
             boundsMax: boundsMax
         )
+    }
+
+    private static func readCustomMaterialPayload(
+        reader: inout MeshLayerByteReader,
+        materialIndex: Int
+    ) throws -> (programID: String, payload: Data) {
+        let identifierLength = Int(try reader.readU16())
+        guard identifierLength > 0 else {
+            throw MeshLayerBinaryError.invalidData(
+                "material \(materialIndex) has an empty program identifier"
+            )
+        }
+        guard identifierLength <= Self.maximumCustomProgramIdentifierBytes else {
+            throw MeshLayerBinaryError.invalidData(
+                "material \(materialIndex) program identifier exceeds \(Self.maximumCustomProgramIdentifierBytes) bytes"
+            )
+        }
+        let identifierBytes = Array(try reader.readBytes(identifierLength))
+        guard let programID = String(bytes: identifierBytes, encoding: .utf8),
+              isValidProgramIdentifier(identifierBytes) else {
+            throw MeshLayerBinaryError.invalidData(
+                "material \(materialIndex) program identifier must match [A-Za-z0-9._:-]+"
+            )
+        }
+        let payloadLength = Int(try reader.readU32())
+        guard payloadLength <= Self.maximumCustomProgramPayloadBytes else {
+            throw MeshLayerBinaryError.invalidData(
+                "material \(materialIndex) payload exceeds \(Self.maximumCustomProgramPayloadBytes) bytes"
+            )
+        }
+        let payloadBytes: [UInt8] = payloadLength > 0
+            ? Array(try reader.readBytes(payloadLength))
+            : []
+        return (programID, Data(payloadBytes))
+    }
+
+    private static func isValidProgramIdentifier(_ bytes: [UInt8]) -> Bool {
+        guard !bytes.isEmpty,
+              bytes.count <= Self.maximumCustomProgramIdentifierBytes else {
+            return false
+        }
+        for byte in bytes {
+            let isAlphaNumeric = (48...57).contains(byte)
+                || (65...90).contains(byte)
+                || (97...122).contains(byte)
+            let isPunctuation = byte == 46 // .
+                || byte == 95 // _
+                || byte == 58 // :
+                || byte == 45 // -
+            guard isAlphaNumeric || isPunctuation else {
+                return false
+            }
+        }
+        return true
     }
 
     private static func readFiniteF32(

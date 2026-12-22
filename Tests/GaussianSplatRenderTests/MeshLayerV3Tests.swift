@@ -726,10 +726,10 @@ final class MeshLayerV3FormatTests: XCTestCase {
         }
 
         var badVersion = fullV3Fixture()
-        badVersion.version = 4
+        badVersion.version = 5
         assertV3Throws(badVersion) { error in
-            guard case .unsupportedVersion(4) = error else {
-                return XCTFail("Expected unsupportedVersion(4), got \(error)")
+            guard case .unsupportedVersion(5) = error else {
+                return XCTFail("Expected unsupportedVersion(5), got \(error)")
             }
         }
     }
@@ -1751,6 +1751,32 @@ final class MeshLayerV3RenderContractTests: XCTestCase {
         }
     }
 
+    func testMaterialProgramRegistryDeclaresShaderEntryPoints() throws {
+        let shader = try shaderSource()
+        let families: [GaussianMeshShaderFamily] = [
+            .unlit,
+            .stylized,
+            .water,
+            .waterSurface,
+            .lawn,
+            .grassGround,
+            .grassBlades,
+        ]
+        for family in families {
+            let program = try XCTUnwrap(
+                GaussianMeshMaterialProgramRegistry.builtIn.program(for: family)
+            )
+            XCTAssertTrue(
+                shader.contains(program.vertexFunctionName),
+                "shader source missing vertex entry point \(program.vertexFunctionName)"
+            )
+            XCTAssertTrue(
+                shader.contains(program.fragmentFunctionName),
+                "shader source missing fragment entry point \(program.fragmentFunctionName)"
+            )
+        }
+    }
+
     func testV3MaterialKindEnumValuesMatchBinaryFormat() {
         XCTAssertEqual(GaussianSplatMeshMaterialKind.unlit.rawValue, 0)
         XCTAssertEqual(GaussianSplatMeshMaterialKind.stylized.rawValue, 1)
@@ -1759,7 +1785,8 @@ final class MeshLayerV3RenderContractTests: XCTestCase {
         XCTAssertEqual(GaussianSplatMeshMaterialKind.grassGround.rawValue, 4)
         XCTAssertEqual(GaussianSplatMeshMaterialKind.grassBlades.rawValue, 5)
         XCTAssertEqual(GaussianSplatMeshMaterialKind.waterSurface.rawValue, 6)
-        XCTAssertEqual(GaussianSplatMeshMaterialKind.allCases.count, 7)
+        XCTAssertEqual(GaussianSplatMeshMaterialKind.custom.rawValue, 255)
+        XCTAssertEqual(GaussianSplatMeshMaterialKind.allCases.count, 8)
     }
 
     func testV3ShaderDefinesWaterGrassAndLawnBranches() throws {

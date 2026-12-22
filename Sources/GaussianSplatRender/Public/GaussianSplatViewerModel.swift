@@ -27,6 +27,9 @@ public final class GaussianSplatViewerModel: ObservableObject {
     public var effects: [any GaussianSplatEffect] { session.effects }
     public var meshComposition: GaussianSplatSceneComposition { session.meshComposition }
     public var meshLayers: [GaussianSplatMeshLayerRegistration] { session.meshLayers }
+    public var meshMaterialPrograms: [GaussianSplatMeshMaterialProgramRegistration] {
+        session.meshMaterialPrograms
+    }
 
     public init(
         configuration: GaussianSplatRenderConfiguration = .init(),
@@ -79,6 +82,13 @@ public final class GaussianSplatViewerModel: ObservableObject {
 
     public func setMeshComposition(_ composition: GaussianSplatSceneComposition) {
         session.setMeshComposition(composition)
+        syncFromSession()
+    }
+
+    public func setMeshMaterialPrograms(
+        _ programs: [GaussianSplatMeshMaterialProgramRegistration]
+    ) throws {
+        try session.setMeshMaterialPrograms(programs)
         syncFromSession()
     }
 
