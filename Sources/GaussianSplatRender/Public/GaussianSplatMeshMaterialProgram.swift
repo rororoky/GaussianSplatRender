@@ -3,9 +3,10 @@
 
  A program pairs an app-owned Metal library with a shader function pair, a
  vertex layout, an optional material-uniform payload encoder and an optional
- GMSL v4 material payload validator. The package owns stage order, submesh
- draws, stereo amplification, residency, standard eye uniforms and the base
- material texture/sampler; the program owns only its shading and bindings.
+ GMSL v1 material payload validator. The package owns stage order, submesh
+ draws, stereo amplification, residency, standard eye uniforms, the ordered
+ texture/sampler bindings declared by the material, blend/cull/depth state and
+ per-draw material bytes; the program owns only its shading and bindings.
 */
 
 import Foundation
@@ -14,10 +15,14 @@ import simd
 
 /// Vertex buffer layout consumed by an app-supplied material program.
 public enum GaussianSplatMeshMaterialVertexLayout: Sendable, Equatable {
-    /// 48-byte legacy unlit vertex: position, uv, color.
-    case legacyUnlit
-    /// 80-byte styled vertex: position, normal, uv, color, style.
-    case styled
+    /// Standard GMSL v1 vertices: the package expands the canonical 40-byte
+    /// record (position, normal, uv, color, style) to the 80-byte GPU styled
+    /// vertex layout.
+    case standard
+    /// Opaque app-defined raw vertices. The layer must declare the same
+    /// `.custom(stride:)` vertex layout; the package uploads the bytes
+    /// verbatim and the shader owns the struct definition.
+    case custom(stride: Int)
 }
 
 /// Per-eye standard uniform values available to a material program.
@@ -108,13 +113,14 @@ public struct GaussianSplatMeshMaterialProgramEnvironment: @unchecked Sendable {
 /// `teardown` when the renderer session ends.
 ///
 /// The package binds the standard eye uniform buffer at vertex buffer index 1
-/// according to `vertexLayout` before calling `encodeMaterialUniform` (styled:
-/// 176-byte `MeshStylizedUniformsArray`; legacy: 96-byte `MeshUniformsArray`),
-/// binds the base texture/sampler at fragment index 0, zeroes and writes the
-/// material buffer at vertex buffer 2 and fragment buffer 0, then calls
-/// `encodeAdditionalBindings`.
+/// according to `vertexLayout` before calling `encodeMaterialUniform`
+/// (standard: 176-byte `MeshStylizedUniformsArray` per eye). It binds every
+/// material texture binding in `material.textureIndices` to fragment texture
+/// and sampler slots starting at 0 (empty bindings fall back to a white
+/// texture at slot 0), zeroes and writes the material buffer at vertex buffer
+/// 2 and fragment buffer 0, then calls `encodeAdditionalBindings`.
 public protocol GaussianSplatMeshMaterialProgram: AnyObject {
-    /// Stable program identifier matching GMSL v4 custom material `programID`.
+    /// Stable program identifier matching GMSL v1 material `programID`.
     var identifier: String { get }
     var vertexLayout: GaussianSplatMeshMaterialVertexLayout { get }
     var vertexFunctionName: String { get }
@@ -125,8 +131,8 @@ public protocol GaussianSplatMeshMaterialProgram: AnyObject {
 
     func prepare(environment: GaussianSplatMeshMaterialProgramEnvironment) throws
 
-    /// Validates the GMSL payload/layer material before GPU setup. Throw to
-    /// reject the layer with a logged setup error.
+    /// Validates the material payload and partner fields before GPU setup.
+    /// Throw to reject the layer with a logged setup error.
     func validate(payload: Data, material: GaussianSplatMeshMaterial) throws
 
     /// Writes this draw's material uniform bytes into the zeroed buffer.
@@ -138,7 +144,8 @@ public protocol GaussianSplatMeshMaterialProgram: AnyObject {
     )
 
     /// Binds any program-specific textures, samplers or buffers after the
-    /// standard bindings above. The base texture is at fragment index 0.
+    /// standard bindings above. Material texture bindings occupy fragment
+    /// slots 0..<textureIndices.count.
     func encodeAdditionalBindings(
         payload: Data,
         material: GaussianSplatMeshMaterial,

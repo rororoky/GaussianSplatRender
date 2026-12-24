@@ -1173,16 +1173,10 @@ final class GaussianSplatFrameEncoder {
         viewProjection: simd_float4x4,
         time: Float
     ) -> GaussianMeshUniforms {
-        let sway = layer.sway
-        return GaussianMeshUniforms(
+        GaussianMeshUniforms(
             viewProjectionModel: viewProjection * worldTransform,
             timeParams: SIMD4<Float>(time, 0, 0, 0),
-            sway: SIMD4<Float>(
-                sway?.amplitude ?? 0,
-                sway?.frequency ?? 0,
-                sway?.speed ?? 0,
-                sway?.phase ?? 0
-            )
+            sway: SIMD4<Float>(0, 0, 0, 0)
         )
     }
 
@@ -1222,11 +1216,24 @@ final class GaussianSplatFrameEncoder {
         )
         for submesh in layer.submeshes {
             encoder.setRenderPipelineState(submesh.pipeline)
-            encoder.setDepthStencilState(depthState)
-            encoder.setCullMode(.none)
+            switch submesh.material.depthMode {
+            case .stageOrder:
+                encoder.setDepthStencilState(depthState)
+            case .testNoWrite:
+                encoder.setDepthStencilState(resources.meshDepthTestNoWriteState)
+            case .testWrite:
+                encoder.setDepthStencilState(resources.constantDepthState)
+            }
+            switch submesh.material.cullMode {
+            case .none: encoder.setCullMode(.none)
+            case .back: encoder.setCullMode(.back)
+            case .front: encoder.setCullMode(.front)
+            }
             encoder.setVertexBuffer(submesh.vertexBuffer, offset: 0, index: 0)
-            encoder.setFragmentTexture(submesh.texture, index: 0)
-            encoder.setFragmentSamplerState(submesh.sampler, index: 0)
+            for slot in submesh.textures.indices {
+                encoder.setFragmentTexture(submesh.textures[slot], index: slot)
+                encoder.setFragmentSamplerState(submesh.samplers[slot], index: slot)
+            }
             submesh.program.encode(
                 submesh: submesh,
                 encoder: encoder,

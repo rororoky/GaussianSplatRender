@@ -17,6 +17,9 @@ final class GaussianSplatMetalResources {
     let depthState: MTLDepthStencilState
     let depthWriteState: MTLDepthStencilState
     let constantDepthState: MTLDepthStencilState
+    /// Depth-tested, non-writing state for mesh materials with
+    /// `.testNoWrite` depth mode (greater compare, portal stencil equal).
+    let meshDepthTestNoWriteState: MTLDepthStencilState
     let constantDepthPipeline: MTLRenderPipelineState?
     let hudPipeline: MTLRenderPipelineState?
     let quadIndexBuffer: MTLBuffer
@@ -33,6 +36,7 @@ final class GaussianSplatMetalResources {
         depthState: MTLDepthStencilState,
         depthWriteState: MTLDepthStencilState,
         constantDepthState: MTLDepthStencilState,
+        meshDepthTestNoWriteState: MTLDepthStencilState,
         constantDepthPipeline: MTLRenderPipelineState?,
         hudPipeline: MTLRenderPipelineState?,
         quadIndexBuffer: MTLBuffer
@@ -48,6 +52,7 @@ final class GaussianSplatMetalResources {
         self.depthState = depthState
         self.depthWriteState = depthWriteState
         self.constantDepthState = constantDepthState
+        self.meshDepthTestNoWriteState = meshDepthTestNoWriteState
         self.constantDepthPipeline = constantDepthPipeline
         self.hudPipeline = hudPipeline
         self.quadIndexBuffer = quadIndexBuffer
@@ -202,6 +207,15 @@ final class GaussianSplatMetalResources {
             throw GaussianSplatRenderError.metalInitializationFailed("depth state allocation failed")
         }
 
+        let meshDepthTest = MTLDepthStencilDescriptor()
+        meshDepthTest.depthCompareFunction = .greater
+        meshDepthTest.isDepthWriteEnabled = false
+        meshDepthTest.frontFaceStencil = portalStencil
+        meshDepthTest.backFaceStencil = portalStencil
+        guard let meshDepthTestNoWriteState = device.makeDepthStencilState(descriptor: meshDepthTest) else {
+            throw GaussianSplatRenderError.metalInitializationFailed("depth state allocation failed")
+        }
+
         // Corner order: 0=(-1,-1), 1=(-1,+1), 2=(+1,-1), 3=(+1,+1).
         let indexedSplatCount = 1024
         var quadIndices = [UInt32](repeating: 0, count: indexedSplatCount * 6)
@@ -255,6 +269,7 @@ final class GaussianSplatMetalResources {
             depthState: depthState,
             depthWriteState: depthWriteState,
             constantDepthState: constantDepthState,
+            meshDepthTestNoWriteState: meshDepthTestNoWriteState,
             constantDepthPipeline: constantDepthPipeline,
             hudPipeline: hudPipeline,
             quadIndexBuffer: quadIndexBuffer

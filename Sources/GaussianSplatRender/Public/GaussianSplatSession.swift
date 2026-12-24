@@ -30,7 +30,7 @@ public final class GaussianSplatSession {
     public var meshLayers: [GaussianSplatMeshLayerRegistration] {
         meshComposition.meshLayers
     }
-    /// App-supplied material programs for GMSL v4 `custom` materials.
+    /// App-supplied material programs resolved by generic GMSL material `programID`.
     /// Snapshotted when the renderer session starts; call before opening the
     /// immersive space.
     public private(set) var meshMaterialPrograms: [GaussianSplatMeshMaterialProgramRegistration] = []

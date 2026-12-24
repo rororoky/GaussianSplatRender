@@ -1,10 +1,13 @@
 /*
  Public generic mesh-layer asset API.
 
- `GaussianSplatMeshLayer` is the decoded form of a versioned `.gmsl` binary asset
- (GMSL v1/v2/v3/v4, documented in docs/mesh-layer-format.md). It is intentionally
- theme-agnostic: environment layers, props or overlays can be authored as mesh
- layers without app-specific naming or paths in this package.
+ `GaussianSplatMeshLayer` is the decoded form of a single-version `.gmsl` (GMSL
+ v1, documented in docs/mesh-layer-format.md) generic binary asset. Materials
+ are program records (programID + opaque payload + texture bindings + pipeline
+ state); the package only interprets the payloads of its frozen built-in
+ programs. It is intentionally theme-agnostic: environment layers, props or
+ overlays can be authored as mesh layers without app-specific naming or paths
+ in this package.
 
  Rendering and GPU resource setup live in later layers; this file only models,
  loads and validates the asset.
@@ -83,10 +86,8 @@ public struct GaussianSplatMeshMaterialFlags: OptionSet, Sendable, Equatable, Ha
         self.rawValue = rawValue
     }
 
-    /// GMSL v1 pre-baked unlit shading (texture and vertex/material color are
-    /// the final lighting). GMSL v2 keeps base colors pre-baked in textures but
-    /// selects the built-in stylized shader from its material style record
-    /// (cel/rim/alpha-test/wind); the flag remains validated and reserved.
+    /// Legacy-compatible unlit bit; always set on decoded materials (both
+    /// built-in and app programs). Pipeline blending uses `blendMode`.
     public static let unlit = GaussianSplatMeshMaterialFlags(rawValue: 1 << 0)
     /// Output linear HDR color; color components above 1.0 are valid and feed
     /// the HDR emissive/post pipeline.
@@ -95,6 +96,56 @@ public struct GaussianSplatMeshMaterialFlags: OptionSet, Sendable, Equatable, Ha
     public static let additive = GaussianSplatMeshMaterialFlags(rawValue: 1 << 2)
     /// Alpha blending using source alpha. Mutually exclusive with `additive`.
     public static let alpha = GaussianSplatMeshMaterialFlags(rawValue: 1 << 3)
+}
+
+/// Vertex buffer layout declared by a GMSL v1 layer header or requested by a
+/// material program.
+public enum GaussianSplatMeshVertexLayout: Sendable, Equatable {
+    /// Canonical 40-byte standard vertex record: position f32x3, normal f32x3,
+    /// uv f32x2, color u8x4, style u8x4. Programs consume it as the expanded
+    /// 80-byte GPU styled vertex layout.
+    case standard
+    /// Opaque app-defined raw vertex bytes of exactly `stride` bytes per
+    /// vertex. The shader owns the field layout; the package uploads the
+    /// bytes verbatim and exposes them as `GaussianSplatMeshLayer.rawVertexData`.
+    case custom(stride: Int)
+}
+
+/// Per-material colour blending mode.
+public enum GaussianSplatMeshBlendMode: UInt8, CaseIterable, Sendable, Equatable {
+    case opaque = 0
+    case alpha = 1
+    case additive = 2
+}
+
+/// Per-material triangle culling mode.
+public enum GaussianSplatMeshCullMode: UInt8, CaseIterable, Sendable, Equatable {
+    case none = 0
+    case back = 1
+    case front = 2
+}
+
+/// Per-material depth testing/writing policy inside a mesh layer.
+public enum GaussianSplatMeshDepthMode: UInt8, CaseIterable, Sendable, Equatable {
+    /// Stage-ordered draw: always passes depth and never writes it.
+    case stageOrder = 0
+    /// Depth-tested against the current depth attachment, never writes.
+    case testNoWrite = 1
+    /// Depth-tested and writes depth (fragments closer than existing depth win).
+    case testWrite = 2
+}
+
+/// Identifiers of the package's frozen built-in material programs. These
+/// payload schemas stay stable for compatibility until built-ins migrate to
+/// app-supplied programs.
+public enum GaussianSplatMeshBuiltInProgramID {
+    public static let unlit = "gaussian.unlit"
+    public static let stylized = "gaussian.stylized"
+    public static let water = "gaussian.water"
+    public static let lawn = "gaussian.lawn"
+    public static let grassGround = "gaussian.grass_ground"
+    public static let grassBlades = "gaussian.grass_blades"
+    public static let waterSurface = "gaussian.water_surface"
 }
 
 public enum GaussianSplatMeshTextureWrap: UInt8, Sendable, Equatable {
@@ -120,7 +171,7 @@ public struct GaussianSplatMeshTexture: Sendable, Equatable {
     }
 }
 
-/// Optional GMSL v2/v3 stylized shading parameters for one material.
+/// Frozen built-in `gaussian.stylized` shading parameters for one material.
 ///
 /// The runtime evaluates a single scene-level key light against vertex
 /// normals using a half-Lambert value in 0...1 split into three hard cel
@@ -184,9 +235,8 @@ public struct GaussianSplatMeshMaterialStyle: Sendable, Equatable {
     }
 }
 
-/// Explicit GMSL v3 per-material shading kind. v1/v2 materials do not carry
-/// an explicit kind (`GaussianSplatMeshMaterial.kind == nil`); v1 layers render
-/// unlit and v2 layers render stylized.
+/// Frozen built-in material kind derived from a built-in `programID`;
+/// app-defined programs leave `GaussianSplatMeshMaterial.kind == nil`.
 public enum GaussianSplatMeshMaterialKind: UInt8, CaseIterable, Sendable, Equatable {
     case unlit = 0
     case stylized = 1
@@ -195,11 +245,12 @@ public enum GaussianSplatMeshMaterialKind: UInt8, CaseIterable, Sendable, Equata
     case grassGround = 4
     case grassBlades = 5
     case waterSurface = 6
-    /// GMSL v4 app-supplied material program; carries `programID` + `payload`.
+    /// Legacy alias retained in source; decoded app programs use
+    /// `programID` directly and leave `kind == nil`.
     case custom = 255
 }
 
-/// GMSL v3 opaque water material parameters (v21 five-layer procedural lake).
+/// Frozen built-in `gaussian.water` parameters (v21 five-layer procedural lake).
 ///
 /// The built-in water shader is pure procedural and view-independent: it
 /// treats render/world XZ (the shaded `worldPosition`, after `worldModel` and
@@ -787,7 +838,7 @@ public struct GaussianSplatMeshWaterSurfaceParameters: Sendable, Equatable {
     }
 }
 
-/// GMSL v3 GPU shell-lawn material parameters.
+/// Frozen built-in `gaussian.lawn` shell-lawn parameters.
 ///
 /// The mesh is drawn once per shell (`shellCount` instances, 1...8). Each
 /// shell is extruded along the vertex normal by
@@ -854,34 +905,58 @@ public struct GaussianSplatMeshLawnParameters: Sendable, Equatable {
 }
 
 public struct GaussianSplatMeshMaterial: Sendable, Equatable {
+    /// Legacy-compatible aggregate flags derived from the generic record by
+    /// the decoder: bit0 unlit, bit1 emissive, bit2 additive, bit3 alpha.
+    /// Pipeline selection uses `blendMode`; `emissive` still feeds the HDR pulse.
     public var flags: GaussianSplatMeshMaterialFlags
+    public var blendMode: GaussianSplatMeshBlendMode
+    public var cullMode: GaussianSplatMeshCullMode
+    public var depthMode: GaussianSplatMeshDepthMode
     /// Linear RGBA multiplier. RGB may exceed 1.0 for HDR emissive surfaces;
     /// alpha is in 0...1.
     public var color: SIMD4<Float>
-    /// Index into `GaussianSplatMeshLayer.textures`, or nil when untextured.
-    public var textureIndex: Int?
-    /// UV scroll velocity in UV units per second. Present when the asset sets
-    /// the UV-scroll header flag; zero disables motion for this material.
-    public var uvScrollVelocity: SIMD2<Float>?
-    /// GMSL v2/v3/v4 stylized material parameters; nil for other kinds.
-    public var style: GaussianSplatMeshMaterialStyle?
-    /// Explicit GMSL v3 material kind; nil for v1/v2 assets.
+    /// Ordered fragment texture bindings, index into
+    /// `GaussianSplatMeshLayer.textures`. Slot 0 is the base texture; empty
+    /// binds the package's white fallback texture.
+    public var textureIndices: [Int]
+    /// UV scroll velocity in UV units per second; zero disables motion.
+    public var uvScrollVelocity: SIMD2<Float>
+    /// Identifier of the material program that interprets this material and
+    /// `payload`. Built-in IDs are listed in
+    /// `GaussianSplatMeshBuiltInProgramID`; app programs register their own.
+    public var programID: String
+    /// Opaque program-owned parameter bytes. Built-in programs use frozen
+    /// legacy block layouts; app programs define their own schema.
+    public var payload: Data
+    /// Built-in frozen-compat kind derived from `programID`; nil for
+    /// app-defined programs.
     public var kind: GaussianSplatMeshMaterialKind?
-    /// GMSL v3 water parameters; present only for `.water` materials.
+    /// Built-in stylized parameters (`gaussian.stylized`).
+    public var style: GaussianSplatMeshMaterialStyle?
+    /// Built-in water parameters (`gaussian.water`).
     public var water: GaussianSplatMeshWaterParameters?
-    /// GMSL v3 shell-lawn parameters; present only for `.lawn` materials.
+    /// Built-in shell-lawn parameters (`gaussian.lawn`).
     public var lawn: GaussianSplatMeshLawnParameters?
-    /// GMSL v3 grass_ground parameters; present only for `.grassGround` materials.
+    /// Built-in grass_ground parameters (`gaussian.grass_ground`).
     public var grassGround: GaussianSplatMeshGrassGroundParameters?
-    /// GMSL v3 water_surface parameters; present only for `.waterSurface`
-    /// materials.
+    /// Built-in water_surface parameters (`gaussian.water_surface`).
     public var waterSurface: GaussianSplatMeshWaterSurfaceParameters?
-    /// GMSL v4 app-supplied material program identifier; present only for
-    /// `.custom` materials.
-    public var programID: String?
-    /// GMSL v4 opaque material payload interpreted by the app-supplied
-    /// material program registered for `programID`.
-    public var payload: Data?
+
+    /// Convenience view of the base (slot 0) texture binding.
+    public var textureIndex: Int? {
+        get { textureIndices.first }
+        set {
+            if let newValue {
+                if textureIndices.isEmpty {
+                    textureIndices = [newValue]
+                } else {
+                    textureIndices[0] = newValue
+                }
+            } else {
+                textureIndices.removeAll()
+            }
+        }
+    }
 
     public init(
         flags: GaussianSplatMeshMaterialFlags = [],
@@ -895,32 +970,67 @@ public struct GaussianSplatMeshMaterial: Sendable, Equatable {
         grassGround: GaussianSplatMeshGrassGroundParameters? = nil,
         waterSurface: GaussianSplatMeshWaterSurfaceParameters? = nil,
         programID: String? = nil,
-        payload: Data? = nil
+        payload: Data? = nil,
+        blendMode: GaussianSplatMeshBlendMode? = nil,
+        cullMode: GaussianSplatMeshCullMode = .none,
+        depthMode: GaussianSplatMeshDepthMode = .stageOrder,
+        textureIndices: [Int] = []
     ) {
+        let resolvedBlend: GaussianSplatMeshBlendMode
+        if let blendMode {
+            resolvedBlend = blendMode
+        } else if flags.contains(.additive) {
+            resolvedBlend = .additive
+        } else if flags.contains(.alpha) {
+            resolvedBlend = .alpha
+        } else {
+            resolvedBlend = .opaque
+        }
         self.flags = flags
+        self.blendMode = resolvedBlend
+        self.cullMode = cullMode
+        self.depthMode = depthMode
         self.color = color
-        self.textureIndex = textureIndex
-        self.uvScrollVelocity = uvScrollVelocity
-        self.style = style
+        if !textureIndices.isEmpty {
+            self.textureIndices = textureIndices
+        } else if let textureIndex {
+            self.textureIndices = [textureIndex]
+        } else {
+            self.textureIndices = []
+        }
+        self.uvScrollVelocity = uvScrollVelocity ?? .zero
+        if let programID {
+            self.programID = programID
+        } else {
+            switch kind {
+            case .unlit: self.programID = GaussianSplatMeshBuiltInProgramID.unlit
+            case .stylized: self.programID = GaussianSplatMeshBuiltInProgramID.stylized
+            case .water: self.programID = GaussianSplatMeshBuiltInProgramID.water
+            case .lawn: self.programID = GaussianSplatMeshBuiltInProgramID.lawn
+            case .grassGround: self.programID = GaussianSplatMeshBuiltInProgramID.grassGround
+            case .grassBlades: self.programID = GaussianSplatMeshBuiltInProgramID.grassBlades
+            case .waterSurface: self.programID = GaussianSplatMeshBuiltInProgramID.waterSurface
+            default: self.programID = GaussianSplatMeshBuiltInProgramID.unlit
+            }
+        }
+        self.payload = payload ?? Data()
         self.kind = kind
+        self.style = style
         self.water = water
         self.lawn = lawn
         self.grassGround = grassGround
         self.waterSurface = waterSurface
-        self.programID = programID
-        self.payload = payload
     }
 }
 
 public struct GaussianSplatMeshVertex: Sendable, Equatable {
     public var position: SIMD3<Float>
-    /// GMSL v2/v3 vertex normal (may be a custom/envelope normal); nil for v1.
+    /// Standard-layout vertex normal (may be a custom/envelope normal).
     public var normal: SIMD3<Float>?
     public var uv: SIMD2<Float>
     /// Linear RGBA vertex color, or nil when the asset has no vertex colors.
     public var color: SIMD4<Float>?
-    /// GMSL v2/v3 style weights (x wind, y rim mask, z cel weight, w light bias);
-    /// nil for v1.
+    /// Standard-layout style weights (x wind, y rim mask, z cel weight, w light bias).
     public var style: SIMD4<Float>?
 
     public init(
@@ -957,27 +1067,6 @@ public struct GaussianSplatMeshSubmesh: Sendable, Equatable {
     }
 }
 
-/// Optional per-asset vertex-sway animation parameters.
-///
-/// Suggested shader displacement: offset XZ by
-/// `sin(time * speed + (position.x + position.z) * frequency + phase) * amplitude * weight`
-/// where `weight` can be derived from UV.y (0 at root, 1 at tip) so anchored
-/// geometry stays planted. Values are unitless except amplitude (metres) and
-/// frequency (radians per metre).
-public struct GaussianSplatMeshVertexSway: Sendable, Equatable {
-    public var amplitude: Float
-    public var frequency: Float
-    public var speed: Float
-    public var phase: Float
-
-    public init(amplitude: Float, frequency: Float, speed: Float, phase: Float) {
-        self.amplitude = amplitude
-        self.frequency = frequency
-        self.speed = speed
-        self.phase = phase
-    }
-}
-
 public struct GaussianSplatMeshBounds: Sendable, Equatable {
     public let min: SIMD3<Float>
     public let max: SIMD3<Float>
@@ -997,18 +1086,25 @@ public struct GaussianSplatMeshBounds: Sendable, Equatable {
 
 // MARK: - Asset
 
-/// Decoded GMSL v1/v2/v3/v4 mesh-layer asset.
+/// Decoded GMSL v1 mesh-layer asset (single generic container format).
 public struct GaussianSplatMeshLayer: Sendable, Equatable {
     public static let magic = "GMSL"
-    /// Highest supported GMSL version (v1/v2 assets stay readable).
-    public static let formatVersion: UInt16 = 4
-    public static let supportedVersions: [UInt16] = [1, 2, 3, 4]
+    public static let formatVersion: UInt16 = 1
+    public static let supportedVersions: [UInt16] = [1]
     public static let fileExtension = "gmsl"
     /// Upper bound checked before reading a `.gmsl` file into memory.
     public static let maximumFileSizeBytes = 512 * 1024 * 1024
 
     public let version: UInt16
+    /// Declared vertex layout. `.standard` layers populate `vertices`;
+    /// `.custom(stride:)` layers populate `rawVertexData` instead.
+    public let vertexLayout: GaussianSplatMeshVertexLayout
+    /// Byte stride of one vertex in the layer's vertex layout.
+    public let vertexStride: Int
+    /// Parsed standard vertices; empty for `.custom` layers.
     public let vertices: [GaussianSplatMeshVertex]
+    /// Raw vertex bytes for `.custom` layers; nil for `.standard` layers.
+    public let rawVertexData: Data?
     /// Triangle-list indices into `vertices`.
     public let indices: [UInt32]
     /// Ordered triangle ranges. Submeshes partition `indices` contiguously and
@@ -1017,7 +1113,6 @@ public struct GaussianSplatMeshLayer: Sendable, Equatable {
     public let materials: [GaussianSplatMeshMaterial]
     /// Texture reference table; paths are relative to a caller-supplied root.
     public let textures: [GaussianSplatMeshTexture]
-    public let vertexSway: GaussianSplatMeshVertexSway?
     /// Axis-aligned bounds computed from vertex positions (metres, asset space).
     public let bounds: GaussianSplatMeshBounds
 
@@ -1025,12 +1120,12 @@ public struct GaussianSplatMeshLayer: Sendable, Equatable {
         vertices.contains { $0.color != nil }
     }
 
-    /// True when the layer carries GMSL v2/v3 vertex normals/style weights.
+    /// True when the layer carries standard vertex normals/style weights.
     public var hasVertexNormals: Bool {
         vertices.contains { $0.normal != nil }
     }
 
-    /// True when any material carries GMSL v2/v3 stylized parameters.
+    /// True when any material uses the built-in stylized program.
     public var hasStylizedMaterials: Bool {
         materials.contains { $0.style != nil }
     }
@@ -1153,6 +1248,13 @@ public struct GaussianSplatMeshLayer: Sendable, Equatable {
 
     private init(decoded: MeshLayerBinaryData) {
         self.version = decoded.version
+        self.vertexStride = decoded.vertexStride
+        if decoded.vertexLayout == MeshLayerBinary.vertexLayoutCustomRaw {
+            self.vertexLayout = .custom(stride: decoded.vertexStride)
+        } else {
+            self.vertexLayout = .standard
+        }
+        self.rawVertexData = decoded.rawVertexData
         self.vertices = decoded.vertices.map {
             GaussianSplatMeshVertex(
                 position: $0.position,
@@ -1350,7 +1452,6 @@ public struct GaussianSplatMeshLayer: Sendable, Equatable {
             return GaussianSplatMeshMaterial(
                 flags: GaussianSplatMeshMaterialFlags(rawValue: material.flags),
                 color: material.color,
-                textureIndex: material.textureIndex >= 0 ? Int(material.textureIndex) : nil,
                 uvScrollVelocity: material.scrollVelocity,
                 style: style,
                 kind: kind,
@@ -1359,7 +1460,11 @@ public struct GaussianSplatMeshLayer: Sendable, Equatable {
                 grassGround: grassGround,
                 waterSurface: waterSurface,
                 programID: material.programID,
-                payload: material.payload
+                payload: material.payload,
+                blendMode: GaussianSplatMeshBlendMode(rawValue: material.blendMode),
+                cullMode: GaussianSplatMeshCullMode(rawValue: material.cullMode) ?? .none,
+                depthMode: GaussianSplatMeshDepthMode(rawValue: material.depthMode) ?? .stageOrder,
+                textureIndices: material.textureIndices
             )
         }
         self.textures = decoded.textures.map { texture in
@@ -1367,14 +1472,6 @@ public struct GaussianSplatMeshLayer: Sendable, Equatable {
                 path: texture.path,
                 wrapU: GaussianSplatMeshTextureWrap(rawValue: texture.wrapU) ?? .clampToEdge,
                 wrapV: GaussianSplatMeshTextureWrap(rawValue: texture.wrapV) ?? .clampToEdge
-            )
-        }
-        self.vertexSway = decoded.sway.map {
-            GaussianSplatMeshVertexSway(
-                amplitude: $0.amplitude,
-                frequency: $0.frequency,
-                speed: $0.speed,
-                phase: $0.phase
             )
         }
         self.bounds = GaussianSplatMeshBounds(

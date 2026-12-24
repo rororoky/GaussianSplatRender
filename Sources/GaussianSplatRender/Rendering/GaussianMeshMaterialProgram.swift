@@ -9,13 +9,15 @@
 */
 
 import Foundation
+import GaussianSplatCore
 import Metal
 import simd
 
 /// Identifier of one material program in the mesh shader registry.
 ///
-/// GMSL v1 materials resolve to `.unlit`, v2 materials to `.stylized`, and v3
-/// materials to the program named by their explicit material kind.
+/// GMSL v1 materials resolve by their generic `programID`: the package's
+/// frozen built-in IDs map to the fixed families below, any other identifier
+/// resolves to a registered app program.
 enum GaussianMeshShaderFamily: Equatable, Hashable {
     case unlit
     case stylized
@@ -27,13 +29,11 @@ enum GaussianMeshShaderFamily: Equatable, Hashable {
     case custom(String)
 
     static func resolve(
-        layerVersion: UInt16,
         material: GaussianSplatMeshMaterial,
         materialIndex: Int
     ) throws -> GaussianMeshShaderFamily {
         try GaussianMeshMaterialProgramRegistry.builtIn
             .resolveProgram(
-                layerVersion: layerVersion,
                 material: material,
                 materialIndex: materialIndex
             )
@@ -43,10 +43,12 @@ enum GaussianMeshShaderFamily: Equatable, Hashable {
 
 /// Vertex buffer layout consumed by a material program.
 enum GaussianMeshProgramVertexLayout: Equatable {
-    /// 48-byte legacy unlit vertex: position, uv, color.
+    /// 48-byte legacy unlit GPU vertex (built-in unlit shader only).
     case legacyUnlit
-    /// 80-byte styled vertex: position, normal, uv, color, style.
+    /// 80-byte styled GPU vertex: position, normal, uv, color, style.
     case styled
+    /// Opaque app-defined raw vertex bytes uploaded verbatim.
+    case custom(stride: Int)
 }
 
 /// Blend mode variant built for every material program.
@@ -287,78 +289,36 @@ struct GaussianMeshMaterialProgramRegistry {
         )
     }
 
+    private static func builtInFamily(for programID: String) -> GaussianMeshShaderFamily? {
+        switch programID {
+        case MeshLayerBinary.programUnlit: return .unlit
+        case MeshLayerBinary.programStylized: return .stylized
+        case MeshLayerBinary.programWater: return .water
+        case MeshLayerBinary.programWaterSurface: return .waterSurface
+        case MeshLayerBinary.programLawn: return .lawn
+        case MeshLayerBinary.programGrassGround: return .grassGround
+        case MeshLayerBinary.programGrassBlades: return .grassBlades
+        default: return nil
+        }
+    }
+
     func resolveProgram(
-        layerVersion: UInt16,
         material: GaussianSplatMeshMaterial,
         materialIndex: Int
     ) throws -> any GaussianMeshMaterialProgram {
-        let family: GaussianMeshShaderFamily
-        switch layerVersion {
-        case 1:
-            family = .unlit
-        case 2:
-            guard material.style != nil,
-                  material.water == nil,
-                  material.lawn == nil,
-                  material.grassGround == nil,
-                  material.waterSurface == nil else {
+        let identifier = material.programID
+        if let family = Self.builtInFamily(for: identifier) {
+            guard let program = programs[family] else {
                 throw GaussianSplatRenderError.metalInitializationFailed(
-                    "material \(materialIndex) in GMSL v2 layer is missing its stylized style record"
+                    "material \(materialIndex) has no registered material program for \(family)"
                 )
             }
-            family = .stylized
-        case 3, 4:
-            guard let kind = material.kind else {
-                throw GaussianSplatRenderError.metalInitializationFailed(
-                    "material \(materialIndex) in GMSL v\(layerVersion) layer has no explicit kind"
-                )
-            }
-            switch kind {
-            case .unlit: family = .unlit
-            case .stylized: family = .stylized
-            case .water: family = .water
-            case .waterSurface: family = .waterSurface
-            case .lawn: family = .lawn
-            case .grassGround: family = .grassGround
-            case .grassBlades: family = .grassBlades
-            case .custom:
-                guard layerVersion == 4 else {
-                    throw GaussianSplatRenderError.metalInitializationFailed(
-                        "material \(materialIndex) custom kind requires GMSL v4"
-                    )
-                }
-                guard material.style == nil,
-                      material.water == nil,
-                      material.lawn == nil,
-                      material.grassGround == nil,
-                      material.waterSurface == nil else {
-                    throw GaussianSplatRenderError.metalInitializationFailed(
-                        "material \(materialIndex) custom kind must not carry built-in parameter blocks"
-                    )
-                }
-                guard let identifier = material.programID,
-                      !identifier.isEmpty,
-                      material.payload != nil else {
-                    throw GaussianSplatRenderError.metalInitializationFailed(
-                        "material \(materialIndex) custom kind requires programID and payload"
-                    )
-                }
-                guard let program = customPrograms[identifier] else {
-                    throw GaussianSplatRenderError.metalInitializationFailed(
-                        "material \(materialIndex) references unregistered material program '\(identifier)'"
-                    )
-                }
-                try program.validate(material: material, materialIndex: materialIndex)
-                return program
-            }
-        default:
-            throw GaussianSplatRenderError.metalInitializationFailed(
-                "unsupported GMSL layer version \(layerVersion)"
-            )
+            try program.validate(material: material, materialIndex: materialIndex)
+            return program
         }
-        guard let program = programs[family] else {
+        guard let program = customPrograms[identifier] else {
             throw GaussianSplatRenderError.metalInitializationFailed(
-                "material \(materialIndex) has no registered material program for \(family)"
+                "material \(materialIndex) references unregistered material program '\(identifier)'"
             )
         }
         try program.validate(material: material, materialIndex: materialIndex)

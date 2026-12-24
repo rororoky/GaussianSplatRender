@@ -439,8 +439,10 @@ final class GaussianMeshSubmeshDraw {
     let material: GaussianSplatMeshMaterial
     let vertexBuffer: MTLBuffer
     let pipeline: MTLRenderPipelineState
-    let texture: MTLTexture
-    let sampler: MTLSamplerState
+    /// Fragment texture bindings for slots 0..<textures.count (slot 0 is the
+    /// base texture or the white fallback when the material is untextured).
+    let textures: [MTLTexture]
+    let samplers: [MTLSamplerState]
     let color: SIMD4<Float>
     let scrollVelocity: SIMD2<Float>
     let premultiplied: Bool
@@ -461,8 +463,8 @@ final class GaussianMeshSubmeshDraw {
         material: GaussianSplatMeshMaterial,
         vertexBuffer: MTLBuffer,
         pipeline: MTLRenderPipelineState,
-        texture: MTLTexture,
-        sampler: MTLSamplerState,
+        textures: [MTLTexture],
+        samplers: [MTLSamplerState],
         color: SIMD4<Float>,
         scrollVelocity: SIMD2<Float>,
         premultiplied: Bool,
@@ -480,8 +482,8 @@ final class GaussianMeshSubmeshDraw {
         self.material = material
         self.vertexBuffer = vertexBuffer
         self.pipeline = pipeline
-        self.texture = texture
-        self.sampler = sampler
+        self.textures = textures
+        self.samplers = samplers
         self.color = color
         self.scrollVelocity = scrollVelocity
         self.premultiplied = premultiplied
@@ -504,7 +506,6 @@ final class GaussianMeshLayerGPU {
     let vertexBuffers: [MTLBuffer]
     let indexBuffer: MTLBuffer
     let submeshes: [GaussianMeshSubmeshDraw]
-    let sway: GaussianSplatMeshVertexSway?
     let emissivePulse: GaussianSplatMeshEmissivePulse?
 
     init(
@@ -514,7 +515,6 @@ final class GaussianMeshLayerGPU {
         vertexBuffers: [MTLBuffer],
         indexBuffer: MTLBuffer,
         submeshes: [GaussianMeshSubmeshDraw],
-        sway: GaussianSplatMeshVertexSway?,
         emissivePulse: GaussianSplatMeshEmissivePulse?
     ) {
         self.name = name
@@ -523,7 +523,6 @@ final class GaussianMeshLayerGPU {
         self.vertexBuffers = vertexBuffers
         self.indexBuffer = indexBuffer
         self.submeshes = submeshes
-        self.sway = sway
         self.emissivePulse = emissivePulse
     }
 }
@@ -694,7 +693,7 @@ final class GaussianSplatMeshResources {
                     max($0.color.x, max($0.color.y, $0.color.z)) > 1
                 }
                 logger.info(
-                    "mesh layer ready name=\(registration.name) stage=\(registration.stage == .background ? "background" : "foreground") submeshes=\(built.layer.submeshes.count) textures=\(built.textures.count) hdr=\(hdr) sway=\(built.layer.sway != nil)"
+                    "mesh layer ready name=\(registration.name) stage=\(registration.stage == .background ? "background" : "foreground") submeshes=\(built.layer.submeshes.count) textures=\(built.textures.count) hdr=\(hdr)"
                 )
             } catch {
                 report(
@@ -772,54 +771,94 @@ final class GaussianSplatMeshResources {
             }
             let material = layer.materials[submesh.materialIndex]
             let program = try registry.resolveProgram(
-                layerVersion: layer.version,
                 material: material,
                 materialIndex: submesh.materialIndex
             )
             return (submesh, material, program)
         }
-        let needsLegacyVertices = resolvedSubmeshes.contains {
-            $0.program.vertexLayout == .legacyUnlit
-        }
-        let needsStyledVertices = resolvedSubmeshes.contains {
-            $0.program.vertexLayout == .styled
-        }
         var vertexBuffers: [MTLBuffer] = []
-        let legacyVertexBuffer: MTLBuffer?
-        if needsLegacyVertices {
-            let buffer = try Self.makeVertexBuffer(
-                layer.vertices.map { vertex in
-                    GaussianMeshGPUVertex(
-                        position: vertex.position,
-                        uv: vertex.uv,
-                        color: vertex.color ?? SIMD4<Float>(1, 1, 1, 1)
+        var legacyVertexBuffer: MTLBuffer?
+        var styledVertexBuffer: MTLBuffer?
+        var rawVertexBuffer: MTLBuffer?
+        switch layer.vertexLayout {
+        case .standard:
+            for resolved in resolvedSubmeshes {
+                if case .custom = resolved.program.vertexLayout {
+                    throw GaussianSplatRenderError.metalInitializationFailed(
+                        "material \(resolved.submesh.materialIndex) program '\(resolved.material.programID)' requires custom raw vertices but layer '\(registration.name)' uses standard vertices"
                     )
-                },
-                device: device
-            )
-            vertexBuffers.append(buffer)
-            legacyVertexBuffer = buffer
-        } else {
-            legacyVertexBuffer = nil
-        }
-        let styledVertexBuffer: MTLBuffer?
-        if needsStyledVertices {
-            let buffer = try Self.makeVertexBuffer(
-                layer.vertices.map { vertex in
-                    GaussianMeshStylizedGPUVertex(
-                        position: vertex.position,
-                        normal: vertex.normal ?? SIMD3<Float>(0, 1, 0),
-                        uv: vertex.uv,
-                        color: vertex.color ?? SIMD4<Float>(1, 1, 1, 1),
-                        style: vertex.style ?? SIMD4<Float>(0, 1, 1, 0.5)
+                }
+            }
+            let needsLegacyVertices = resolvedSubmeshes.contains {
+                $0.program.vertexLayout == .legacyUnlit
+            }
+            let needsStyledVertices = resolvedSubmeshes.contains {
+                $0.program.vertexLayout == .styled
+            }
+            if needsLegacyVertices {
+                let buffer = try Self.makeVertexBuffer(
+                    layer.vertices.map { vertex in
+                        GaussianMeshGPUVertex(
+                            position: vertex.position,
+                            uv: vertex.uv,
+                            color: vertex.color ?? SIMD4<Float>(1, 1, 1, 1)
+                        )
+                    },
+                    device: device
+                )
+                vertexBuffers.append(buffer)
+                legacyVertexBuffer = buffer
+            }
+            if needsStyledVertices {
+                let buffer = try Self.makeVertexBuffer(
+                    layer.vertices.map { vertex in
+                        GaussianMeshStylizedGPUVertex(
+                            position: vertex.position,
+                            normal: vertex.normal ?? SIMD3<Float>(0, 1, 0),
+                            uv: vertex.uv,
+                            color: vertex.color ?? SIMD4<Float>(1, 1, 1, 1),
+                            style: vertex.style ?? SIMD4<Float>(0, 1, 1, 0.5)
+                        )
+                    },
+                    device: device
+                )
+                vertexBuffers.append(buffer)
+                styledVertexBuffer = buffer
+            }
+        case .custom(let stride):
+            for resolved in resolvedSubmeshes {
+                guard case .custom(let programStride) = resolved.program.vertexLayout,
+                      programStride == stride else {
+                    throw GaussianSplatRenderError.metalInitializationFailed(
+                        "material \(resolved.submesh.materialIndex) program '\(resolved.material.programID)' does not consume the layer's custom \(stride)-byte vertex layout"
                     )
-                },
-                device: device
-            )
+                }
+            }
+            guard let rawData = layer.rawVertexData, !rawData.isEmpty else {
+                throw GaussianSplatRenderError.metalInitializationFailed(
+                    "custom layout layer '\(registration.name)' is missing raw vertex data"
+                )
+            }
+            guard rawData.count % stride == 0 else {
+                throw GaussianSplatRenderError.metalInitializationFailed(
+                    "custom layout layer '\(registration.name)' raw vertex data size \(rawData.count) is not a multiple of stride \(stride)"
+                )
+            }
+            let buffer: MTLBuffer = try rawData.withUnsafeBytes { bytes in
+                guard let baseAddress = bytes.baseAddress,
+                      let mtlBuffer = device.makeBuffer(
+                          bytes: baseAddress,
+                          length: rawData.count,
+                          options: .storageModeShared
+                      ) else {
+                    throw GaussianSplatRenderError.metalInitializationFailed(
+                        "custom vertex buffer allocation failed"
+                    )
+                }
+                return mtlBuffer
+            }
             vertexBuffers.append(buffer)
-            styledVertexBuffer = buffer
-        } else {
-            styledVertexBuffer = nil
+            rawVertexBuffer = buffer
         }
         guard !layer.indices.isEmpty,
               let indexBuffer = device.makeBuffer(
@@ -888,12 +927,10 @@ final class GaussianSplatMeshResources {
             let program = resolved.program
             let family = program.family
             let mode: GaussianMeshBlendMode
-            if material.flags.contains(.additive) {
-                mode = .additive
-            } else if material.flags.contains(.alpha) {
-                mode = .alpha
-            } else {
-                mode = .opaque
+            switch material.blendMode {
+            case .opaque: mode = .opaque
+            case .alpha: mode = .alpha
+            case .additive: mode = .additive
             }
             let pipelineTable = try pipelineCache.pipelines(for: program)
             guard let pipeline = pipelineTable[mode] else {
@@ -917,18 +954,30 @@ final class GaussianSplatMeshResources {
                     )
                 }
                 vertexBuffer = styledVertexBuffer
-            }
-            var texture = whiteTexture
-            var sampler = whiteSampler
-            if let textureIndex = material.textureIndex {
-                guard textures.indices.contains(textureIndex),
-                      samplers.indices.contains(textureIndex) else {
+            case .custom:
+                guard let rawVertexBuffer else {
                     throw GaussianSplatRenderError.metalInitializationFailed(
-                        "material \(submesh.materialIndex) references missing texture \(textureIndex)"
+                        "custom vertex buffer missing for \(family) submesh"
                     )
                 }
-                texture = textures[textureIndex]
-                sampler = samplers[textureIndex]
+                vertexBuffer = rawVertexBuffer
+            }
+            var submeshTextures: [MTLTexture] = []
+            var submeshSamplers: [MTLSamplerState] = []
+            if material.textureIndices.isEmpty {
+                submeshTextures = [whiteTexture]
+                submeshSamplers = [whiteSampler]
+            } else {
+                for textureIndex in material.textureIndices {
+                    guard textures.indices.contains(textureIndex),
+                          samplers.indices.contains(textureIndex) else {
+                        throw GaussianSplatRenderError.metalInitializationFailed(
+                            "material \(submesh.materialIndex) references missing texture \(textureIndex)"
+                        )
+                    }
+                    submeshTextures.append(textures[textureIndex])
+                    submeshSamplers.append(samplers[textureIndex])
+                }
             }
             submeshes.append(GaussianMeshSubmeshDraw(
                 indexOffset: submesh.indexOffset,
@@ -937,10 +986,10 @@ final class GaussianSplatMeshResources {
                 material: material,
                 vertexBuffer: vertexBuffer,
                 pipeline: pipeline,
-                texture: texture,
-                sampler: sampler,
+                textures: submeshTextures,
+                samplers: submeshSamplers,
                 color: material.color,
-                scrollVelocity: material.uvScrollVelocity ?? .zero,
+                scrollVelocity: material.uvScrollVelocity,
                 premultiplied: mode != .opaque,
                 isEmissive: material.flags.contains(.emissive),
                 instanceCount: program.instanceCount(for: material),
@@ -965,7 +1014,6 @@ final class GaussianSplatMeshResources {
                 vertexBuffers: vertexBuffers,
                 indexBuffer: indexBuffer,
                 submeshes: submeshes,
-                sway: layer.vertexSway,
                 emissivePulse: registration.emissivePulse?.validated()
             ),
             textures: textures
