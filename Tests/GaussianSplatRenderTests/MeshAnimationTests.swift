@@ -5,75 +5,14 @@ import simd
 
 // Independent minimal GMSL v1 fixture: one triangle, one material.
 private func makeAnimationTestMeshLayer(
-    flags: UInt16 = 0x3,
-    scrollVelocity: (Float, Float)? = nil,
-    sway: (Float, Float, Float, Float)? = nil
+    flags: UInt16 = 0,
+    scrollVelocity: (Float, Float)? = nil
 ) -> GaussianSplatMeshLayer {
-    func appendU16(_ data: inout Data, _ value: UInt16) {
-        data.append(UInt8(value & 0xFF))
-        data.append(UInt8((value >> 8) & 0xFF))
-    }
-    func appendU32(_ data: inout Data, _ value: UInt32) {
-        data.append(UInt8(value & 0xFF))
-        data.append(UInt8((value >> 8) & 0xFF))
-        data.append(UInt8((value >> 16) & 0xFF))
-        data.append(UInt8((value >> 24) & 0xFF))
-    }
-    func appendF32(_ data: inout Data, _ value: Float) {
-        appendU32(&data, value.bitPattern)
-    }
-
-    var headerFlags: UInt16 = 0
-    if scrollVelocity != nil { headerFlags |= 1 << 1 }
-    if sway != nil { headerFlags |= 1 << 2 }
-
-    var data = Data()
-    data.append(contentsOf: Array("GMSL".utf8))
-    appendU16(&data, 1)
-    appendU16(&data, headerFlags)
-    appendU32(&data, 3)
-    appendU32(&data, 3)
-    appendU32(&data, 1)
-    appendU32(&data, 0)
-    appendU32(&data, 1)
-
-    let vertices: [(Float, Float, Float, Float, Float)] = [
-        (0, 0, 0, 0, 0),
-        (1, 0, 0, 1, 0),
-        (0, 1, 0, 0, 1),
-    ]
-    for vertex in vertices {
-        appendF32(&data, vertex.0)
-        appendF32(&data, vertex.1)
-        appendF32(&data, vertex.2)
-        appendF32(&data, vertex.3)
-        appendF32(&data, vertex.4)
-    }
-    for index: UInt32 in [0, 1, 2] {
-        appendU32(&data, index)
-    }
-    appendU32(&data, 0)
-    appendU32(&data, 3)
-    appendU32(&data, 0)
-
-    appendU16(&data, flags)
-    appendU16(&data, 0)
-    appendF32(&data, 1)
-    appendF32(&data, 1)
-    appendF32(&data, 1)
-    appendF32(&data, 1)
-    appendU32(&data, UInt32(bitPattern: -1))
+    var fixture = gmslMinimalFixture(flags: flags)
     if let scrollVelocity {
-        appendF32(&data, scrollVelocity.0)
-        appendF32(&data, scrollVelocity.1)
+        fixture.materials[0].scroll = scrollVelocity
     }
-    if let sway {
-        appendF32(&data, sway.0)
-        appendF32(&data, sway.1)
-        appendF32(&data, sway.2)
-        appendF32(&data, sway.3)
-    }
-    return try! GaussianSplatMeshLayer.load(data: data)
+    return try! GaussianSplatMeshLayer.load(data: fixture.encoded())
 }
 
 // MARK: - Configuration
@@ -183,7 +122,7 @@ final class MeshEmissivePulseValidationTests: XCTestCase {
             GaussianSplatMeshLayerRegistration(
                 name: "glow",
                 stage: .foreground,
-                layer: makeAnimationTestMeshLayer(flags: 0x3),
+                layer: makeAnimationTestMeshLayer(flags: 0x1),
                 emissivePulse: GaussianSplatMeshEmissivePulse(amplitude: -4, frequencyHz: 0.5, phase: 0)
             )
         ])

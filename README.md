@@ -22,62 +22,58 @@ the renderer loop.
 
 ## Mesh layer assets
 
-Generic environment mesh layers load from the versioned `GMSL` v1/v2/v3/v4 binary
+Generic environment mesh layers load from the single-version `GMSL` v1 binary
 (`.gmsl`, documented in [`docs/mesh-layer-format.md`](docs/mesh-layer-format.md)):
 
 ```swift
 let layer = try GaussianSplatMeshLayer.load(from: assetURL, textureBaseURL: resourceRoot)
-// layer.version, .vertices, .indices, .submeshes, .materials, .textures, .vertexSway, .bounds
+// layer.version, .vertexLayout, .vertexStride, .vertices / .rawVertexData,
+// .indices, .submeshes, .materials, .textures, .bounds
 ```
 
-v1 carries positions, UVs, optional linear RGBA vertex colors, triangle
-indices, contiguous multi-material submeshes, a material table
-(`unlit`, `emissive`/HDR, `additive`, `alpha` flags with linear RGBA color and
-optional UV scroll), a relative-path texture table with wrap modes, and
-optional vertex-sway parameters. v2 adds a vertex normal + style weights and a
-112-byte stylized material record (`cel` three-tone ramp, `rim`, `alpha-test`
-cutout, deterministic vertex `wind`) selected automatically by the built-in
-stylized mesh shader; v1 layers keep their original unlit path. GMSL v3 keeps
-the v2 40-byte vertex layout and explicit per-material `kind`
-(`unlit`, `stylized`, `water`, `lawn`, `grass_ground`, `grass_blades`,
-`water_surface`) with
-fixed per-kind parameter blocks: stylized reuses the 112-byte v2 style record,
-water carries the 320-byte v21 five-layer procedural lake block (14 RGBA
-palette entries plus radial wave, lakebed, cyan/blue-white glint and foam
-constants), legacy
-lawn keeps its 76-byte shell block, grass_ground adds a 16-byte RGBA wind-band
-tint, grass_blades has a zero-byte block (untextured vertex-color blade
-carpet with baked blade height/style bytes), and water_surface carries the
-880-byte v22 animated-lake block (5 Gerstner geometry waves, 6 ripple waves,
-64 named scalars, 19 linear RGB colors) with a required single base texture —
-the tileable RGBA noise texture. GMSL v4 keeps the v3 layout and adds the
-`custom` material kind (`0xFF`) carrying an app-supplied `programID` and a
-bounded opaque payload (up to 64 KiB) for app-registered material programs.
-Malformed, truncated,
-unsupported-version or
-bad-reference inputs throw typed `GaussianSplatMeshLayerError` values. Texture
-paths are resolved relative to `textureBaseURL` with symlink resolution and
+GMSL v1 is a generic container: it stores counts, a vertex layout (`standard`
+40-byte position/normal/UV/color/style records, or `custom(stride:)` opaque raw
+vertex bytes uploaded verbatim), triangle indices, contiguous multi-material
+submeshes, generic material program records and a relative-path texture table
+with wrap modes. Each material record carries `programID`, an opaque bounded
+`payload` (up to 64 KiB), ordered `textureBindings` (up to 16 textures, slot 0
+is the base), linear RGBA `color`, UV `scrollVelocity`, an `emissive` flag, and
+per-material `blendMode` (opaque/alpha/additive), `cullMode`
+(none/back/front) and `depthMode` (stage-order/test-no-write/test-write).
+There is no per-format built-in kind switch in the container. Seven built-in
+program IDs are frozen compatibility payload schemas (`gaussian.unlit`,
+`gaussian.stylized`, `gaussian.water`, `gaussian.water_surface`,
+`gaussian.lawn`, `gaussian.grass_ground`, `gaussian.grass_blades`); any other
+`programID` belongs to an app-registered material program. Historical GMSL
+v2/v3/v4 files are no longer accepted; format evolution edits v1 in place
+until a package-level capability (for example skeletal binding/skinning)
+requires a new version. Malformed, truncated, wrong-version or bad-reference
+inputs throw typed `GaussianSplatMeshLayerError` values. Texture paths are
+resolved relative to `textureBaseURL` with symlink resolution and
 root-containment validation; `.gmsl` files larger than
 `GaussianSplatMeshLayer.maximumFileSizeBytes` (512 MiB) are rejected before
 reading.
 
 ### Mesh material programs
 
-The built-in mesh shader families live behind a material-program seam
+The mesh shader families live behind a material-program seam
 (`GaussianMeshMaterialProgram` + `GaussianMeshMaterialProgramRegistry`). One
 program owns the linked vertex/fragment entry points, GPU vertex layout,
 material-payload validation, pipeline construction and per-frame uniform
-binding for its family (`unlit`, `stylized`, `water`, `water_surface`, `lawn`,
-`grass_ground`, `grass_blades`). The frame encoder and mesh resource builder
-iterate layers and submeshes without switching on the family, and build
-pipelines only for programs used by the loaded composition.
+binding. The package ships seven frozen built-in programs (`gaussian.unlit`,
+`gaussian.stylized`, `gaussian.water`, `gaussian.water_surface`,
+`gaussian.lawn`, `gaussian.grass_ground`, `gaussian.grass_blades`) and resolves
+every material by its generic `programID`; other IDs resolve to app programs.
+The frame encoder and mesh resource builder iterate layers and submeshes
+without switching on the family, and build pipelines only for programs used by
+the loaded composition.
 
 Apps can register their own programs before opening the immersive space:
 
 ```swift
 final class OpticalArtProgram: GaussianSplatMeshMaterialProgram {
-    let identifier = "app.optical_art"          // matches GMSL v4 custom programID
-    let vertexLayout: GaussianSplatMeshMaterialVertexLayout = .styled
+    let identifier = "app.optical_art"          // matches GMSL material programID
+    let vertexLayout: GaussianSplatMeshMaterialVertexLayout = .standard
     let vertexFunctionName = "opticalArtVertex"
     let fragmentFunctionName = "opticalArtFragment"
     let materialUniformStride = 16              // 0...4096 bytes
@@ -107,19 +103,20 @@ try session.setMeshMaterialPrograms([
 ])
 ```
 
-A GMSL v4 material with `kind = 0xFF` selects the program by `programID` and
-passes its opaque `payload` to the app. The package binds the standard eye
-uniform buffer at vertex buffer 1 for the declared `vertexLayout` (`.styled`:
-80-byte vertex at buffer 0 plus the 176-byte `MeshStylizedUniformsArray` per
-eye; `.legacyUnlit`: 48-byte vertex at buffer 0 plus the 96-byte
-`MeshUniformsArray`), the base texture/sampler at fragment 0/0, and the
-program's zeroed, 16-byte-aligned material bytes at vertex buffer 2 and
-fragment buffer 0. `encodeAdditionalBindings` can bind extra app resources.
-Programs receive `prepare` once per render session, `validate` during layer
-setup, per-draw encode callbacks, and `teardown` when the session ends.
-Shaders must select per-eye uniforms with `[[amplification_id]]` and must not
-emit render-target/viewport indices. Registration changes take effect on the
-next immersive space open.
+A material selects the program by its generic `programID` and passes its opaque
+`payload` to the app. `.standard` consumes the 80-byte GPU vertex expanded from
+the layer's canonical 40-byte record; `.custom(stride:)` consumes raw layer
+vertex bytes verbatim (the layer must declare the same custom stride). The
+package binds the standard eye uniform buffer at vertex buffer 1 (176-byte
+`MeshStylizedUniformsArray` per eye), every material texture binding and
+sampler at fragment slots starting at 0 (empty bindings fall back to white at
+slot 0), per-material blend/cull/depth state, and the program's zeroed
+material bytes at vertex buffer 2 and fragment buffer 0. `encodeAdditionalBindings`
+can bind extra app resources. Programs receive `prepare` once per render
+session, `validate` during layer setup, per-draw encode callbacks, and
+`teardown` when the session ends. Shaders must select per-eye uniforms with
+`[[amplification_id]]` and must not emit render-target/viewport indices.
+Registration changes take effect on the next immersive space open.
 
 ### Staged mesh rendering
 
@@ -165,27 +162,28 @@ try session.setMeshLayers([foregroundLayer, backgroundLayer, emissiveProp])
 - **Draw order per pass:** constant depth plane -> background Mesh layers ->
   existing background effects -> unsplit scene-depth effects -> splat stream
   (interleaved with scene-depth effects) -> foreground Mesh layers ->
-  foreground effects/overlays -> HUD. Stages are never depth-interleaved;
-  Mesh layers are double-sided (`cullMode = .none`) and draw with the portal
-  stencil compare-equal depth state without writing depth, so the constant
-  depth proxy stays intact in both the direct and offscreen post scene passes.
+  foreground effects/overlays -> HUD. Stages are never depth-interleaved.
+  Each material applies its own `cullMode` and `depthMode`; the default
+  `stageOrder` mode draws with the portal stencil compare-equal depth state
+  without writing depth, so the constant depth proxy stays intact in both the
+  direct and offscreen post scene passes. `testNoWrite` / `testWrite` depth
+  modes test against (and optionally write) the current depth attachment.
 - **Materials:** base colour is linear
   `texture (sRGB -> linear) * vertex color * material color`; `alpha` is
-  `texture.a * vertex.a * material.a`. GMSL v1 outputs this base colour unlit
-  (`opaque` forces destination alpha to `1`; `alpha` writes premultiplied
-  `(rgb * alpha, alpha)` with standard alpha blending; `additive` writes
-  premultiplied `(rgb * alpha, alpha)` with RGB source factor one / destination
-  one and leaves destination alpha unchanged so alpha scales additive RGB;
-  `additive` + `alpha` is rejected by the decoder). `unlit` is validated and
-  reserved for v1 compatibility. GMSL v2 materials keep the baked base colour
-  and use the built-in stylized shader: cel shading from one scene key light
+  `texture.a * vertex.a * material.a`. `blendMode` selects opaque (destination
+  alpha forced to `1`), alpha (premultiplied `(rgb * alpha, alpha)` with
+  standard alpha blending) or additive (RGB source factor one / destination one
+  with destination alpha unchanged so alpha scales additive RGB). Materials are
+  dispatched by generic `programID`. `gaussian.unlit` outputs the base colour
+  unlit. The frozen built-in `gaussian.stylized` shader keeps the baked base colour
+  and uses cel shading from one scene key light
   (`GaussianSplatRenderConfiguration.meshStyle.lightDirection`, scene-local
   unit vector toward the light), per-vertex spherical/weighted normals, rim
   light, alpha-test discard (no blending; mutually exclusive with alpha/
   additive), and low-amplitude vertex wind gated by Mesh animation time.
-  GMSL v3 materials dispatch explicitly per material on `material.kind`:
-  `unlit` uses the base unlit pipeline (`meshLayerVertex`/`meshLayerFragment`),
-  `stylized` uses the stylized shader, `water` uses the opaque built-in v21
+  `gaussian.unlit` uses the base unlit pipeline
+  (`meshLayerVertex`/`meshLayerFragment`), `gaussian.stylized` uses the
+  stylized shader, `gaussian.water` uses the opaque built-in v21
   water shader (pure procedural, view-independent: radial concentric ripples
   around `origin` in render/world space (same space as shaded `worldPosition`;
   the Hero-aligned viewport is local XZ `(0, 0)`) spread outward with
@@ -195,24 +193,24 @@ try session.setMeshLayers([foregroundLayer, backgroundLayer, emissiveProp])
   crest lines, static L4 cyan/blue-white glints mixed twice around L5
   shore/crest foam, fragment discard where `shoreT > alphaCutoff`, wave
   constant defaults `K=10.5`, `CURV=0.70`, `SPEED=0.3590392`; no texture,
-  scene-depth binding, Fresnel, planar reflection or vertex waves), `lawn`
-  keeps the legacy
+  scene-depth binding, Fresnel, planar reflection or vertex waves),
+  `gaussian.lawn` keeps the legacy
   shell-lawn shader (`shellCount` instanced shells extruded along vertex
   normals by `shellHeight * (instanceID + 1) / shellCount`, same tileable RGBA
   grass texture with alpha-test cutout, `rootColor -> tipColor` gradient,
   density falloff toward the top shell, and gated Mesh-time wind whose weight
   rises with shell height and is exactly the rest pose at `t = 0`),
-  `grass_ground` uses the textured wind-band shader (texture * wind-band
+  `gaussian.grass_ground` uses the textured wind-band shader (texture * wind-band
   `mix(1, bandColor.rgb, band)` * material color, `phase = 1.3 * dot(world.xz,
   W) - t * 1.2566371`, FBM gust modulation, gated Mesh time), and
-  `grass_blades` uses the untextured opaque vertex-color blade shader
+  `gaussian.grass_blades` uses the untextured opaque vertex-color blade shader
   (vertex style `x` carries blade height in metres, style `y` wind weight
   `0 = 1.0`; vertex wind `phase = 2.6 * dot(restWorld.xz, W) - 0.8π・t`,
   `wave = sin(phase) + 0.30 * sin(2.3 * phase + 1.7)`, unclamped
   `bend = (wave + 1) / 2`, offset along `W = (bend(t) - bend(0)) * 7.0 *
   height * 0.055 * weight` so `t = 0` is the authored rest pose; fragment
   multiplies vertex color by world-space FBM shading at scale 9 and material
-  color), and `water_surface` uses the dedicated
+  color), and `gaussian.water_surface` uses the dedicated
   `meshLayerWaterVertex`/`meshLayerWaterSurfaceFragment` pair (opaque, one
   required tileable RGBA noise texture, no UV scroll): the vertex stage sums
   5 shore-faded Gerstner geometry waves on aligned render-space XZ (phases
@@ -233,22 +231,22 @@ try session.setMeshLayers([foregroundLayer, backgroundLayer, emissiveProp])
   targets (`RGBA16Float` on device; simulator's native LDR color format clamps
   as expected).
 - **Animation:** only configured parameters animate. Per-material
-  `uvScrollVelocity` offsets UVs by `velocity * frameTime`; layer
-  `vertexSway` offsets local XZ by
-  `sin(time * speed + (x + z) * frequency + phase) * amplitude * weight`
-  with `weight = clamp(uv.y, 0, 1)`.
+  `scrollVelocity` offsets UVs by `velocity * frameTime`; each material
+  program owns its vertex/fragment animation from the gated Mesh time uniform,
+  payload and per-vertex attributes (the built-in shaders implement stylized
+  wind, water flow, grass wind and water_surface waves; app programs receive
+  `frame.time`).
 - **Animation gating:** `GaussianSplatRenderConfiguration.meshAnimation`
   (`GaussianSplatMeshAnimationConfiguration`, `isEnabled` default `true`)
   gates all time-driven Mesh-layer animation. The renderer reads the current
   configuration snapshot every frame, so live
   `session.updateConfiguration { $0.meshAnimation.isEnabled = false }` works.
   When disabled, every Mesh layer receives a frozen animation time of `0`
-  (UV scroll stops, v1 vertex sway evaluates its static `t = 0` pose, v2/v3
-  stylized wind returns to its authored rest pose, v3 water ripples hold the
-  static `t = 0` authored pose, v3 water_surface Gerstner waves, ripple phases
-  and circular noise drifts freeze on the authored `t = 0` wave frame, v3
-  grass_ground bands, grass_blades wind and
-  shell-lawn wind rest, and an emissive pulse freezes at its phase). Splats,
+  (UV scroll stops, stylized wind returns to its authored rest pose, water
+  ripples hold the static `t = 0` authored pose, water_surface Gerstner waves,
+  ripple phases and circular noise drifts freeze on the authored `t = 0` wave
+  frame, grass_ground bands, grass_blades wind and shell-lawn wind rest, app
+  programs receive `time = 0`, and an emissive pulse freezes at its phase). Splats,
   effects, post-processing and HUD keep their own animation time and are
   unaffected.
 - **Emissive pulse:** optional per-registration
@@ -409,7 +407,7 @@ standard deviation `1.5...2.8284271`, render quality `0.3...1.0`, fixed
 interior eye height `0...5`. `meshAnimation` defaults to enabled; disable it
 to freeze Mesh-layer animation at time `0`. `meshStyle`
 (`GaussianSplatMeshStyleConfiguration`) holds the validated scene-local key
-light direction for GMSL v2/v3/v4 stylized materials; non-finite/zero vectors fall
+light direction for the frozen built-in stylized shader and app programs; non-finite/zero vectors fall
 back to the default cool key direction.
 
 The package does **not** read `CommandLine.arguments`. App launch/debug flags
@@ -431,7 +429,7 @@ session.load(scene, scopedURL: nil)
 session.apply(configuration)
 session.setEffects(effects)
 try session.setMeshLayers(meshLayers) // fixed backgroundMesh -> foregroundMesh order
-try session.setMeshMaterialPrograms(materialPrograms) // app-supplied GMSL v4 custom programs
+try session.setMeshMaterialPrograms(materialPrograms) // app-supplied material programs
 ```
 
 Useful members:
@@ -617,26 +615,19 @@ they now also produce scene-depth split counts through the shared publisher.
 inside the package resource bundle. The renderer loads it with
 `device.makeDefaultLibrary(bundle: Bundle.module)`. GPU structs are validated
 against their Metal layout at resource creation (`SplatGPU` 36 bytes,
-`ChunkedSplatIndex` 8 bytes, `GPUChunkInfo` 32 bytes). Legacy GMSL v1 Mesh GPU
-structs are validated the same way: vertex 48 bytes, per-eye uniforms 96 bytes
-(array 192 bytes) and material uniforms 48 bytes (`color`, `uvScroll`,
-`emissivePulse`). GMSL v2/v3 stylized Mesh structs add an 80-byte vertex (the
-v3 40-byte record uses the same GPU layout), 176-byte per-eye uniforms (array
-352 bytes; model/world matrices, camera world, light direction and gated time),
-and 176-byte style material uniform (`color`, `uvScroll`, `emissivePulse`,
-flags, cel thresholds/colours, rim, wind). GMSL v3 water adds a 368-byte v21
-water material uniform (`color`, `uvScroll`, `emissivePulse`, `params0..5`,
-five L1 color stops, two lakebed colors, five crest colors, `goldColor` and
-`foamColor`); v3 `water_surface` adds a 960-byte uniform (the 3 base fields,
-each of the 5 Gerstner waves and 6 ripple waves as two `float4`, the 64 block
-scalars packed in order into `scalars0..15`, and the 19 palette colors);
-v3 `grass_ground` adds a 64-byte uniform (band color plus
-stylized fields), v3 `grass_blades` uses a 48-byte uniform, and v3 lawn adds a
-128-byte lawn material uniform (`color`, `uvScroll`, `emissivePulse`, shell
-params, root/tip colors, tile scale/wind weight and wind params) and draws each
-lawn submesh with `instanceCount = shellCount` for shell extrusion. All Mesh
-shaders select per-eye uniforms with `[[amplification_id]]` and never emit
-render-target/viewport indices.
+`ChunkedSplatIndex` 8 bytes, `GPUChunkInfo` 32 bytes). Built-in Mesh GPU
+structs are validated the same way: the frozen legacy unlit vertex is 48 bytes
+with 96-byte per-eye uniforms and a 48-byte material uniform; the frozen
+stylized/standard layout expands the canonical 40-byte file vertex to an
+80-byte GPU vertex with 176-byte per-eye uniforms and 176-byte style material
+uniform; `gaussian.water` uses a 368-byte material uniform, `gaussian.water_surface`
+a 960-byte uniform (waves, 64 scalars, 19 palette colors), `gaussian.grass_ground`
+a 64-byte uniform, `gaussian.grass_blades` a 48-byte uniform, and `gaussian.lawn`
+a 128-byte uniform with `instanceCount = shellCount` shell extrusion. App
+programs receive the same per-eye standard uniform and choose their own
+material-uniform layout (0...4096 bytes). All Mesh shaders select per-eye
+uniforms with `[[amplification_id]]` and never emit render-target/viewport
+indices.
 
 ## Performance and adaptive quality
 
@@ -690,10 +681,12 @@ xcodebuild -project ../VisionSplatAR/VisionSplatAR.xcodeproj \
 ```
 
 Tests cover radix sorting (serial and parallel), placement bounds/solver,
-RAD codec primitives and path-escape rejection, GMSL v1/v2/v3/v4 mesh-layer
-decoding and validation, mesh stage composition/validation and GPU layout
-strides (including v3 water/lawn uniforms and shader source constraints),
-quality governor behavior and public configuration/post validation.
+RAD codec primitives and path-escape rejection, single-version GMSL v1
+mesh-layer decoding/validation (standard and custom raw vertices, generic
+material records, frozen built-in payloads), app material program lifecycle,
+mesh stage composition/validation and GPU layout strides (including built-in
+water/lawn uniforms and shader source constraints), quality governor behavior
+and public configuration/post validation.
 
 ## Adding it to another target
 

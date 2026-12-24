@@ -30,127 +30,100 @@ final class MaterialProgramTests: XCTestCase {
         }
     }
 
-    func testResolveProgramMapsGmslVersionsAndMaterialKinds() throws {
-        func family(
-            _ version: UInt16,
-            _ material: GaussianSplatMeshMaterial
-        ) throws -> GaussianMeshShaderFamily {
-            try registry.resolveProgram(
-                layerVersion: version,
-                material: material,
-                materialIndex: 0
-            ).family
-        }
+    private func family(
+        _ material: GaussianSplatMeshMaterial
+    ) throws -> GaussianMeshShaderFamily {
+        try registry.resolveProgram(material: material, materialIndex: 0).family
+    }
 
-        XCTAssertEqual(
-            try family(1, GaussianSplatMeshMaterial(flags: [.unlit])),
-            .unlit
-        )
+    func testResolveProgramMapsGenericProgramIDs() throws {
         let style = GaussianSplatMeshMaterialStyle(isCelEnabled: true)
-        XCTAssertEqual(
-            try family(2, GaussianSplatMeshMaterial(style: style)),
-            .stylized
-        )
-        XCTAssertEqual(
-            try family(3, GaussianSplatMeshMaterial(kind: .unlit)),
-            .unlit
-        )
-        XCTAssertEqual(
-            try family(3, GaussianSplatMeshMaterial(style: style, kind: .stylized)),
-            .stylized
-        )
-        XCTAssertEqual(
-            try family(
-                3,
-                GaussianSplatMeshMaterial(
-                    kind: .water,
-                    water: GaussianSplatMeshWaterParameters()
-                )
-            ),
-            .water
-        )
-        XCTAssertEqual(
-            try family(
-                3,
-                GaussianSplatMeshMaterial(
-                    textureIndex: 0,
-                    kind: .lawn,
-                    lawn: GaussianSplatMeshLawnParameters()
-                )
-            ),
-            .lawn
-        )
-        XCTAssertEqual(
-            try family(
-                3,
-                GaussianSplatMeshMaterial(
-                    textureIndex: 0,
-                    kind: .grassGround,
-                    grassGround: GaussianSplatMeshGrassGroundParameters()
-                )
-            ),
-            .grassGround
-        )
-        XCTAssertEqual(
-            try family(3, GaussianSplatMeshMaterial(kind: .grassBlades)),
-            .grassBlades
-        )
-        XCTAssertEqual(
-            try family(
-                3,
-                GaussianSplatMeshMaterial(
-                    textureIndex: 0,
-                    kind: .waterSurface,
-                    waterSurface: GaussianSplatMeshWaterSurfaceParameters()
-                )
-            ),
-            .waterSurface
-        )
+        XCTAssertEqual(try family(GaussianSplatMeshMaterial()), .unlit)
+        XCTAssertEqual(try family(GaussianSplatMeshMaterial(
+            programID: "gaussian.unlit"
+        )), .unlit)
+        XCTAssertEqual(try family(GaussianSplatMeshMaterial(
+            style: style, programID: "gaussian.stylized"
+        )), .stylized)
+        XCTAssertEqual(try family(GaussianSplatMeshMaterial(
+            water: GaussianSplatMeshWaterParameters(),
+            programID: "gaussian.water"
+        )), .water)
+        XCTAssertEqual(try family(GaussianSplatMeshMaterial(
+            textureIndex: 0,
+            lawn: GaussianSplatMeshLawnParameters(),
+            programID: "gaussian.lawn"
+        )), .lawn)
+        XCTAssertEqual(try family(GaussianSplatMeshMaterial(
+            textureIndex: 0,
+            grassGround: GaussianSplatMeshGrassGroundParameters(),
+            programID: "gaussian.grass_ground"
+        )), .grassGround)
+        XCTAssertEqual(try family(GaussianSplatMeshMaterial(
+            programID: "gaussian.grass_blades"
+        )), .grassBlades)
+        XCTAssertEqual(try family(GaussianSplatMeshMaterial(
+            textureIndex: 0,
+            waterSurface: GaussianSplatMeshWaterSurfaceParameters(),
+            programID: "gaussian.water_surface"
+        )), .waterSurface)
+        // Programmatic materials still derive the built-in program ID from
+        // the legacy kind parameter.
+        XCTAssertEqual(try family(GaussianSplatMeshMaterial(
+            style: style, kind: .stylized
+        )), .stylized)
     }
 
     func testResolveProgramRejectsMismatchedPayloadsAndTextures() {
         XCTAssertThrowsError(try registry.resolveProgram(
-            layerVersion: 2,
-            material: GaussianSplatMeshMaterial(),
+            material: GaussianSplatMeshMaterial(programID: "gaussian.stylized"),
             materialIndex: 0
         ))
         XCTAssertThrowsError(try registry.resolveProgram(
-            layerVersion: 3,
-            material: GaussianSplatMeshMaterial(),
-            materialIndex: 0
-        ))
-        XCTAssertThrowsError(try registry.resolveProgram(
-            layerVersion: 3,
             material: GaussianSplatMeshMaterial(
-                kind: .stylized,
-                water: GaussianSplatMeshWaterParameters()
+                water: GaussianSplatMeshWaterParameters(),
+                programID: "gaussian.stylized"
             ),
             materialIndex: 0
         ))
         XCTAssertThrowsError(try registry.resolveProgram(
-            layerVersion: 3,
             material: GaussianSplatMeshMaterial(
-                kind: .lawn,
-                lawn: GaussianSplatMeshLawnParameters()
+                lawn: GaussianSplatMeshLawnParameters(),
+                programID: "gaussian.lawn"
             ),
             materialIndex: 0
         ))
         XCTAssertThrowsError(try registry.resolveProgram(
-            layerVersion: 3,
             material: GaussianSplatMeshMaterial(
-                kind: .waterSurface,
-                waterSurface: GaussianSplatMeshWaterSurfaceParameters()
+                waterSurface: GaussianSplatMeshWaterSurfaceParameters(),
+                programID: "gaussian.water_surface"
             ),
             materialIndex: 0
         ))
         XCTAssertThrowsError(try registry.resolveProgram(
-            layerVersion: 3,
             material: GaussianSplatMeshMaterial(
                 textureIndex: 0,
-                kind: .grassBlades
+                programID: "gaussian.grass_blades"
             ),
             materialIndex: 0
         ))
+        XCTAssertThrowsError(try registry.resolveProgram(
+            material: GaussianSplatMeshMaterial(
+                textureIndex: 0,
+                programID: "gaussian.grass_ground"
+            ),
+            materialIndex: 0
+        ))
+    }
+
+    func testResolveProgramRejectsUnregisteredProgramID() {
+        XCTAssertThrowsError(try registry.resolveProgram(
+            material: GaussianSplatMeshMaterial(programID: "visionsplatar.foliage"),
+            materialIndex: 3
+        )) { error in
+            XCTAssertTrue(error.localizedDescription.contains("unregistered material program"))
+            XCTAssertTrue(error.localizedDescription.contains("visionsplatar.foliage"))
+        }
     }
 
     func testLawnProgramOwnsShellInstanceCount() throws {
@@ -159,12 +132,12 @@ final class MaterialProgramTests: XCTestCase {
         lawn.shellCount = 4
         let material = GaussianSplatMeshMaterial(
             textureIndex: 0,
-            kind: .lawn,
-            lawn: lawn
+            lawn: lawn,
+            programID: "gaussian.lawn"
         )
         XCTAssertEqual(program.instanceCount(for: material), 4)
         XCTAssertEqual(
-            program.instanceCount(for: GaussianSplatMeshMaterial(kind: .unlit)),
+            program.instanceCount(for: GaussianSplatMeshMaterial(programID: "gaussian.unlit")),
             1
         )
         XCTAssertEqual(program.vertexLayout, .styled)

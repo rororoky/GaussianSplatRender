@@ -8,7 +8,7 @@ private final class TestOpticalMaterialProgram: GaussianSplatMeshMaterialProgram
     enum Failure: Error { case rejected }
 
     var identifier = "app.optical_art"
-    var vertexLayout: GaussianSplatMeshMaterialVertexLayout = .styled
+    var vertexLayout: GaussianSplatMeshMaterialVertexLayout
     var vertexFunctionName = "testOpticalVertex"
     var fragmentFunctionName = "testOpticalFragment"
     var materialUniformStride = 16
@@ -20,6 +20,10 @@ private final class TestOpticalMaterialProgram: GaussianSplatMeshMaterialProgram
     var additionalBindingCount = 0
     var teardownCount = 0
     var lastEnvironment: GaussianSplatMeshMaterialProgramEnvironment?
+
+    init(vertexLayout: GaussianSplatMeshMaterialVertexLayout = .standard) {
+        self.vertexLayout = vertexLayout
+    }
 
     func prepare(
         environment: GaussianSplatMeshMaterialProgramEnvironment
@@ -135,18 +139,27 @@ final class AppMaterialProgramTests: XCTestCase {
         try device.makeLibrary(source: metalSource, options: nil)
     }
 
-    private func makeCustomLayer() throws -> GaussianSplatMeshLayer {
-        var fixture = MeshV4Fixture()
-        fixture.materials = [
+    private func makeStandardLayer() throws -> GaussianSplatMeshLayer {
+        let fixture = gmslMinimalFixture(materials: [
             .init(
                 flags: 0x1,
-                kind: 0xFF,
+                blend: 1,
+                cull: 1,
+                depth: 2,
                 color: (0.75, 0.5, 1.0, 1.0),
-                textureIndex: -1,
                 programID: "app.optical_art",
                 payload: [1, 2, 3, 4, 5, 6, 7, 8]
             ),
-        ]
+        ])
+        return try GaussianSplatMeshLayer.load(data: fixture.encoded())
+    }
+
+    private func makeCustomLayer() throws -> GaussianSplatMeshLayer {
+        let fixture = gmslCustomFixture(
+            stride: 12,
+            programID: "app.optical_art",
+            payload: [1, 2, 3, 4, 5, 6, 7, 8]
+        )
         return try GaussianSplatMeshLayer.load(data: fixture.encoded())
     }
 
@@ -161,27 +174,45 @@ final class AppMaterialProgramTests: XCTestCase {
         )
     }
 
-    func testAppProgramBuildsPipelinesAndTearsDown() throws {
-        let device = try makeDevice()
+    private func makeResources(
+        device: MTLDevice,
+        layer: GaussianSplatMeshLayer,
+        program: TestOpticalMaterialProgram?,
+        onFailure: @escaping (String) -> Void = { _ in }
+    ) throws -> GaussianSplatMeshResources? {
         let library = try makeLibrary(device: device)
-        let program = TestOpticalMaterialProgram()
-        let registration = GaussianSplatMeshMaterialProgramRegistration(
-            program: program,
-            library: library
-        )
-        let layer = try makeCustomLayer()
-        let meshRegistration = GaussianSplatMeshLayerRegistration(
+        var registrations: [GaussianSplatMeshMaterialProgramRegistration] = []
+        if let program {
+            registrations = [
+                GaussianSplatMeshMaterialProgramRegistration(
+                    program: program,
+                    library: library
+                ),
+            ]
+        }
+        let registration = GaussianSplatMeshLayerRegistration(
             name: "optical",
             stage: .background,
             layer: layer
         )
-        let composition = try GaussianSplatSceneComposition(layers: [meshRegistration])
-        var failures: [String] = []
-        let resources = GaussianSplatMeshResources.make(
+        let composition = try GaussianSplatSceneComposition(layers: [registration])
+        return GaussianSplatMeshResources.make(
             composition: composition,
             environment: makeEnvironment(device: device),
             logger: .disabled,
-            appPrograms: [registration],
+            appPrograms: registrations,
+            onFailure: onFailure
+        )
+    }
+
+    func testAppProgramBuildsPipelinesAndTearsDown() throws {
+        let device = try makeDevice()
+        let program = TestOpticalMaterialProgram(vertexLayout: .custom(stride: 12))
+        var failures: [String] = []
+        let resources = try makeResources(
+            device: device,
+            layer: try makeCustomLayer(),
+            program: program,
             onFailure: { failures.append($0) }
         )
 
@@ -191,10 +222,11 @@ final class AppMaterialProgramTests: XCTestCase {
         XCTAssertEqual(submesh.family, .custom("app.optical_art"))
         XCTAssertEqual(submesh.material.programID, "app.optical_art")
         XCTAssertEqual(submesh.material.payload, Data([1, 2, 3, 4, 5, 6, 7, 8]))
+        XCTAssertEqual(submesh.material.blendMode, .opaque)
         XCTAssertEqual(submesh.instanceCount, 1)
         XCTAssertEqual(program.prepareCount, 1)
         XCTAssertEqual(program.validateCount, 1)
-        XCTAssertTrue(program.lastEnvironment?.library === library)
+        XCTAssertTrue(program.lastEnvironment?.library != nil)
         XCTAssertNotNil(submesh.pipeline)
 
         resources?.teardown()
@@ -203,26 +235,114 @@ final class AppMaterialProgramTests: XCTestCase {
         XCTAssertEqual(program.teardownCount, 1)
     }
 
-    func testAppProgramEncodesMaterialUniformAndAdditionalBindings() throws {
+    func testStandardProgramConsumesExpandedStyledVertices() throws {
         let device = try makeDevice()
-        let library = try makeLibrary(device: device)
-        let program = TestOpticalMaterialProgram()
-        let registration = GaussianSplatMeshMaterialProgramRegistration(
+        let program = TestOpticalMaterialProgram(vertexLayout: .standard)
+        var failures: [String] = []
+        let resources = try makeResources(
+            device: device,
+            layer: try makeStandardLayer(),
             program: program,
-            library: library
+            onFailure: { failures.append($0) }
         )
-        let layer = try makeCustomLayer()
-        let meshRegistration = GaussianSplatMeshLayerRegistration(
+        XCTAssertEqual(failures, [])
+        let submesh = try XCTUnwrap(resources?.layers.first?.submeshes.first)
+        XCTAssertEqual(submesh.family, .custom("app.optical_art"))
+        XCTAssertEqual(submesh.material.blendMode, .alpha)
+        XCTAssertEqual(submesh.material.cullMode, .back)
+        XCTAssertEqual(submesh.material.depthMode, .testWrite)
+        XCTAssertEqual(submesh.premultiplied, true)
+        XCTAssertEqual(submesh.textures.count, 1)
+        XCTAssertEqual(submesh.samplers.count, 1)
+        resources?.teardown()
+    }
+
+    func testCustomAndStandardLayoutMismatchFailsSetup() throws {
+        let device = try makeDevice()
+        var failures: [String] = []
+        let standardProgram = TestOpticalMaterialProgram(vertexLayout: .standard)
+        let customLayerResources = try makeResources(
+            device: device,
+            layer: try makeCustomLayer(),
+            program: standardProgram,
+            onFailure: { failures.append($0) }
+        )
+        XCTAssertNil(customLayerResources)
+        XCTAssertTrue(failures.joined().contains("does not consume the layer's custom 12-byte vertex layout"))
+
+        failures = []
+        let customProgram = TestOpticalMaterialProgram(vertexLayout: .custom(stride: 12))
+        let standardLayerResources = try makeResources(
+            device: device,
+            layer: try makeStandardLayer(),
+            program: customProgram,
+            onFailure: { failures.append($0) }
+        )
+        XCTAssertNil(standardLayerResources)
+        XCTAssertTrue(failures.joined().contains("requires custom raw vertices"))
+    }
+
+    func testMaterialBindingBindsEveryTextureSlot() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("Metal device unavailable in this test environment")
+        }
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mesh-app-program-test-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let png = try XCTUnwrap(Data(base64Encoded:
+            "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAADklEQVR4nGP4DwUMMAYAj4IP8TylVlEAAAAASUVORK5CYII="
+        ))
+        try png.write(to: root.appendingPathComponent("a.png"))
+        try png.write(to: root.appendingPathComponent("b.png"))
+        var fixture = gmslMinimalFixture(
+            materials: [.init(
+                flags: 0x1,
+                programID: "app.optical_art",
+                payload: [1, 2, 3, 4],
+                textureIndices: [0, 1]
+            )],
+            textures: [.init(path: "a.png"), .init(path: "b.png")]
+        )
+        fixture.materials[0].textureIndices = [0, 1]
+        let layer = try GaussianSplatMeshLayer.load(data: fixture.encoded())
+        let program = TestOpticalMaterialProgram(vertexLayout: .standard)
+        let library = try makeLibrary(device: device)
+        let registration = GaussianSplatMeshLayerRegistration(
             name: "optical",
             stage: .background,
-            layer: layer
+            layer: layer,
+            textureBaseURL: root
         )
-        let composition = try GaussianSplatSceneComposition(layers: [meshRegistration])
+        let composition = try GaussianSplatSceneComposition(layers: [registration])
+        var failures: [String] = []
         let resources = GaussianSplatMeshResources.make(
             composition: composition,
             environment: makeEnvironment(device: device),
             logger: .disabled,
-            appPrograms: [registration]
+            appPrograms: [
+                GaussianSplatMeshMaterialProgramRegistration(
+                    program: program,
+                    library: library
+                ),
+            ],
+            onFailure: { failures.append($0) }
+        )
+        XCTAssertEqual(failures, [])
+        let submesh = try XCTUnwrap(resources?.layers.first?.submeshes.first)
+        XCTAssertEqual(submesh.textures.count, 2)
+        XCTAssertEqual(submesh.samplers.count, 2)
+        XCTAssertEqual(submesh.material.textureIndices, [0, 1])
+        resources?.teardown()
+    }
+
+    func testAppProgramEncodesMaterialUniformAndAdditionalBindings() throws {
+        let device = try makeDevice()
+        let program = TestOpticalMaterialProgram(vertexLayout: .custom(stride: 12))
+        let resources = try makeResources(
+            device: device,
+            layer: try makeCustomLayer(),
+            program: program
         )
         let submesh = try XCTUnwrap(resources?.layers.first?.submeshes.first)
         let adapter = try XCTUnwrap(
@@ -313,18 +433,11 @@ final class AppMaterialProgramTests: XCTestCase {
 
     func testUnregisteredCustomProgramFailsLayerSetup() throws {
         let device = try makeDevice()
-        let layer = try makeCustomLayer()
-        let registration = GaussianSplatMeshLayerRegistration(
-            name: "optical",
-            stage: .background,
-            layer: layer
-        )
-        let composition = try GaussianSplatSceneComposition(layers: [registration])
         var failures: [String] = []
-        let resources = GaussianSplatMeshResources.make(
-            composition: composition,
-            environment: makeEnvironment(device: device),
-            logger: .disabled,
+        let resources = try makeResources(
+            device: device,
+            layer: try makeCustomLayer(),
+            program: nil,
             onFailure: { failures.append($0) }
         )
         XCTAssertNil(resources)
@@ -334,26 +447,13 @@ final class AppMaterialProgramTests: XCTestCase {
 
     func testProgramValidationFailureRejectsLayerAndTearsDown() throws {
         let device = try makeDevice()
-        let library = try makeLibrary(device: device)
-        let program = TestOpticalMaterialProgram()
+        let program = TestOpticalMaterialProgram(vertexLayout: .custom(stride: 12))
         program.rejectValidation = true
-        let registration = GaussianSplatMeshMaterialProgramRegistration(
-            program: program,
-            library: library
-        )
-        let layer = try makeCustomLayer()
-        let meshRegistration = GaussianSplatMeshLayerRegistration(
-            name: "optical",
-            stage: .background,
-            layer: layer
-        )
-        let composition = try GaussianSplatSceneComposition(layers: [meshRegistration])
         var failures: [String] = []
-        let resources = GaussianSplatMeshResources.make(
-            composition: composition,
-            environment: makeEnvironment(device: device),
-            logger: .disabled,
-            appPrograms: [registration],
+        let resources = try makeResources(
+            device: device,
+            layer: try makeCustomLayer(),
+            program: program,
             onFailure: { failures.append($0) }
         )
         XCTAssertNil(resources)

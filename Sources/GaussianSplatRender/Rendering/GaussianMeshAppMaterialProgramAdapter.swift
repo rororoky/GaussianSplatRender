@@ -27,8 +27,8 @@ final class GaussianMeshAppMaterialProgramAdapter: GaussianMeshMaterialProgram {
 
     var vertexLayout: GaussianMeshProgramVertexLayout {
         switch publicProgram.vertexLayout {
-        case .legacyUnlit: return .legacyUnlit
-        case .styled: return .styled
+        case .standard: return .styled
+        case .custom(let stride): return .custom(stride: stride)
         }
     }
 
@@ -60,13 +60,12 @@ final class GaussianMeshAppMaterialProgramAdapter: GaussianMeshMaterialProgram {
         material: GaussianSplatMeshMaterial,
         materialIndex: Int
     ) throws {
-        guard material.kind == .custom,
-              material.programID == publicProgram.identifier,
-              let payload = material.payload else {
+        guard material.programID == publicProgram.identifier else {
             throw GaussianSplatRenderError.metalInitializationFailed(
                 "material \(materialIndex) does not carry the payload for program '\(publicProgram.identifier)'"
             )
         }
+        let payload = material.payload
         do {
             try publicProgram.validate(payload: payload, material: material)
         } catch {
@@ -103,7 +102,7 @@ final class GaussianMeshAppMaterialProgramAdapter: GaussianMeshMaterialProgram {
         switch vertexLayout {
         case .legacyUnlit:
             bindLegacyUniforms(&uniforms, encoder: encoder)
-        case .styled:
+        case .styled, .custom:
             bindStyledUniforms(&uniforms, encoder: encoder)
         }
 
@@ -126,7 +125,7 @@ final class GaussianMeshAppMaterialProgramAdapter: GaussianMeshMaterialProgram {
             eye1: publicEye(uniforms.stylized.eye1)
         )
         let material = submesh.material
-        let payload = material.payload ?? Data()
+        let payload = material.payload
         let stride = publicProgram.materialUniformStride
         if stride > 0 {
             let raw = UnsafeMutableRawPointer.allocate(

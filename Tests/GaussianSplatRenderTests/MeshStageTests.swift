@@ -5,72 +5,25 @@ import simd
 
 // MARK: - Minimal independent GMSL fixtures
 
-private func stageAppendU16(_ data: inout Data, _ value: UInt16) {
-    data.append(UInt8(value & 0xFF))
-    data.append(UInt8((value >> 8) & 0xFF))
-}
-
-private func stageAppendU32(_ data: inout Data, _ value: UInt32) {
-    data.append(UInt8(value & 0xFF))
-    data.append(UInt8((value >> 8) & 0xFF))
-    data.append(UInt8((value >> 16) & 0xFF))
-    data.append(UInt8((value >> 24) & 0xFF))
-}
-
-private func stageAppendF32(_ data: inout Data, _ value: Float) {
-    stageAppendU32(&data, value.bitPattern)
-}
-
 private func makeStageMeshLayer(
     texturePath: String? = nil,
     materialFlags: UInt16 = 0,
     materialColor: (Float, Float, Float, Float) = (1, 1, 1, 1)
 ) -> GaussianSplatMeshLayer {
-    var data = Data()
-    data.append(contentsOf: Array("GMSL".utf8))
-    stageAppendU16(&data, 1)
-    stageAppendU16(&data, 0)
-    stageAppendU32(&data, 3)
-    stageAppendU32(&data, 3)
-    stageAppendU32(&data, 1)
-    stageAppendU32(&data, texturePath == nil ? 0 : 1)
-    stageAppendU32(&data, 1)
-
-    let vertices: [(Float, Float, Float, Float, Float)] = [
-        (0, 0, 0, 0, 0),
-        (1, 0, 0, 1, 0),
-        (0, 1, 0, 0, 1),
-    ]
-    for vertex in vertices {
-        stageAppendF32(&data, vertex.0)
-        stageAppendF32(&data, vertex.1)
-        stageAppendF32(&data, vertex.2)
-        stageAppendF32(&data, vertex.3)
-        stageAppendF32(&data, vertex.4)
-    }
-    for index: UInt32 in [0, 1, 2] {
-        stageAppendU32(&data, index)
-    }
-    stageAppendU32(&data, 0)
-    stageAppendU32(&data, 3)
-    stageAppendU32(&data, 0)
-
-    stageAppendU16(&data, materialFlags)
-    stageAppendU16(&data, 0)
-    stageAppendF32(&data, materialColor.0)
-    stageAppendF32(&data, materialColor.1)
-    stageAppendF32(&data, materialColor.2)
-    stageAppendF32(&data, materialColor.3)
-    stageAppendU32(&data, UInt32(bitPattern: texturePath == nil ? -1 : 0))
-
-    if let texturePath {
-        let bytes = Array(texturePath.utf8)
-        stageAppendU16(&data, UInt16(bytes.count))
-        data.append(contentsOf: bytes)
-        stageAppendU16(&data, 0)
-    }
-
-    return try! GaussianSplatMeshLayer.load(data: data)
+    let textures = texturePath.map { [GMSLFixture.Texture(path: $0, wrapFlags: 0)] } ?? []
+    var fixture = gmslMinimalFixture(
+        materials: [
+            .init(
+                flags: materialFlags,
+                color: materialColor,
+                programID: "gaussian.unlit",
+                textureIndices: texturePath == nil ? [] : [0]
+            ),
+        ],
+        textures: textures
+    )
+    fixture.materials[0].textureIndices = texturePath == nil ? [] : [0]
+    return try! GaussianSplatMeshLayer.load(data: fixture.encoded())
 }
 
 private final class StageRecordingLogger: GaussianSplatLogging, @unchecked Sendable {
@@ -353,40 +306,9 @@ final class MeshStageGPULayoutTests: XCTestCase {
 }
 
 private func minimalMeshData() -> Data {
-    // 3 vertices, indices, one unlit+emissive HDR material, no textures.
-    var data = Data()
-    data.append(contentsOf: Array("GMSL".utf8))
-    stageAppendU16(&data, 1)
-    stageAppendU16(&data, 0)
-    stageAppendU32(&data, 3)
-    stageAppendU32(&data, 3)
-    stageAppendU32(&data, 1)
-    stageAppendU32(&data, 0)
-    stageAppendU32(&data, 1)
-    let vertices: [(Float, Float, Float, Float, Float)] = [
-        (0, 0, 0, 0, 0),
-        (1, 0, 0, 1, 0),
-        (0, 1, 0, 0, 1),
-    ]
-    for vertex in vertices {
-        stageAppendF32(&data, vertex.0)
-        stageAppendF32(&data, vertex.1)
-        stageAppendF32(&data, vertex.2)
-        stageAppendF32(&data, vertex.3)
-        stageAppendF32(&data, vertex.4)
-    }
-    for index: UInt32 in [0, 1, 2] {
-        stageAppendU32(&data, index)
-    }
-    stageAppendU32(&data, 0)
-    stageAppendU32(&data, 3)
-    stageAppendU32(&data, 0)
-    stageAppendU16(&data, 0x3)
-    stageAppendU16(&data, 0)
-    stageAppendF32(&data, 2.5)
-    stageAppendF32(&data, 1.5)
-    stageAppendF32(&data, 0.5)
-    stageAppendF32(&data, 1)
-    stageAppendU32(&data, UInt32(bitPattern: -1))
-    return data
+    gmslMinimalFixture(
+        materials: [
+            .init(flags: 0x1, color: (2.5, 1.5, 0.5, 1), programID: "gaussian.unlit"),
+        ]
+    ).encoded()
 }
